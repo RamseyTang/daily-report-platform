@@ -1,0 +1,389 @@
+"""配置管理服务"""
+
+import copy
+import json
+import logging
+import re
+import threading
+import time
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from app.models.config import SystemConfig
+
+logger = logging.getLogger(__name__)
+
+# ── B3：配置进程内缓存 ──────────────────────────────────────────
+# 单次 pipeline run 中 patch_legacy_config 会反复触发 get_ai_config_dict()，
+# 每次都查一遍 DB。改成 5 分钟 TTL 的进程内缓存：
+#   - 只缓存 mask_secrets=False 的内部读取（前端用的脱敏版本仍走实时）
+#   - 任何 update_config / update_configs_batch 后会 invalidate_config_cache()
+#   - dict 返回前 deepcopy，防止调用方意外 mutate 影响缓存
+# ──────────────────────────────────────────────────────────────
+_CONFIG_CACHE_TTL = 300  # 秒
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: dict = {}   # key: (category|None) -> (ts, dict)
+
+
+def _cache_get_category(category: Optional[str]):
+    with _CONFIG_CACHE_LOCK:
+        item = _CONFIG_CACHE.get(category)
+        if item is None:
+            return None
+        ts, value = item
+        if time.time() - ts >= _CONFIG_CACHE_TTL:
+            return None
+        return copy.deepcopy(value)
+
+
+def _cache_set_category(category: Optional[str], value: dict):
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE[category] = (time.time(), copy.deepcopy(value))
+
+
+def invalidate_config_cache():
+    """配置写入后调用，清空缓存避免脏读。"""
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE.clear()
+
+# 密钥类配置：GET 输出脱敏；PUT 收到 MASKED 时跳过（避免覆盖真值）
+SECRET_KEYS = frozenset({
+    "ai.bearer_token",
+    "notification.dingtalk_secret",
+    "notification.dingtalk_webhook",   # 含 access_token，等同密钥
+    "api_keys.alpha_vantage",
+    "api_keys.finnhub",
+})
+MASKED = "********"
+
+
+def _is_secret(full_key: str) -> bool:
+    return full_key in SECRET_KEYS
+
+
+def _is_notification_multivalue_key(full_key: str) -> bool:
+    return full_key in {
+        "notification.dingtalk_webhook",
+        "notification.dingtalk_secret",
+    }
+
+
+def _split_notification_lines(value, keep_empty: bool = False) -> list[str]:
+    """通知配置专用分行。
+
+    前端列表保存统一用换行分隔，这里优先保留换行语义；
+    对旧数据仍兼容逗号/分号分隔。
+    """
+    text = str(value or "")
+    if not text:
+        return []
+    if "\n" in text or "\r" in text:
+        lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        return lines if keep_empty else [x for x in lines if x]
+    parts = [x.strip() for x in re.split(r"[;,]+", text)]
+    return parts if keep_empty else [x for x in parts if x]
+
+
+def _mask_multivalue_secret(full_key: str, value) -> str:
+    rows = _split_notification_lines(value, keep_empty=True)
+    if not rows:
+        return ""
+    masked_rows = []
+    for row in rows:
+        if not row:
+            masked_rows.append("")
+        else:
+            masked_rows.append(MASKED)
+    return "\n".join(masked_rows)
+
+
+def _merge_masked_notification_value(existing_value, incoming_value: str) -> str:
+    """notification.* 多行配置支持按行保留旧值。
+
+    场景：
+    - 前端 GET 拿到的是按行 MASKED
+    - 用户只修改第 N 行，其它行仍是 MASKED
+    - 保存时需要把未修改的 MASKED 行替换回 DB 里的真实值，避免覆盖
+    """
+    incoming_rows = _split_notification_lines(incoming_value, keep_empty=True)
+    existing_rows = _split_notification_lines(existing_value, keep_empty=True)
+    merged = []
+    for idx, row in enumerate(incoming_rows):
+        if row == MASKED:
+            merged.append(existing_rows[idx] if idx < len(existing_rows) else "")
+        else:
+            merged.append(row)
+    # 去掉末尾纯空行，避免保存出多余的尾换行
+    while merged and merged[-1] == "":
+        merged.pop()
+    return "\n".join(merged)
+
+
+def _mask_value(full_key: str, value):
+    """密钥类字段：非空 → MASKED；空 → 保持空串。其它字段透传。"""
+    if not _is_secret(full_key):
+        return value
+    if _is_notification_multivalue_key(full_key):
+        return _mask_multivalue_secret(full_key, value)
+    return MASKED if value else ""
+
+# 默认配置
+DEFAULT_CONFIGS = {
+    "ai.base_url": {"value": "", "category": "ai", "description": "AI API 基础地址（留空则使用 legacy/config.py 中的值）"},
+    "ai.bearer_token": {"value": "", "category": "ai", "description": "AI API 密钥（留空则使用 legacy/config.py 中的值）"},
+    "ai.model_name": {"value": "", "category": "ai", "description": "AI 模型名称（留空则使用 legacy/config.py 中的值）"},
+    "ai.max_tokens": {"value": 0, "category": "ai", "description": "最大输出token数（0则使用默认值）"},
+    "ai.request_interval": {"value": 0, "category": "ai", "description": "请求间隔秒数（0则使用默认值）"},
+    "ai.retry_max": {"value": 5, "category": "ai", "description": "最大重试次数"},
+    "ai.batch_score_size": {"value": 10, "category": "ai", "description": "批量打分每批新闻条数（1-30，越大越省请求次数但单次响应更长）"},
+    "ai.daily_token_budget": {"value": 0, "category": "ai", "description": "单日 token 预算（0=不限制，仅记录用量）"},
+    "news.eastmoney_news": {"value": True, "category": "news_sources", "description": "东方财富主题/个股快讯"},
+    "news.eastmoney_global_news": {"value": True, "category": "news_sources", "description": "东方财富7x24全局快讯"},
+    "news.eastmoney_breakfast": {"value": True, "category": "news_sources", "description": "东方财富财经早餐"},
+    "news.ths_news": {"value": True, "category": "news_sources", "description": "同花顺快讯"},
+    "news.cninfo_news": {"value": True, "category": "news_sources", "description": "巨潮资讯快讯/公告"},
+    "news.cls_telegraph": {"value": True, "category": "news_sources", "description": "财联社电报"},
+    "news.announcement": {"value": True, "category": "news_sources", "description": "上市公司公告"},
+    "news.research_report": {"value": True, "category": "news_sources", "description": "研报摘要"},
+    "news.sina_rss": {"value": True, "category": "news_sources", "description": "新浪财经RSS"},
+    "news.sina_global_news": {"value": True, "category": "news_sources", "description": "新浪7x24全局快讯"},
+    "news.futu_news": {"value": True, "category": "news_sources", "description": "富途快讯"},
+    "news.wallstreetcn": {"value": True, "category": "news_sources", "description": "华尔街见闻快讯"},
+    "news.sse_announcements": {"value": True, "category": "news_sources", "description": "上交所公告"},
+    "news.szse_announcements": {"value": True, "category": "news_sources", "description": "深交所公告"},
+    "news.tushare_news": {"value": False, "category": "news_sources", "description": "Tushare新闻（需 Token 且开通 news 权限）"},
+    "scoring.market_impact": {"value": 0.30, "category": "scoring", "description": "市场影响面权重"},
+    "scoring.certainty": {"value": 0.25, "category": "scoring", "description": "信号确定性权重"},
+    "scoring.timeliness": {"value": 0.20, "category": "scoring", "description": "时效性权重"},
+    "scoring.actionability": {"value": 0.15, "category": "scoring", "description": "可操作性权重"},
+    "scoring.scarcity": {"value": 0.10, "category": "scoring", "description": "信息稀缺性权重"},
+    "scoring.high_value_threshold": {"value": 8.0, "category": "scoring", "description": "高价值阈值"},
+    "scoring.mid_value_threshold": {"value": 6.5, "category": "scoring", "description": "中价值阈值"},
+    "notification.dingtalk_webhook": {"value": "", "category": "notification", "description": "钉钉Webhook地址（支持多条：每行一个）"},
+    "notification.dingtalk_secret": {"value": "", "category": "notification", "description": "钉钉加签密钥（支持多条：每行一个；若只填一条则复用于全部 webhook）"},
+    # ── 国际财经新闻源开关 ──
+    "news.alpha_vantage_news": {"value": False, "category": "news_sources", "description": "Alpha Vantage全球财经新闻+情感分析（需填入API Key）"},
+    "news.finnhub_news":       {"value": False, "category": "news_sources", "description": "Finnhub全球市场新闻（需填入API Key）"},
+    # ── 外部新闻 API 密钥 ──
+    "api_keys.alpha_vantage": {"value": "", "category": "api_keys", "description": "Alpha Vantage API Key（https://www.alphavantage.co）"},
+    "api_keys.finnhub":       {"value": "", "category": "api_keys", "description": "Finnhub API Key（https://finnhub.io）"},
+    # ── AI 执行模式：api=调用模型接口；manual=创建手动任务，等待人工 JSON 后入库 ──
+    "ai_mode.pipeline_main": {"value": "api", "category": "ai_mode", "description": "主流程分析模式（api/manual）"},
+    "ai_mode.live_advice": {"value": "api", "category": "ai_mode", "description": "实盘运营建议模式（api/manual）"},
+    "ai_mode.phase_c": {"value": "api", "category": "ai_mode", "description": "收盘复盘模式（api/manual）"},
+    "ai_mode.stock_analysis": {"value": "api", "category": "ai_mode", "description": "个股分析模式（api/manual）"},
+}
+
+
+def init_default_configs(db: Session):
+    """初始化默认配置"""
+    for key, config in DEFAULT_CONFIGS.items():
+        existing = db.query(SystemConfig).filter_by(key=key).first()
+        if not existing:
+            db.add(SystemConfig(
+                key=key,
+                value=json.dumps(config["value"]),
+                category=config["category"],
+                description=config["description"],
+            ))
+    db.commit()
+
+
+def get_config(db: Session, key: str) -> Optional[any]:
+    """获取配置值"""
+    record = db.query(SystemConfig).filter_by(key=key).first()
+    if record:
+        return json.loads(record.value)
+    default = DEFAULT_CONFIGS.get(key)
+    return default["value"] if default else None
+
+
+def get_configs_by_category(db: Session, category: str, mask_secrets: bool = False) -> dict:
+    """获取某分类的所有配置。
+
+    mask_secrets=True 用于面向前端的 GET：密钥类字段值会被替换为 MASKED；
+    内部用途（如 patch legacy config）应保持 False 以拿到真值。
+
+    B3：mask_secrets=False 走 5 分钟 TTL 进程内缓存（patch_legacy_config 的高频路径）；
+    mask_secrets=True 始终走 DB 实时查（前端展示，频率低）。
+    """
+    if not mask_secrets:
+        cached = _cache_get_category(category)
+        if cached is not None:
+            return cached
+
+    records = db.query(SystemConfig).filter_by(category=category).all()
+    result = {}
+    for r in records:
+        short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
+        raw_value = json.loads(r.value)
+        out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
+        item = {
+            "key": r.key,
+            "value": out_value,
+            "description": r.description,
+        }
+        if mask_secrets and _is_secret(r.key):
+            item["is_set"] = bool(raw_value)
+            item["is_secret"] = True
+        result[short_key] = item
+
+    if not mask_secrets:
+        _cache_set_category(category, result)
+    return result
+
+
+def get_all_configs(db: Session, mask_secrets: bool = False) -> dict:
+    """获取所有配置按分类分组（mask_secrets 含义同上）。"""
+    records = db.query(SystemConfig).all()
+    result = {}
+    for r in records:
+        cat = r.category or "other"
+        if cat not in result:
+            result[cat] = {}
+        short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
+        raw_value = json.loads(r.value)
+        out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
+        item = {
+            "key": r.key,
+            "value": out_value,
+            "description": r.description,
+        }
+        if mask_secrets and _is_secret(r.key):
+            item["is_set"] = bool(raw_value)
+            item["is_secret"] = True
+        result[cat][short_key] = item
+    return result
+
+
+def update_config(db: Session, key: str, value) -> bool:
+    """更新配置。密钥类字段若收到 MASKED 占位串则跳过（保留真值）。"""
+    if _is_secret(key) and isinstance(value, str) and value == MASKED:
+        return False
+    record = db.query(SystemConfig).filter_by(key=key).first()
+    if record:
+        if _is_notification_multivalue_key(key) and isinstance(value, str):
+            existing_value = json.loads(record.value)
+            value = _merge_masked_notification_value(existing_value, value)
+        record.value = json.dumps(value)
+        db.commit()
+        invalidate_config_cache()  # B3：写入即失效，避免前端改完仍读到旧值
+        return True
+    return False
+
+
+def update_configs_batch(db: Session, items: dict) -> int:
+    """批量更新配置。"""
+    count = 0
+    for key, value in items.items():
+        if update_config(db, key, value):
+            count += 1
+    if count:
+        # update_config 内部已 invalidate，这里再来一次属于幂等保护
+        invalidate_config_cache()
+    return count
+
+
+def get_ai_config_dict(db: Session) -> dict:
+    """获取AI配置字典(用于patch legacy config)，只返回用户显式设置的值。
+    内部用途：mask_secrets=False 拿到 bearer_token 真值。"""
+    configs = get_configs_by_category(db, "ai", mask_secrets=False)
+    return {
+        "bearer_token": configs.get("bearer_token", {}).get("value", ""),
+        "base_url": configs.get("base_url", {}).get("value", ""),
+        "model_name": configs.get("model_name", {}).get("value", ""),
+        "max_tokens": configs.get("max_tokens", {}).get("value", 0),
+        "request_interval": configs.get("request_interval", {}).get("value", 0),
+        "retry_max": configs.get("retry_max", {}).get("value", 0),
+        "batch_score_size": configs.get("batch_score_size", {}).get("value", 0),
+        "daily_token_budget": configs.get("daily_token_budget", {}).get("value", 0),
+    }
+
+
+def get_effective_ai_config(db: Session) -> dict:
+    """获取实际生效的AI配置（DB值优先，否则用 legacy/config.py 的值）。
+    供前端配置页展示当前生效值；bearer_token 始终脱敏。"""
+    db_config = get_ai_config_dict(db)
+    bearer_real = db_config["bearer_token"]
+    base_url = db_config["base_url"]
+    model_name = db_config["model_name"]
+    max_tokens = db_config["max_tokens"]
+    request_interval = db_config["request_interval"]
+    retry_max = db_config.get("retry_max")
+    batch_score_size = db_config.get("batch_score_size") or 0
+    daily_token_budget = db_config.get("daily_token_budget") or 0
+    try:
+        from app.utils.legacy_bridge import init_legacy_path
+        init_legacy_path()
+        import config as legacy_config
+        bearer_real = bearer_real or getattr(legacy_config, "BEARER_TOKEN", "")
+        base_url = base_url or getattr(legacy_config, "BASE_URL", "")
+        model_name = model_name or getattr(legacy_config, "MODEL_NAME", "")
+        max_tokens = max_tokens or getattr(legacy_config, "MAX_TOKENS", 2000)
+        request_interval = request_interval or getattr(legacy_config, "REQUEST_INTERVAL", 3.0)
+        retry_max = retry_max or getattr(legacy_config, "RETRY_MAX", 5)
+        daily_token_budget = daily_token_budget or getattr(legacy_config, "AI_DAILY_TOKEN_BUDGET", 0)
+        if not batch_score_size:
+            from analyzer.claude_analyzer import ClaudeAnalyzer
+            batch_score_size = getattr(ClaudeAnalyzer, "BATCH_SCORE_SIZE", 10)
+    except Exception:
+        pass
+
+    return {
+        "bearer_token": MASKED if bearer_real else "",
+        "bearer_token_is_set": bool(bearer_real),
+        "base_url": base_url,
+        "model_name": model_name,
+        "max_tokens": max_tokens,
+        "request_interval": request_interval,
+        "retry_max": retry_max if retry_max is not None else 5,
+        "batch_score_size": batch_score_size or 10,
+        "daily_token_budget": daily_token_budget or 0,
+    }
+
+
+def get_ai_mode_config_dict(db: Session) -> dict:
+    """获取 AI 执行模式配置。默认全部走 api，不影响现有自动分析。"""
+    configs = get_configs_by_category(db, "ai_mode", mask_secrets=False)
+
+    def _mode(key: str) -> str:
+        value = str(configs.get(key, {}).get("value", "api") or "api").strip().lower()
+        return "manual" if value == "manual" else "api"
+
+    return {
+        "pipeline_main": _mode("pipeline_main"),
+        "live_advice": _mode("live_advice"),
+        "phase_c": _mode("phase_c"),
+        "stock_analysis": _mode("stock_analysis"),
+    }
+
+
+def get_notification_config_dict(db: Session) -> dict:
+    """获取通知配置字典（用于 patch legacy config）。"""
+    configs = get_configs_by_category(db, "notification", mask_secrets=False)
+    return {
+        "dingtalk_webhook": configs.get("dingtalk_webhook", {}).get("value", ""),
+        "dingtalk_secret": configs.get("dingtalk_secret", {}).get("value", ""),
+    }
+
+
+def get_news_config_dict(db: Session) -> dict:
+    """获取新闻源配置字典"""
+    configs = get_configs_by_category(db, "news_sources", mask_secrets=False)
+    return {k: v.get("value", True) for k, v in configs.items()}
+
+
+def get_api_keys_dict(db: Session) -> dict:
+    """获取外部新闻 API 密钥字典（内部使用：拿真值）"""
+    configs = get_configs_by_category(db, "api_keys", mask_secrets=False)
+    return {k: v.get("value", "") for k, v in configs.items()}
+
+
+def get_scoring_config_dict(db: Session) -> dict:
+    """获取评分阈值配置字典（用于 patch legacy config）"""
+    configs = get_configs_by_category(db, "scoring", mask_secrets=False)
+    result = {}
+    for k, v in configs.items():
+        result[k] = v.get("value")
+    return result

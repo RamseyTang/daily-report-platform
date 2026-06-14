@@ -1,0 +1,62 @@
+"""股票结构化因子快照。
+
+这个表存的是给 AI 使用的压缩因子，不替代原始行情/财报数据源。
+"""
+
+from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, Text, UniqueConstraint
+from sqlalchemy.sql import func
+
+from app.database import Base
+
+
+class StockFactor(Base):
+    __tablename__ = "stock_factors"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True, autoincrement=True,
+    )
+    date = Column(Date, nullable=False, index=True)
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+
+    price = Column(Float)
+    change_pct = Column(Float)
+    turnover = Column(Float)
+    pe = Column(Float)
+    pb = Column(Float)
+    mkt_cap = Column(Float)
+
+    macd = Column(Float)
+    macd_signal = Column(Float)
+    macd_hist = Column(Float)
+    rsi_14 = Column(Float)
+    kdj_k = Column(Float)
+    kdj_d = Column(Float)
+    kdj_j = Column(Float)
+    ma5 = Column(Float)
+    ma10 = Column(Float)
+    ma20 = Column(Float)
+    volume_ratio = Column(Float)
+
+    main_net_inflow = Column(Float)       # 个股主力净流入，单位：万元/接口原始单位归一后
+    main_net_inflow_pct = Column(Float)
+    roe = Column(Float)
+    gross_margin = Column(Float)
+    revenue_yoy = Column(Float)
+    net_profit_yoy = Column(Float)
+    debt_to_asset = Column(Float)
+
+    technical_score = Column(Float)
+    money_flow_score = Column(Float)
+    valuation_score = Column(Float)
+    quality_score = Column(Float)
+    composite_score = Column(Float)
+
+    source = Column(String(50), default="")
+    data_quality = Column(String(20), default="partial")
+    flags_json = Column(Text, default="[]")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (UniqueConstraint("date", "code", name="uix_factor_date_code"),)

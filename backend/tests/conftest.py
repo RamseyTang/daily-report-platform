@@ -1,0 +1,69 @@
+"""
+公共 fixture：内存 SQLite + TestClient + ADMIN_TOKEN 注入。
+所有 test 都不应碰真实 .env、真实 DB、真实磁盘。
+"""
+
+import os
+import sys
+import tempfile
+import pytest
+
+# 在 import app.* 之前设置 env，确保 Settings 拿到测试值
+TEST_ADMIN_TOKEN = "test-admin-token-fixed"
+os.environ["ADMIN_TOKEN"] = TEST_ADMIN_TOKEN
+os.environ.setdefault("BEARER_TOKEN", "test-bearer")
+os.environ.setdefault("BASE_URL", "https://example.test/v1")
+os.environ.setdefault("MODEL_NAME", "test-model")
+
+# 用临时目录 + 内存 sqlite，避免污染开发库
+_TEST_DB_FILE = os.path.join(tempfile.gettempdir(), "daily_report_test.db")
+if os.path.exists(_TEST_DB_FILE):
+    os.remove(_TEST_DB_FILE)
+os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_FILE}"
+
+# 让测试目录上一级（backend/）在 sys.path 上
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+
+@pytest.fixture(scope="session")
+def admin_token():
+    return TEST_ADMIN_TOKEN
+
+
+@pytest.fixture(scope="session")
+def auth_headers(admin_token):
+    return {"X-Admin-Token": admin_token}
+
+
+@pytest.fixture(scope="session")
+def app_module():
+    """触发应用初始化（init_db / init_default_configs）。"""
+    from app.main import app
+    from app.database import init_db, SessionLocal
+    from app.services.config_service import init_default_configs
+
+    init_db()
+    db = SessionLocal()
+    try:
+        init_default_configs(db)
+    finally:
+        db.close()
+    return app
+
+
+@pytest.fixture()
+def client(app_module):
+    from fastapi.testclient import TestClient
+    return TestClient(app_module)
+
+
+@pytest.fixture()
+def db():
+    from app.database import SessionLocal
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()

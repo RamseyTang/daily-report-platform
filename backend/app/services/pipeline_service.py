@@ -1,0 +1,2176 @@
+"""
+Pipeline 服务 - 包装 main.py 的 generate_report() 流程，将结果持久化到数据库。
+
+主体函数 run_full_pipeline 留在本文件；纯辅助层（缓存/状态/解析/落库/行业/cleanup）
+已拆到 app.services.pipeline 子包，本文件顶部统一 re-export 维持外部 import 兼容
+（dashboard.py / pipeline.py / positions.py 等仍可 from app.services.pipeline_service
+import 任意符号）。
+"""
+
+import hashlib
+import json
+import logging
+import os
+import pickle
+import time
+from copy import deepcopy
+from datetime import datetime, date
+
+from sqlalchemy import desc
+from sqlalchemy.orm import Session
+
+from app.utils.legacy_bridge import init_legacy_path, patch_legacy_config
+from app.utils.log_handler import set_current_run_id
+from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
+from app.models.snapshot import StockSnapshot, DailyIndex
+from app.models.position import Position
+from app.models.stock_analysis import Recommendation
+from app.models.task_log import TaskLog
+
+# ── 子包再导出（保持外部 import 路径不变）──────────────────────────
+from app.services.pipeline.cache import (
+    AI_CACHE_DIR, STAGE_CACHE_DIR,
+    _ai_cache_path, _stage_cache_path, StageCache,
+)
+from app.services.pipeline.parsers import _parse_pub_time, _parse_date
+from app.services.pipeline.state import (
+    _pipeline_state, get_pipeline_state, _parse_interrupted_meta,
+)
+from app.services.pipeline.cleanup import (
+    cleanup_today_analysis, clear_date_cache_files,
+    find_resumable_run, find_paused_run,
+)
+from app.services.pipeline.persistence import (
+    MANUAL_OUTCOME_MODEL_NAME,
+    _save_indices, _save_snapshots, _save_analysis, _save_recommendations,
+)
+from app.services.pipeline.industry import (
+    _INDUSTRY_CACHE_FILE,
+    _load_industry_cache, _save_industry_cache,
+    _sina_prefix, _no_proxy_session, _decode_response, _clean_industry_value,
+    _fetch_industry_10jqka, _fetch_industry_sina, _fetch_industry_sina_suggest,
+    _fetch_industry_from_akshare,
+    _get_stock_industry, _get_stock_industry_with_reason,
+    _lookup_sector, _is_suspicious_sector,
+)
+from app.services.trigger_monitor import upsert_live_trigger_candidate, _mark_outcome_archived
+
+logger = logging.getLogger(__name__)
+
+_NEWS_STAGE_DEPENDENT_KEYS = (
+    "raw_news",
+    "raw_news_collected_at",
+    "analyzed_news",
+    "summary",
+    "risks",
+    "operations",
+    "rec_result",
+    "review_result",
+    "review_input_positions",
+    "phase_a_done",
+)
+
+
+def _news_stage_cache_ttl_seconds() -> int:
+    try:
+        from config import NEWS_STAGE_CACHE_TTL_SECONDS
+        return int(NEWS_STAGE_CACHE_TTL_SECONDS)
+    except Exception:
+        return 3600
+
+
+def _trigger_rule_from_rec(rec: dict) -> dict:
+    """从 AI 推荐里抽取结构化触发规则；没有则返回空 dict，交给监控文本兜底。"""
+    rule = rec.get("trigger_rule") if isinstance(rec, dict) else None
+    if isinstance(rule, dict) and rule:
+        return rule
+    keys = (
+        "trigger_type", "breakout_price", "price_min", "price_max",
+        "pullback_price", "confirm_required", "confirm_condition",
+        "volume_condition", "min_volume_ratio", "max_chase_pct",
+    )
+    out = {k: rec.get(k) for k in keys if rec.get(k) not in (None, "", [])}
+    if out:
+        out.setdefault("version", 1)
+        out.setdefault("source", "ai_fields")
+    return out
+
+
+def _candidate_lifecycle_from_rec(rec: dict) -> tuple[str, str]:
+    lifecycle = rec.get("candidate_lifecycle") if isinstance(rec, dict) else None
+    if isinstance(lifecycle, dict):
+        return (
+            str(lifecycle.get("status") or "watching"),
+            str(lifecycle.get("reason") or lifecycle.get("note") or ""),
+        )
+    return "watching", ""
+
+
+def _candidate_review_list(rec_result: dict) -> list[dict]:
+    """兼容多个字段名，支持 AI/手动综合决策复核已有待触发候选。"""
+    if not isinstance(rec_result, dict):
+        return []
+    reviews: list[dict] = []
+    for key in ("candidate_reviews", "watchlist_reviews", "candidate_lifecycle_reviews"):
+        value = rec_result.get(key)
+        if isinstance(value, list):
+            reviews.extend([x for x in value if isinstance(x, dict)])
+    return reviews
+
+
+def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *, run_id: int = 0) -> int:
+    """应用已有待触发候选的 keep/upgrade/downgrade/archive 复核结果。
+
+    这一步只处理“已有 watchlist 项”，新增 buy 仍走原 buy_recommendations。
+    archive 会同步关闭对应 pending outcome；downgrade/keep/upgrade 只更新审计字段和规则。
+    """
+    reviews = _candidate_review_list(rec_result)
+    if not reviews:
+        return 0
+
+    try:
+        from app.models.live_trading import LiveTriggerCandidate
+    except Exception:
+        LiveTriggerCandidate = None
+
+    updated = 0
+    watchlist = tracker.get_watchlist()
+    by_id = {str(w.get("id") or ""): w for w in watchlist if w.get("id")}
+    active_by_code = {
+        str(w.get("code") or ""): w
+        for w in watchlist
+        if w.get("status") in ("watching", "price_deviated") and w.get("code")
+    }
+    for review in reviews:
+        item_id = str(
+            review.get("watchlist_item_id")
+            or review.get("tracker_item_id")
+            or review.get("id")
+            or ""
+        )
+        code = str(review.get("code") or "").strip()
+        item = by_id.get(item_id) if item_id else None
+        if item is None and code:
+            item = active_by_code.get(code)
+        if item is None:
+            continue
+
+        item_id = str(item.get("id") or "")
+        code = str(item.get("code") or code)
+        action = str(
+            review.get("review_action")
+            or review.get("action")
+            or review.get("lifecycle_action")
+            or "keep"
+        ).lower()
+        reason = str(review.get("reason") or review.get("lifecycle_reason") or review.get("note") or "")
+        if action in ("archive", "archived", "dismiss", "dismissed", "cancel", "cancelled"):
+            archived = tracker.archive_watchlist_item(item_id, reason or "综合决策复核归档")
+            if archived:
+                updated += 1
+                live_candidate_id = None
+                if LiveTriggerCandidate is not None:
+                    row = (
+                        db.query(LiveTriggerCandidate)
+                        .filter(
+                            LiveTriggerCandidate.tracker_item_id == item_id,
+                            LiveTriggerCandidate.status.in_(["pending", "blocked"]),
+                        )
+                        .order_by(desc(LiveTriggerCandidate.id))
+                        .first()
+                    )
+                    if row:
+                        row.status = "archived"
+                        row.archive_reason = reason or "综合决策复核归档"
+                        row.lifecycle_status = "archived"
+                        row.lifecycle_reason = row.archive_reason
+                        row.archived_at = datetime.now()
+                        live_candidate_id = row.id
+                _mark_outcome_archived(
+                    db,
+                    code=code,
+                    watchlist_item_id=item_id,
+                    live_candidate_id=live_candidate_id,
+                    reason=reason or "综合决策复核归档",
+                )
+            continue
+
+        if action in ("downgrade", "deprioritize", "lower"):
+            lifecycle_status = "downgraded"
+        elif action in ("upgrade", "promote", "raise"):
+            lifecycle_status = "watching"
+        elif action in ("block", "blocked"):
+            lifecycle_status = "blocked"
+        else:
+            lifecycle_status = "watching"
+
+        fields = {
+            "lifecycle_status": lifecycle_status,
+            "lifecycle_reason": reason or f"综合决策复核：{action}",
+            "trigger_condition": review.get("trigger_condition"),
+            "invalidate_condition": review.get("invalidate_condition"),
+            "trigger_rule": _trigger_rule_from_rec(review),
+            "catalyst": review.get("catalyst"),
+            "catalyst_eta_days": review.get("catalyst_eta_days"),
+            "max_active_days": review.get("max_active_days"),
+            "target_price": review.get("target_price"),
+            "stop_loss": review.get("stop_loss"),
+            "position_size": review.get("position_size"),
+            "holding_type": review.get("holding_type"),
+        }
+        updated_item = tracker.update_watchlist_item(item_id, **fields)
+        if updated_item:
+            updated += 1
+            live_candidate = upsert_live_trigger_candidate(db, updated_item, run_id=run_id or updated_item.get("run_id") or 0)
+            if live_candidate is not None:
+                live_candidate.lifecycle_status = updated_item.get("lifecycle_status") or lifecycle_status
+                live_candidate.lifecycle_reason = updated_item.get("lifecycle_reason") or reason
+
+    if updated:
+        db.flush()
+        logger.info("[候选池复核] 已更新 %s 个待触发候选", updated)
+    return updated
+
+
+def _is_news_stage_cache_stale(
+    stage_cache: StageCache,
+    now_ts: float = None,
+    ttl_seconds: int = None,
+) -> bool:
+    """Phase A 新闻阶段缓存是否过期。
+
+    旧缓存没有 raw_news_collected_at 时回退到阶段缓存文件 mtime；新缓存超过 TTL
+    后刷新，防止上午资讯源还没放全，下午继续 Phase B 仍使用早盘新闻。
+    """
+    if not stage_cache.has("raw_news"):
+        return False
+    if ttl_seconds is None:
+        ttl_seconds = _news_stage_cache_ttl_seconds()
+    if ttl_seconds < 0:
+        return False
+    if ttl_seconds == 0:
+        return True
+    collected_at = stage_cache.get("raw_news_collected_at")
+    if collected_at is None:
+        try:
+            collected_ts = os.path.getmtime(stage_cache.path)
+        except OSError:
+            return False
+    else:
+        try:
+            collected_ts = float(collected_at)
+        except (TypeError, ValueError):
+            return True
+    now_ts = time.time() if now_ts is None else now_ts
+    return now_ts - collected_ts > ttl_seconds
+
+
+def _invalidate_news_stage_cache(stage_cache: StageCache, ai_cache_path: str = None):
+    """清掉依赖旧 raw_news 的阶段缓存，保留行情类缓存。"""
+    stage_cache.drop(*_NEWS_STAGE_DEPENDENT_KEYS)
+    if ai_cache_path and os.path.exists(ai_cache_path):
+        try:
+            os.remove(ai_cache_path)
+        except OSError as e:
+            logger.warning(f"[A1/8] 删除旧 AI 新闻缓存失败: {e}")
+
+
+def run_full_pipeline(
+    db: Session,
+    run_id: int,
+    config_overrides: dict = None,
+    pause_after_phase_a: bool = True,
+):
+    """执行完整分析流程（带阶段级缓存续跑 + 两阶段暂停）
+
+    Phase A（早盘新闻段）：
+      Step 1 采集新闻 → Step 4a AI 评分 → 暂停（等待人工"继续"）
+    Phase B（盘中行情段）：
+      Step 2 行情/宏观 → Step 3 全量A股快照 → Step 4b 综合报告 →
+      Step 5 持仓/推荐 → Step 6 实盘建议 → Step 7 钉钉推送
+
+    每个阶段跑完都会把结果落盘到 StageCache；下次如果同 run_id 再次进入本函数
+    （典型场景：/pipeline/resume 重用失败的 run_id 或 /pipeline/continue 接续 Phase B），
+    已完成的阶段会直接从缓存加载，跳过该阶段的 API 调用和 DB 写入。
+    全部成功后清除所有缓存。
+
+    pause_after_phase_a:
+        True  - 默认。Phase A 完成后落 paused 状态并返回，等待 /pipeline/continue
+        False - 不暂停，跑完整条流水线（用于 /pipeline/continue 接续）
+    """
+    init_legacy_path()
+
+    # 应用配置覆盖
+    if config_overrides:
+        patch_legacy_config(
+            ai_config=config_overrides.get("ai"),
+            news_config=config_overrides.get("news_sources"),
+            api_keys=config_overrides.get("api_keys"),
+            scoring_config=config_overrides.get("scoring"),
+            notification_config=config_overrides.get("notification"),
+        )
+
+    # 设置日志 run_id
+    set_current_run_id(run_id)
+
+    # 更新运行状态
+    _pipeline_state.update(running=True, run_id=run_id, progress=0)
+
+    run = db.get(AnalysisRun, run_id)
+    run.status = "running"
+    run.started_at = run.started_at or datetime.now()
+    run.error_msg = None
+    db.commit()
+
+    # 所有阶段写入的"日期字段"统一以 run 的启动日期为准，而非 datetime.now()：
+    # 跨 0 点运行时，才不会把昨天发起的分析记成今天的持仓/推荐/报告。
+    _run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
+    try:
+        from app.services.manual_ai_service import get_ai_mode
+        pipeline_ai_mode = get_ai_mode(db, "pipeline_main")
+        live_advice_mode = get_ai_mode(db, "live_advice")
+    except Exception:
+        pipeline_ai_mode = "api"
+        live_advice_mode = "api"
+
+    # 阶段缓存 & AI 缓存路径，两个都以 run_id 为 key
+    stage_cache = StageCache(_stage_cache_path(run_id))
+    ai_cache_path = _ai_cache_path(run_id)
+    is_resume = bool(stage_cache.data) or os.path.exists(ai_cache_path)
+    if is_resume:
+        logger.info(f"[续跑] run#{run_id} 检测到阶段缓存，从最近一个已完成阶段继续")
+
+    try:
+        # 导入 legacy 模块
+        from collectors.news_collector import NewsCollector
+        from collectors.akshare_collector import AkshareCollector
+        from collectors.macro_collector import MacroCollector
+        from collectors.stock_universe import StockUniverse
+        from utils.trading_calendar import is_trading_day, next_trading_day, trading_status
+        from analyzer.claude_analyzer import ClaudeAnalyzer, AIAnalysisInterrupted
+        from tracker.position_tracker import PositionTracker
+        from tracker.stock_recommender import StockRecommender
+        from notifier.dingtalk import DingTalkNotifier
+        # 注意：不要在此处 import os —— 顶层已经导入；在函数内再 import 会让 os
+        # 变成整个函数的局部变量，导致 import 语句之前的 os.xxx 触发 UnboundLocalError。
+
+        # ════════════════════════ Phase A：早盘新闻段 ════════════════════════
+        # ── Step 1: 采集新闻 ──
+        phase_a_done_before_news_refresh = stage_cache.has("phase_a_done")
+        if _is_news_stage_cache_stale(stage_cache):
+            collected_at = stage_cache.get("raw_news_collected_at")
+            try:
+                age_seconds = int(time.time() - float(collected_at))
+            except (TypeError, ValueError):
+                age_seconds = -1
+            logger.info(
+                f"[A1/8] 阶段新闻缓存已过期"
+                f"{f' ({age_seconds}s)' if age_seconds >= 0 else ''}，重新采集并重评"
+            )
+            _invalidate_news_stage_cache(stage_cache, ai_cache_path)
+
+        if stage_cache.has("raw_news"):
+            raw_news = stage_cache.get("raw_news")
+            _pipeline_state.update(current_step="采集新闻资讯", progress=10)
+            logger.info(f"[A1/8] 缓存命中：复用 {len(raw_news)} 条新闻，跳过采集")
+        else:
+            _pipeline_state.update(current_step="采集新闻资讯", progress=10)
+            logger.info("[A1/8] 采集新闻资讯...")
+            raw_news = NewsCollector().collect()
+            logger.info(f"  原始资讯: {len(raw_news)} 条")
+            stage_cache.set("raw_news", raw_news)
+            stage_cache.set("raw_news_collected_at", time.time())
+
+        # ── Step 4a: AI 评分（不依赖行情数据，只依赖新闻文本） ──
+        if stage_cache.has("analyzed_news"):
+            analyzed_news = stage_cache.get("analyzed_news")
+            _pipeline_state.update(current_step="AI分析打分", progress=40)
+            logger.info(f"[A2/8] 缓存命中：复用 {len(analyzed_news)} 条 AI 评分结果")
+        else:
+            if pipeline_ai_mode == "manual":
+                from app.services.manual_ai_service import (
+                    TASK_PIPELINE_SCORING,
+                    build_pipeline_scoring_input,
+                    create_task,
+                    mark_run_manual_waiting,
+                )
+                task = create_task(
+                    db,
+                    TASK_PIPELINE_SCORING,
+                    run_id=run.id,
+                    input_ref={
+                        "stage_cache_path": stage_cache.path,
+                        "raw_news_count": len(raw_news),
+                    },
+                    input_json=build_pipeline_scoring_input(run.id, raw_news),
+                )
+                message = f"新闻采集完成，等待手动 AI 新闻打分（task#{task.id}）"
+                logger.info(f"[A2/8] {message}")
+                mark_run_manual_waiting(
+                    db, run, task,
+                    phase="after_news_collection",
+                    message=message,
+                    progress=25,
+                )
+                return {
+                    "status": "manual_waiting",
+                    "task_id": task.id,
+                    "task_type": TASK_PIPELINE_SCORING,
+                    "phase": "after_news_collection",
+                }
+            _pipeline_state.update(current_step="AI分析打分", progress=25)
+            logger.info(f"[A2/8] AI 分析资讯打分... ai_cache={ai_cache_path}")
+            # B1：使用实例属性，不再写类级状态（避免并发污染）
+            analyzer = ClaudeAnalyzer()
+            analyzer._disk_cache_path = ai_cache_path
+            # market_data / macro_data 在评分阶段未真正使用，传空 dict 即可；
+            # 待 Phase B 拿到真实行情后再生成 summary/risks/operations。
+            analyzed_news = analyzer.analyze_batch(
+                raw_news, {}, {}, cache_path=ai_cache_path
+            )
+            stage_cache.set("analyzed_news", analyzed_news)
+
+        # 如果这是 Phase B 失败后的 resume，旧新闻过期会触发重抓/重评，但用户意图
+        # 仍是继续完整流水线，不应重新停在 Phase A。
+        if phase_a_done_before_news_refresh and not stage_cache.has("phase_a_done"):
+            stage_cache.set("phase_a_done", True)
+
+        # 读取已 patch 后的实际阈值（用户在配置页修改后这里立即生效）
+        try:
+            from config import HIGH_VALUE_THRESHOLD as _HVT, MID_VALUE_THRESHOLD as _MVT
+        except Exception:
+            _HVT, _MVT = 8.0, 6.5
+        high_value = [n for n in analyzed_news if n.get("score", 0) >= _HVT]
+        mid_value = [n for n in analyzed_news if _MVT <= n.get("score", 0) < _HVT]
+        logger.info(f"  高价值(≥{_HVT}): {len(high_value)} 条 | 中价值(≥{_MVT}): {len(mid_value)} 条")
+
+        # ── Phase A 结束 → 暂停（等用户点"继续 Phase B"再做行情/推荐） ──
+        # 二次进入时（比如 /pipeline/resume 救一个失败的 Phase B），phase_a_done 已经在缓存里，
+        # 直接放行进 Phase B；只有首次跑完 Phase A 且调用方要求暂停，才落 paused 状态。
+        if pause_after_phase_a and not stage_cache.has("phase_a_done"):
+            run.status = "paused"
+            run.error_msg = json.dumps({
+                "__paused__": True,
+                "phase": "after_news_scoring",
+                "high_value": len(high_value),
+                "mid_value":  len(mid_value),
+                "total_news": len(analyzed_news),
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }, ensure_ascii=False)
+            db.commit()
+            stage_cache.set("phase_a_done", True)
+            _pipeline_state.update(
+                running=False,
+                current_step=f"新闻分析完成（高价值 {len(high_value)}），等待人工继续",
+                progress=50,
+                paused_run_id=run.id,
+            )
+            logger.info("=" * 60)
+            logger.info(
+                f"Phase A 完成（{len(analyzed_news)} 条新闻 / 高价值 {len(high_value)}）。"
+                f"等待 /pipeline/continue 触发 Phase B（行情 + 推荐 + 实盘建议）"
+            )
+            set_current_run_id(None)
+            return {"status": "paused", "phase": "after_news_scoring"}
+
+        # ════════════════════════ Phase B：盘中行情段 ════════════════════════
+        # ── Step 2: 采集行情 + 宏观 ──
+        if stage_cache.has("market_data") and stage_cache.has("macro_data"):
+            market_data = stage_cache.get("market_data")
+            macro_data = stage_cache.get("macro_data")
+            _pipeline_state.update(current_step="采集行情与宏观数据", progress=58)
+            logger.info("[B1/8] 缓存命中：复用行情与宏观数据")
+        else:
+            _pipeline_state.update(current_step="采集行情与宏观数据", progress=55)
+            logger.info("[B1/8] 采集行情与宏观数据...")
+            market_data = AkshareCollector().collect()
+            macro_data = MacroCollector().collect()
+            _save_indices(db, market_data, target_date=run.run_date)
+            stage_cache.set("market_data", market_data)
+            stage_cache.set("macro_data", macro_data)
+
+        # ── Step 3: 全量A股快照 ──
+        if stage_cache.has("snapshot"):
+            snapshot = stage_cache.get("snapshot")
+            _pipeline_state.update(current_step="采集全量A股快照", progress=62)
+            logger.info(f"[B2/8] 缓存命中：复用 {len(snapshot)} 只股票的快照")
+        else:
+            _pipeline_state.update(current_step="采集全量A股快照", progress=60)
+            logger.info("[B2/8] 采集全量A股行情快照...")
+            snapshot = StockUniverse().get_market_snapshot(use_cache=True)
+            logger.info(f"  行情快照: {len(snapshot)} 只")
+            _save_snapshots(db, snapshot, target_date=run.run_date)
+            stage_cache.set("snapshot", snapshot)
+
+        # ── Step 4b: 综合报告（summary / risks / operations，依赖行情） ──
+        if (stage_cache.has("summary") and stage_cache.has("risks")
+                and stage_cache.has("operations")):
+            summary = stage_cache.get("summary")
+            risks = stage_cache.get("risks")
+            operations = stage_cache.get("operations")
+            _pipeline_state.update(current_step="生成综合报告", progress=68)
+            logger.info("[B3/8] 缓存命中：复用综合报告（summary/risks/operations）")
+        else:
+            if pipeline_ai_mode == "manual":
+                from app.services.manual_ai_service import (
+                    TASK_PIPELINE_DECISION,
+                    build_pipeline_decision_input,
+                    create_task,
+                    mark_run_manual_waiting,
+                )
+                task = create_task(
+                    db,
+                    TASK_PIPELINE_DECISION,
+                    run_id=run.id,
+                    input_ref={
+                        "stage_cache_path": stage_cache.path,
+                        "analyzed_news_count": len(analyzed_news),
+                        "snapshot_count": len(snapshot or {}),
+                    },
+                    input_json=build_pipeline_decision_input(db, run.id),
+                )
+                message = f"行情快照完成，等待手动 AI 综合决策（task#{task.id}）"
+                logger.info(f"[B3/8] {message}")
+                mark_run_manual_waiting(
+                    db, run, task,
+                    phase="after_market_snapshot",
+                    message=message,
+                    progress=65,
+                )
+                return {
+                    "status": "manual_waiting",
+                    "task_id": task.id,
+                    "task_type": TASK_PIPELINE_DECISION,
+                    "phase": "after_market_snapshot",
+                }
+            _pipeline_state.update(current_step="生成综合报告", progress=65)
+            logger.info("[B3/8] 生成综合报告（summary/risks/operations）...")
+            # B1：实例级 cache。三次提取共享同一 analyzer 实例的内存 cache，
+            # 不互染其它并发请求。
+            analyzer = ClaudeAnalyzer()
+            analyzer._disk_cache_path = ai_cache_path
+            summary = analyzer.generate_summary(analyzed_news, market_data)
+            risks = analyzer.generate_risks(analyzed_news, market_data)
+            operations = analyzer.generate_operation_table(analyzed_news)
+            _save_analysis(db, run_id, analyzed_news, summary, risks, operations)
+            stage_cache.set("summary", summary)
+            stage_cache.set("risks", risks)
+            stage_cache.set("operations", operations)
+
+        # ── Step 5: 持仓追踪 + 股票推荐 ──
+        # 该阶段会写 tracker JSON（有副作用），所以缓存命中时整段跳过。
+        tracker = PositionTracker()
+        _restore_db_positions_into_tracker(db, tracker)
+        _restore_db_closed_positions_into_tracker(db, tracker)
+        recommender = StockRecommender()
+
+        if stage_cache.has("rec_result") and stage_cache.has("review_result"):
+            rec_result = stage_cache.get("rec_result")
+            review_result = stage_cache.get("review_result")
+            review_input_positions = stage_cache.get("review_input_positions")
+            _pipeline_state.update(current_step="持仓追踪与推荐", progress=75)
+            logger.info("[B4/8] 缓存命中：复用持仓追踪与推荐结果")
+            # 行情价格每次都刷新（不算副作用，只是更新内存中的持仓当前价）
+            try:
+                tracker.update_prices(snapshot)
+            except Exception as e:
+                logger.warning(f"  tracker.update_prices 失败（忽略）: {e}")
+            if review_input_positions is None:
+                review_input_positions = _clone_positions(tracker.get_open_positions())
+            today_is_trading = is_trading_day()
+            next_td = next_trading_day()
+        else:
+            _pipeline_state.update(current_step="持仓追踪与推荐", progress=65)
+            logger.info("[B4/8] 持仓追踪 + 股票推荐...")
+
+            tracker.update_prices(snapshot)
+
+            # 先计算是否交易日，买卖都要共享这个判断
+            today_is_trading = is_trading_day()
+            next_td = next_trading_day()
+
+            # 复盘学习闭环：把最近 5 天的复盘反思+关注事件喂给 review/buy 两次 AI
+            try:
+                from app.services.retrospect_context import build_retrospect_context
+                retrospect_ctx = build_retrospect_context(db, days=5, max_records=3)
+                if retrospect_ctx:
+                    logger.info(f"  [学习闭环] 注入最近复盘上下文 {len(retrospect_ctx)} 字符")
+            except Exception as e:
+                logger.warning(f"  [学习闭环] 复盘上下文构造失败（不影响流程）: {e}")
+                retrospect_ctx = ""
+
+            open_positions = tracker.get_open_positions()
+            review_input_positions = _clone_positions(open_positions)
+            # 结构化因子层：先用本地 DB/snapshot 给候选池和持仓补压缩分数；
+            # 持仓数量通常很少，再允许远端补个股资金流/财务质量，避免大批量抓取拖慢 pipeline。
+            factor_map = {}
+            try:
+                from app.services.factor_service import build_factor_map
+                open_codes = [p.get("code", "") for p in open_positions if p.get("code")]
+                candidate_codes = recommender.select_candidate_codes(snapshot, analyzed_news)
+                factor_codes = list(dict.fromkeys(open_codes + candidate_codes))
+                factor_map = build_factor_map(
+                    db, factor_codes, snapshot=snapshot,
+                    target_date=run.run_date or date.today(),
+                    allow_remote=False,
+                )
+                remote_codes = []
+                if open_codes and len(open_codes) <= 20:
+                    remote_codes.extend(open_codes)
+                elif open_codes:
+                    logger.info(
+                        f"  [因子层] 持仓 {len(open_codes)} 只，跳过逐股远端补源，仅使用本地历史/快照"
+                    )
+                # 候选池只对排序后的前 25 只补资金流/财务，避免 80 只全量远端抓取拖慢 pipeline。
+                remote_codes.extend(candidate_codes[:25])
+                remote_codes = list(dict.fromkeys([c for c in remote_codes if c]))
+                if remote_codes:
+                    factor_map.update(build_factor_map(
+                        db, remote_codes, snapshot=snapshot,
+                        target_date=run.run_date or date.today(),
+                        allow_remote=True,
+                    ))
+                logger.info(f"  [因子层] 已构建 {len(factor_map)} 只股票的结构化因子")
+            except Exception as e:
+                logger.warning(f"  [因子层] 构建失败（降级为无因子，不影响主流程）: {e}")
+            review_result = {}
+            if open_positions:
+                review_result = recommender.review_positions(
+                    review_input_positions, analyzed_news, snapshot,
+                    retrospect_context=retrospect_ctx,
+                    factor_map=factor_map,
+                )
+
+                # 关键修复：sell/reduce 的成交价必须用 snapshot 当日真实价，
+                # AI 给的 exit_price 只是"理想价"，按它走会和实盘脱节。
+                # 缺快照时用 AI 价兜底并打日志，避免静默错。
+                def _market_price(code: str, ai_price: float, label: str) -> float:
+                    snap_p = float((snapshot.get(code) or {}).get("price") or 0)
+                    if snap_p > 0:
+                        return snap_p
+                    if ai_price > 0:
+                        logger.warning(
+                            f"  [{label}] {code} 当日快照缺失，回退用 AI 参考价 {ai_price}（可能不准）"
+                        )
+                        return float(ai_price)
+                    return 0.0
+
+                # ── 卖出建议（高紧迫度）：统一进待卖区，由盘中分钟监控触发执行 ──
+                for sell in review_result.get("sell_recommendations", []):
+                    if sell.get("urgency") != "high":
+                        continue
+                    code = sell.get("code", "")
+                    pos_id = next(
+                        (p["id"] for p in open_positions if p["code"] == code), None
+                    )
+                    if not pos_id:
+                        continue
+                    actual_exit = _market_price(code, sell.get("exit_price", 0) or 0, "卖出")
+                    tracker.add_to_pending_sells(
+                        position_id=pos_id,
+                        code=code,
+                        name=sell.get("name", ""),
+                        exit_price=actual_exit,
+                        exit_reason=sell.get("exit_reason", "AI推荐止损"),
+                        urgency=sell.get("urgency", "high"),
+                        is_reduce=False,
+                        trigger_condition=sell.get("trigger_condition", ""),
+                    )
+
+                # ── 减仓建议：统一进待卖区（is_reduce=True），由盘中分钟监控触发执行 ──
+                reduce_list = list(review_result.get("reduce_recommendations", []))
+                # hold_reviews 里 action 含"减仓"的也算减仓信号
+                for r in review_result.get("hold_reviews", []):
+                    if "减仓" in str(r.get("action", "")):
+                        reduce_list.append(r)
+                for rec in reduce_list:
+                    code = rec.get("code", "")
+                    pos_id = next(
+                        (p["id"] for p in open_positions if p["code"] == code), None
+                    )
+                    if not pos_id:
+                        continue
+                    reduce_to = rec.get("reduce_to") or rec.get("target_size") or ""
+                    reason = rec.get("reduce_reason") or rec.get("suggestion") or rec.get("action") or "AI建议减仓"
+                    actual_exit = _market_price(code, rec.get("exit_price", 0) or 0, "减仓")
+                    tracker.add_to_pending_sells(
+                        position_id=pos_id,
+                        code=code,
+                        name=rec.get("name", ""),
+                        exit_price=actual_exit,
+                        exit_reason=reason,
+                        urgency=rec.get("urgency", "medium"),
+                        is_reduce=True,
+                        reduce_to=reduce_to,
+                        trigger_condition=rec.get("trigger_condition", ""),
+                    )
+
+            _pipeline_state.update(current_step="生成买入推荐", progress=75)
+            rec_result = recommender.recommend_buys(
+                analyzed_news=analyzed_news,
+                snapshot=snapshot,
+                positions_summary=tracker.get_summary(),
+                market_data=market_data,
+                retrospect_context=retrospect_ctx,
+                factor_map=factor_map,
+            )
+
+            # ── 价格回填：AI schema 已不再输出 entry_price/exit_price，
+            # 但下游消费方（钉钉模板/前端旧模板/Recommendation 落库）仍按
+            # 这两个字段读价格。统一在这里用 snapshot 真实市场价 + tracker 持仓现价
+            # 回填到原 dict，让所有消费方都拿到正确数字。
+            _backfill_prices_into_rec(rec_result, snapshot)
+            _backfill_prices_into_review(review_result, snapshot, tracker)
+
+            if today_is_trading:
+                # 第二批：事件驱动 watchlist 自动降级。每个 watching 项有
+                # max_active_days，超期未激活的归档到 watchlist_archive。
+                # 每天 pipeline 跑一次，幂等。
+                try:
+                    archived = tracker.archive_stale_watchlist(_run_date_str)
+                    if archived:
+                        logger.info(f"  [待买区归档] {len(archived)} 只超期未触发，已归档")
+                except Exception as e:
+                    logger.warning(f"  [待买区归档] 失败（不影响流程）: {e}")
+
+                logger.info("  [待买/待卖区] 交易日不再由流程直接激活，交给盘中待触发监控执行")
+
+            _apply_candidate_lifecycle_reviews(db, tracker, rec_result, run_id=run.id)
+
+            def _mark_buy_candidate(
+                rec: dict,
+                status: str,
+                *,
+                reason: str = "",
+                watch_item: dict = None,
+                live_candidate=None,
+                position_id: str = "",
+            ):
+                rec["candidate_status"] = status
+                if reason:
+                    rec["skip_reason"] = reason
+                if watch_item:
+                    rec["watchlist_item_id"] = watch_item.get("id", "")
+                if live_candidate is not None:
+                    rec["live_candidate_id"] = getattr(live_candidate, "id", None)
+                if position_id:
+                    rec["position_id"] = position_id
+
+            for rec in rec_result.get("buy_recommendations", []):
+                code = rec.get("code", "")
+                if not code:
+                    _mark_buy_candidate(rec, "skipped_no_code", reason="缺少股票代码")
+                    continue
+                is_add = rec.get("is_add_position", False)
+                if is_add:
+                    existing = next((p for p in tracker.get_open_positions() if p["code"] == code), None)
+                    if not existing:
+                        # 没有原持仓就当新建仓走下面流程
+                        pass
+                    else:
+                        # 加仓建议也不再交易日立即执行；统一进入待触发池。
+                        snap_p = snapshot.get(code, {}).get("price", 0)
+                        ref_price = snap_p or rec.get("entry_price") or 0
+                        if today_is_trading:
+                            logger.info(
+                                f"  [加仓候选] {rec.get('name', code)}({code}) 进入待触发池，"
+                                "不在流程中立即加仓"
+                            )
+                        watch_item = tracker.add_to_watchlist(
+                            code=code, name=rec.get("name", code),
+                            ref_price=ref_price or existing.get("current_price", 0),
+                            reason=rec.get("reason", "AI建议加仓"),
+                            target_price=rec.get("target_price", 0) or existing.get("target_price", 0),
+                            stop_loss=rec.get("stop_loss", 0) or existing.get("stop_loss", 0),
+                            position_size=rec.get("position_size", ""),
+                            holding_type=rec.get("holding_type", existing.get("holding_type", "")),
+                            news_title=rec.get("related_news", ""),
+                            recommend_date=_run_date_str,
+                            catalyst=rec.get("catalyst", ""),
+                            is_add_position=True,
+                            target_position_id=existing["id"],
+                            trigger_condition=rec.get("trigger_condition", ""),
+                            invalidate_condition=rec.get("invalidate_condition", ""),
+                            catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
+                            max_active_days=rec.get("max_active_days", 21) or 21,
+                            run_id=run.id,
+                            trigger_rule=_trigger_rule_from_rec(rec),
+                            lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
+                            lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                        )
+                        if watch_item:
+                            live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
+                            _mark_buy_candidate(
+                                rec, "accepted",
+                                watch_item=watch_item,
+                                live_candidate=live_candidate,
+                            )
+                        else:
+                            _mark_buy_candidate(
+                                rec, "skipped_duplicate_watchlist",
+                                reason="同一持仓已有加仓待触发候选",
+                            )
+                        continue
+
+                in_open = any(p["code"] == code for p in tracker.get_open_positions())
+                # 新建仓的去重不算加仓待买项
+                existing_watch = next(
+                    (
+                        w for w in tracker.get_watchlist()
+                        if (not w.get("is_add_position")) and w["code"] == code
+                    ),
+                    None,
+                )
+                in_watchlist = existing_watch is not None
+                if in_open:
+                    _mark_buy_candidate(rec, "skipped_existing_position", reason="标的已在持仓中")
+                    continue
+                if in_watchlist:
+                    _mark_buy_candidate(
+                        rec, "skipped_duplicate_watchlist",
+                        reason="标的已在待触发池中",
+                        watch_item=existing_watch,
+                    )
+                    continue
+
+                # 价格取值策略（AI schema 已去掉 entry_price，全部用市场快照价）：
+                #   交易日：用 snapshot 真实当日价。无快照则跳过——不允许 AI 价兜底。
+                #   非交易日：用 snapshot 最新价；缺则跳过（无市场价不能下单）。
+                snap_price = snapshot.get(code, {}).get("price", 0) or 0
+                if not snap_price:
+                    logger.warning(f"  [买入] {code} 当日行情快照缺失，跳过以防 entry_price 失真")
+                    _mark_buy_candidate(rec, "skipped_missing_snapshot", reason="当日行情快照缺失")
+                    continue
+                ref_price = snap_price
+
+                # 盘中触发改造：无论交易日/非交易日，tracker buy 都先进入待触发池。
+                # 只有后续 trigger_monitor 明确判定突破/回踩/放量等条件满足时，才转持仓。
+                if today_is_trading:
+                    logger.info(
+                        f"  [买入候选] {rec.get('name', code)}({code}) 进入待触发池，"
+                        "不在早盘流程中立即开仓"
+                    )
+                watch_item = tracker.add_to_watchlist(
+                    code=code, name=rec.get("name", code), ref_price=ref_price,
+                    reason=rec.get("reason", ""),
+                    target_price=rec.get("target_price", ref_price * 1.2),
+                    stop_loss=rec.get("stop_loss", ref_price * 0.92),
+                    position_size=rec.get("position_size", "轻仓5%"),
+                    holding_type=rec.get("holding_type", "中线3-6月"),
+                    news_title=rec.get("related_news", ""),
+                    recommend_date=_run_date_str,
+                    catalyst=rec.get("catalyst", ""),
+                    # 第二批：事件驱动语义
+                    trigger_condition=rec.get("trigger_condition", ""),
+                    invalidate_condition=rec.get("invalidate_condition", ""),
+                    catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
+                    max_active_days=rec.get("max_active_days", 21) or 21,
+                    run_id=run.id,
+                    trigger_rule=_trigger_rule_from_rec(rec),
+                    lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
+                    lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                )
+                if watch_item:
+                    live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
+                    _mark_buy_candidate(
+                        rec, "accepted",
+                        watch_item=watch_item,
+                        live_candidate=live_candidate,
+                    )
+                else:
+                    _mark_buy_candidate(rec, "skipped_duplicate_watchlist", reason="待触发池已存在该标的")
+
+            # 复盘闭环：买入推荐先标记 accepted/skipped，再落库 outcome。
+            # 这样 outcome 只对真正进入待触发池的候选保持 pending；被去重/缺价跳过的推荐不参与交易盈亏。
+            _save_recommendations(
+                db, run_id, rec_result, review_result,
+                rec_date=run.run_date or date.today(),
+                snapshot=snapshot,
+                sector_lookup=lambda code, name: _lookup_sector(db, code, name),
+            )
+
+            _sync_positions_to_db(db, tracker, review_result=review_result)
+            stage_cache.set("rec_result", rec_result)
+            stage_cache.set("review_result", review_result)
+            stage_cache.set("review_input_positions", review_input_positions)
+
+        current_open_positions = tracker.get_open_positions()
+        tracking_positions, new_tracking_positions = _build_tracking_context(
+            review_input_positions,
+            current_open_positions,
+        )
+
+        # PDF 模块已停用：保留分析、实盘建议、钉钉推送等下游流程不变。
+        output_path = None
+        logger.info("[B5/7] PDF 模块已停用，跳过报告文件生成")
+
+        # 先标记完成：让后续 Step 7（实盘建议）能在"高价值新闻"查询里
+        # 命中本次 run（generate_live_advice 过滤 status==completed 的 run）
+        run.status = "completed"
+        run.completed_at = datetime.now()
+        run.total_news = len(analyzed_news)
+        run.high_value_count = len(high_value)
+        run.mid_value_count = len(mid_value)
+        run.pdf_path = output_path
+        run.error_msg = None
+        db.commit()
+
+        # ── Step 7: 实盘运营 AI 建议（账户存在才生成；失败不影响流程完成）──
+        _pipeline_state.update(current_step="生成实盘 AI 建议", progress=92)
+        live_advice = None
+        try:
+            if live_advice_mode == "manual":
+                from app.services.manual_ai_service import (
+                    TASK_LIVE_ADVICE,
+                    build_manual_state_audit,
+                    create_task,
+                    get_manual_workflow_guardrails,
+                    get_task_schema,
+                    mark_run_manual_waiting,
+                )
+                from app.api.live_trading import ACCOUNT_ID, _account_payload, _build_advice_prompt
+                from app.models.live_trading import LiveAccount
+                acc = db.query(LiveAccount).filter(LiveAccount.id == ACCOUNT_ID).first()
+                if acc:
+                    payload = _account_payload(db, acc)
+                    prompt, ctx = _build_advice_prompt(db, acc, payload, run_id=run.id)
+                    task = create_task(
+                        db,
+                        TASK_LIVE_ADVICE,
+                        run_id=run.id,
+                        input_ref={"source": "pipeline", "run_id": run.id},
+                        input_json={
+                            "source": "pipeline",
+                            "run_id": run.id,
+                            "prompt": prompt,
+                            "context": ctx,
+                            "account_payload": payload,
+                            "workflow_guardrails": get_manual_workflow_guardrails(TASK_LIVE_ADVICE),
+                            "state_audit": build_manual_state_audit(
+                                db,
+                                run.id,
+                                task_type=TASK_LIVE_ADVICE,
+                            ),
+                            "output_schema": get_task_schema(TASK_LIVE_ADVICE),
+                        },
+                    )
+                    logger.info(f"[B6/7] 实盘建议为 manual 模式，已创建 task#{task.id}")
+                    # API 主流程 + 手动实盘建议时，不能提前清缓存或推送日报。
+                    # 等 task 应用后由 finalize_manual_pipeline_after_live_advice 统一发完整日报。
+                    run.completed_at = None
+                    mark_run_manual_waiting(
+                        db,
+                        run,
+                        task,
+                        phase="after_pipeline_decision",
+                        message=f"等待手动 AI 实盘建议（task#{task.id}）",
+                        progress=95,
+                    )
+                    return {
+                        "status": "manual_waiting",
+                        "task_id": task.id,
+                        "task_type": TASK_LIVE_ADVICE,
+                        "phase": "after_pipeline_decision",
+                    }
+                else:
+                    logger.info("[B6/7] 实盘账户未初始化，跳过 AI 建议")
+            else:
+                from app.api.live_trading import generate_live_advice
+                live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)
+                if live_advice:
+                    logger.info(f"[B6/7] 实盘 AI 建议已生成 (id={live_advice['id']}, "
+                                f"continuity={live_advice['continuity']}, "
+                                f"actions={len(live_advice['actions'])})")
+                else:
+                    logger.info("[B6/7] 实盘账户未初始化，跳过 AI 建议")
+        except Exception as e:
+            logger.warning(f"  实盘 AI 建议生成失败（不影响流程）: {e}")
+
+        # ── Step 8: 钉钉推送（含实盘建议；失败不影响流程完成）──
+        _pipeline_state.update(current_step="钉钉推送", progress=97)
+        try:
+            notifier = DingTalkNotifier()
+            if notifier.has_targets:
+                logger.info("[B7/7] 推送钉钉通知...")
+                notifier.send_daily_report(
+                    rec_result=rec_result,
+                    open_positions=tracking_positions,
+                    review_result=review_result, operations=operations,
+                    tracker_stats=tracker.get_stats(),
+                    watchlist=tracker.get_watchlist(),
+                    is_trading_day=today_is_trading,
+                    next_trading_day=str(next_td),
+                    report_date=_run_date_str,
+                    live_advice=live_advice,
+                    new_positions_count=len(new_tracking_positions),
+                )
+            else:
+                logger.info("[B7/7] 未配置 DINGTALK_WEBHOOK，跳过推送")
+        except Exception as e:
+            logger.warning(f"  钉钉推送失败: {e}")
+
+        # ── 推荐结果回填（复盘闭环）──
+        # 把今天能算的 outcome 都填一遍：今天产出的推荐还没出 1d，但可以
+        # 顺便把过去几天的 pnl_3d/5d/10d 填完。失败不影响流程。
+        try:
+            from app.services import outcome_backfill
+            stats = outcome_backfill.run_for_today(db)
+            logger.info(
+                f"  [outcome 回填] 扫描 {stats['scanned']} / 更新 {stats['updated']} / "
+                f"近 30 天已完成 {stats['fully_done']}"
+            )
+        except Exception as e:
+            logger.warning(f"  [outcome 回填] 失败（不影响流程）: {e}")
+
+        # 成功完成 → 清除本次 run 的所有缓存（阶段缓存 + AI 批次缓存）。
+        # 注意：manual live advice 分支会在上面提前 return，缓存需留给最终收尾推送。
+        try:
+            stage_cache.clear()
+        except Exception as e:
+            logger.warning(f"清除阶段缓存失败: {e}")
+        try:
+            ClaudeAnalyzer.clear_cache(ai_cache_path)
+        except Exception:
+            pass
+
+        _pipeline_state.update(
+            running=False, current_step="完成", progress=100,
+            interrupted_run_id=None,
+        )
+        logger.info("=" * 60)
+        logger.info("流程完成")
+        set_current_run_id(None)
+
+        return {"status": "completed", "pdf_path": None}
+
+    except AIAnalysisInterrupted as e:
+        # AI 多次重试失败 → 保留缓存，标记为 interrupted，允许后续续跑
+        logger.error(f"Pipeline 在 AI 阶段中断: {e}")
+        meta = {
+            "__interrupted__": True,
+            "cache_path": e.cache_path,
+            "stage":      e.stage,
+            "done":       e.done,
+            "total":      e.total,
+            "reason":     e.reason,
+            "at":         datetime.now().isoformat(timespec="seconds"),
+        }
+        run.status       = "interrupted"
+        run.error_msg    = json.dumps(meta, ensure_ascii=False)
+        run.completed_at = datetime.now()
+        db.commit()
+        _pipeline_state.update(
+            running=False,
+            current_step=f"已中断（{e.stage} {e.done}/{e.total}）",
+            progress=0,
+            interrupted_run_id=run_id,
+        )
+        set_current_run_id(None)
+        # 不再 raise，让线程优雅退出——中断是预期路径
+        return {"status": "interrupted", "meta": meta}
+
+    except Exception as e:
+        logger.error(f"Pipeline 执行失败: {e}", exc_info=True)
+        run.status = "failed"
+        run.error_msg = str(e)
+        run.completed_at = datetime.now()
+        db.commit()
+        _pipeline_state.update(running=False, current_step="失败", progress=0)
+        set_current_run_id(None)
+        raise
+
+
+def apply_manual_pipeline_decision(
+    db: Session,
+    run_id: int,
+    payload: dict,
+    *,
+    push_dingtalk: bool = True,
+) -> dict:
+    """应用手动 pipeline 决策输出。
+
+    该函数只服务 manual 模式：Phase A/B 的采集、评分、行情快照已经在
+    StageCache 中，人工提交 summary/risks/operations/review/rec 后，仍由
+    服务端执行价格回填、待触发池、持仓同步、outcome 和钉钉推送。
+    """
+    init_legacy_path()
+    from utils.trading_calendar import is_trading_day, next_trading_day
+    from tracker.position_tracker import PositionTracker
+    from notifier.dingtalk import DingTalkNotifier
+    from app.services.config_service import get_notification_config_dict
+
+    run = db.get(AnalysisRun, run_id)
+    if not run:
+        raise ValueError("关联 run 不存在")
+
+    stage_cache = StageCache(_stage_cache_path(run_id))
+    analyzed_news = stage_cache.get("analyzed_news", [])
+    market_data = stage_cache.get("market_data", {})
+    snapshot = stage_cache.get("snapshot", {})
+    if not analyzed_news:
+        raise ValueError("缺少 analyzed_news，请先完成手动新闻评分")
+    if not snapshot:
+        raise ValueError("缺少 snapshot，请先让流程跑到行情快照阶段")
+
+    summary = payload.get("summary") or []
+    risks = payload.get("risks") or []
+    operations = payload.get("operations") or []
+    review_result = payload.get("review_result") or {}
+    rec_result = payload.get("rec_result") or {}
+    if not isinstance(review_result, dict):
+        raise ValueError("review_result 必须是 object")
+    if not isinstance(rec_result, dict):
+        raise ValueError("rec_result 必须是 object")
+
+    tracker = PositionTracker()
+    _restore_db_positions_into_tracker(db, tracker)
+    _restore_db_closed_positions_into_tracker(db, tracker)
+    try:
+        tracker.update_prices(snapshot)
+    except Exception as e:
+        logger.warning(f"[manual-ai] tracker.update_prices 失败（忽略）: {e}")
+
+    today_is_trading = is_trading_day()
+    next_td = next_trading_day()
+    run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
+    open_positions = tracker.get_open_positions()
+    review_input_positions = _clone_positions(open_positions)
+
+    def _market_price(code: str, fallback: float = 0.0) -> float:
+        try:
+            p = float((snapshot.get(code) or {}).get("price") or 0)
+        except (TypeError, ValueError):
+            p = 0.0
+        if p > 0:
+            return p
+        try:
+            return float(fallback or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    # 手动 review_result 仍按持仓口径落入待卖区，不让人工 JSON 绕过盘中触发规则。
+    for sell in review_result.get("sell_recommendations", []) or []:
+        if not isinstance(sell, dict) or sell.get("urgency") != "high":
+            continue
+        code = sell.get("code", "")
+        pos_id = next((p.get("id") for p in open_positions if p.get("code") == code), None)
+        if not pos_id:
+            continue
+        actual_exit = _market_price(code, sell.get("exit_price", 0) or 0)
+        tracker.add_to_pending_sells(
+            position_id=pos_id,
+            code=code,
+            name=sell.get("name", ""),
+            exit_price=actual_exit,
+            exit_reason=sell.get("exit_reason", "手动AI推荐止损"),
+            urgency=sell.get("urgency", "high"),
+            is_reduce=False,
+            trigger_condition=sell.get("trigger_condition", ""),
+        )
+
+    reduce_list = list(review_result.get("reduce_recommendations", []) or [])
+    for r in review_result.get("hold_reviews", []) or []:
+        if isinstance(r, dict) and "减仓" in str(r.get("action", "")):
+            reduce_list.append(r)
+    for rec in reduce_list:
+        if not isinstance(rec, dict):
+            continue
+        code = rec.get("code", "")
+        pos_id = next((p.get("id") for p in open_positions if p.get("code") == code), None)
+        if not pos_id:
+            continue
+        reduce_to = rec.get("reduce_to") or rec.get("target_size") or ""
+        reason = rec.get("reduce_reason") or rec.get("suggestion") or rec.get("action") or "手动AI建议减仓"
+        actual_exit = _market_price(code, rec.get("exit_price", 0) or 0)
+        tracker.add_to_pending_sells(
+            position_id=pos_id,
+            code=code,
+            name=rec.get("name", ""),
+            exit_price=actual_exit,
+            exit_reason=reason,
+            urgency=rec.get("urgency", "medium"),
+            is_reduce=True,
+            reduce_to=reduce_to,
+            trigger_condition=rec.get("trigger_condition", ""),
+        )
+
+    _backfill_prices_into_rec(rec_result, snapshot)
+    _backfill_prices_into_review(review_result, snapshot, tracker)
+
+    if today_is_trading:
+        try:
+            archived = tracker.archive_stale_watchlist(run_date_str)
+            if archived:
+                logger.info(f"[manual-ai] 待买区归档 {len(archived)} 只")
+        except Exception as e:
+            logger.warning(f"[manual-ai] 待买区归档失败（忽略）: {e}")
+        logger.info("[manual-ai] 待卖区交给盘中待触发监控执行")
+
+    _apply_candidate_lifecycle_reviews(db, tracker, rec_result, run_id=run.id)
+
+    def _mark_buy_candidate(
+        rec: dict,
+        status: str,
+        *,
+        reason: str = "",
+        watch_item: dict = None,
+        live_candidate=None,
+        position_id: str = "",
+    ):
+        rec["candidate_status"] = status
+        if reason:
+            rec["skip_reason"] = reason
+        if watch_item:
+            rec["watchlist_item_id"] = watch_item.get("id", "")
+        if live_candidate is not None:
+            rec["live_candidate_id"] = getattr(live_candidate, "id", None)
+        if position_id:
+            rec["position_id"] = position_id
+
+    for rec in rec_result.get("buy_recommendations", []) or []:
+        if not isinstance(rec, dict):
+            continue
+        code = rec.get("code", "")
+        if not code:
+            _mark_buy_candidate(rec, "skipped_no_code", reason="缺少股票代码")
+            continue
+
+        is_add = bool(rec.get("is_add_position"))
+        if is_add:
+            existing = next((p for p in tracker.get_open_positions() if p.get("code") == code), None)
+            if existing:
+                ref_price = _market_price(code, rec.get("entry_price") or existing.get("current_price") or 0)
+                watch_item = tracker.add_to_watchlist(
+                    code=code,
+                    name=rec.get("name", code),
+                    ref_price=ref_price,
+                    reason=rec.get("reason", "手动AI建议加仓"),
+                    target_price=rec.get("target_price", 0) or existing.get("target_price", 0),
+                    stop_loss=rec.get("stop_loss", 0) or existing.get("stop_loss", 0),
+                    position_size=rec.get("position_size", ""),
+                    holding_type=rec.get("holding_type", existing.get("holding_type", "")),
+                    news_title=rec.get("related_news", ""),
+                    recommend_date=run_date_str,
+                    catalyst=rec.get("catalyst", ""),
+                    is_add_position=True,
+                    target_position_id=existing.get("id"),
+                    trigger_condition=rec.get("trigger_condition", ""),
+                    invalidate_condition=rec.get("invalidate_condition", ""),
+                    catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
+                    max_active_days=rec.get("max_active_days", 21) or 21,
+                    run_id=run.id,
+                    trigger_rule=_trigger_rule_from_rec(rec),
+                    lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
+                    lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                )
+                if watch_item:
+                    live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
+                    _mark_buy_candidate(rec, "accepted", watch_item=watch_item, live_candidate=live_candidate)
+                else:
+                    _mark_buy_candidate(rec, "skipped_duplicate_watchlist", reason="同一持仓已有加仓待触发候选")
+                continue
+
+        if any(p.get("code") == code for p in tracker.get_open_positions()):
+            _mark_buy_candidate(rec, "skipped_existing_position", reason="标的已在持仓中")
+            continue
+        existing_watch = next(
+            (
+                w for w in tracker.get_watchlist()
+                if (not w.get("is_add_position")) and w.get("code") == code
+            ),
+            None,
+        )
+        if existing_watch:
+            _mark_buy_candidate(
+                rec,
+                "skipped_duplicate_watchlist",
+                reason="标的已在待触发池中",
+                watch_item=existing_watch,
+            )
+            continue
+
+        snap_price = _market_price(code, 0)
+        if snap_price <= 0:
+            logger.warning(f"[manual-ai] 买入候选 {code} 缺少 snapshot 现价，跳过")
+            _mark_buy_candidate(rec, "skipped_missing_snapshot", reason="当日行情快照缺失")
+            continue
+
+        watch_item = tracker.add_to_watchlist(
+            code=code,
+            name=rec.get("name", code),
+            ref_price=snap_price,
+            reason=rec.get("reason", ""),
+            target_price=rec.get("target_price", snap_price * 1.2),
+            stop_loss=rec.get("stop_loss", snap_price * 0.92),
+            position_size=rec.get("position_size", "轻仓5%"),
+            holding_type=rec.get("holding_type", "中线3-6月"),
+            news_title=rec.get("related_news", ""),
+            recommend_date=run_date_str,
+            catalyst=rec.get("catalyst", ""),
+            trigger_condition=rec.get("trigger_condition", ""),
+            invalidate_condition=rec.get("invalidate_condition", ""),
+            catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
+            max_active_days=rec.get("max_active_days", 21) or 21,
+            run_id=run.id,
+            trigger_rule=_trigger_rule_from_rec(rec),
+            lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
+            lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+        )
+        if watch_item:
+            live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
+            _mark_buy_candidate(rec, "accepted", watch_item=watch_item, live_candidate=live_candidate)
+        else:
+            _mark_buy_candidate(rec, "skipped_duplicate_watchlist", reason="待触发池已存在该标的")
+
+    # 手动任务可能因钉钉/后续步骤失败后重试。应用前先清同 run 的分析产物，
+    # 避免 AnalyzedNews/AISummary/Recommendation/Outcome 重复落库。
+    try:
+        from app.models.recommendation_outcome import RecommendationOutcome
+        db.query(AnalyzedNews).filter(AnalyzedNews.run_id == run_id).delete(synchronize_session=False)
+        db.query(AISummary).filter(AISummary.run_id == run_id).delete(synchronize_session=False)
+        db.query(Recommendation).filter(Recommendation.run_id == run_id).delete(synchronize_session=False)
+        db.query(RecommendationOutcome).filter(RecommendationOutcome.run_id == run_id).delete(synchronize_session=False)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise ValueError(f"清理旧手动分析产物失败: {e}")
+
+    _save_analysis(db, run_id, analyzed_news, summary, risks, operations)
+    _save_recommendations(
+        db, run_id, rec_result, review_result,
+        rec_date=run.run_date or date.today(),
+        snapshot=snapshot,
+        sector_lookup=lambda code, name: _lookup_sector(db, code, name),
+        model_name_override=MANUAL_OUTCOME_MODEL_NAME,
+    )
+    _sync_positions_to_db(db, tracker, review_result=review_result)
+
+    stage_cache.set("summary", summary)
+    stage_cache.set("risks", risks)
+    stage_cache.set("operations", operations)
+    stage_cache.set("rec_result", rec_result)
+    stage_cache.set("review_result", review_result)
+    stage_cache.set("review_input_positions", review_input_positions)
+
+    high_th = 8.0
+    mid_th = 6.5
+    try:
+        from app.services.config_service import get_config
+        high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+        mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    except Exception:
+        pass
+    high_value = [n for n in analyzed_news if float(n.get("score") or 0) >= high_th]
+    mid_value = [n for n in analyzed_news if mid_th <= float(n.get("score") or 0) < high_th]
+
+    tracking_positions, new_tracking_positions = _build_tracking_context(
+        review_input_positions,
+        tracker.get_open_positions(),
+    )
+
+    run.status = "completed"
+    run.total_news = len(analyzed_news)
+    run.high_value_count = len(high_value)
+    run.mid_value_count = len(mid_value)
+    run.pdf_path = None
+    run.error_msg = None
+    db.commit()
+
+    live_advice = None
+    try:
+        from app.services.manual_ai_service import (
+            TASK_LIVE_ADVICE,
+            build_manual_state_audit,
+            create_task,
+            get_ai_mode,
+            get_manual_workflow_guardrails,
+            get_task_schema,
+        )
+        if get_ai_mode(db, "live_advice") == "manual":
+            from app.services.manual_ai_service import mark_run_manual_waiting
+            from app.api.live_trading import ACCOUNT_ID, _account_payload, _build_advice_prompt
+            from app.models.live_trading import LiveAccount
+            acc = db.query(LiveAccount).filter(LiveAccount.id == ACCOUNT_ID).first()
+            if acc:
+                account_payload = _account_payload(db, acc)
+                prompt, ctx = _build_advice_prompt(db, acc, account_payload, run_id=run.id)
+                task = create_task(
+                    db,
+                    TASK_LIVE_ADVICE,
+                    run_id=run.id,
+                    input_ref={"source": "pipeline", "run_id": run.id},
+                    input_json={
+                        "source": "pipeline",
+                        "run_id": run.id,
+                        "prompt": prompt,
+                        "context": ctx,
+                        "account_payload": account_payload,
+                        "workflow_guardrails": get_manual_workflow_guardrails(TASK_LIVE_ADVICE),
+                        "state_audit": build_manual_state_audit(
+                            db,
+                            run.id,
+                            task_type=TASK_LIVE_ADVICE,
+                        ),
+                        "output_schema": get_task_schema(TASK_LIVE_ADVICE),
+                    },
+                )
+                logger.info(f"[manual-ai] 实盘建议 manual 模式，已创建 task#{task.id}")
+                mark_run_manual_waiting(
+                    db,
+                    run,
+                    task,
+                    phase="after_pipeline_decision",
+                    message=f"等待手动 AI 实盘建议（task#{task.id}）",
+                    progress=95,
+                )
+                return {
+                    "run_id": run.id,
+                    "status": "manual_waiting",
+                    "phase": "after_pipeline_decision",
+                    "manual_task_id": task.id,
+                    "manual_task_type": TASK_LIVE_ADVICE,
+                    "total_news": len(analyzed_news),
+                    "high_value": len(high_value),
+                    "mid_value": len(mid_value),
+                    "buy_count": len(rec_result.get("buy_recommendations", []) or []),
+                    "live_advice": None,
+                }
+        else:
+            from app.api.live_trading import generate_live_advice
+            live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)
+    except Exception as e:
+        logger.warning(f"[manual-ai] 实盘建议生成/建任务失败（不影响流程完成）: {e}")
+
+    run.status = "completed"
+    run.completed_at = datetime.now()
+    run.error_msg = None
+    db.commit()
+
+    if push_dingtalk:
+        try:
+            patch_legacy_config(notification_config=get_notification_config_dict(db))
+            notifier = DingTalkNotifier()
+            if notifier.has_targets:
+                notifier.send_daily_report(
+                    rec_result=rec_result,
+                    open_positions=tracking_positions,
+                    review_result=review_result,
+                    operations=operations,
+                    tracker_stats=tracker.get_stats(),
+                    watchlist=tracker.get_watchlist(),
+                    is_trading_day=today_is_trading,
+                    next_trading_day=str(next_td),
+                    report_date=run_date_str,
+                    live_advice=live_advice,
+                    new_positions_count=len(new_tracking_positions),
+                )
+        except Exception as e:
+            logger.warning(f"[manual-ai] 钉钉推送失败（不影响入库）: {e}")
+
+    try:
+        from app.services import outcome_backfill
+        outcome_backfill.run_for_today(db)
+    except Exception as e:
+        logger.warning(f"[manual-ai] outcome 回填失败（不影响流程）: {e}")
+
+    try:
+        stage_cache.clear()
+    except Exception:
+        pass
+
+    _pipeline_state.update(
+        running=False,
+        current_step="完成（手动AI）",
+        progress=100,
+        manual_task_id=None,
+        manual_task_type=None,
+        interrupted_run_id=None,
+    )
+    return {
+        "run_id": run.id,
+        "status": "completed",
+        "total_news": len(analyzed_news),
+        "high_value": len(high_value),
+        "mid_value": len(mid_value),
+        "buy_count": len(rec_result.get("buy_recommendations", []) or []),
+        "live_advice": live_advice,
+    }
+
+
+def finalize_manual_pipeline_after_live_advice(
+    db: Session,
+    run_id: int,
+    live_advice: dict,
+    *,
+    push_dingtalk: bool = True,
+) -> dict:
+    """手动实盘建议完成后，收尾主流程并发送完整日报。
+
+    manual 主流程分成 task1/news scoring、task2/pipeline decision、task3/live
+    advice。task2 只能保存主分析并创建 task3；完整钉钉日报必须等 task3
+    产生 live_advice 后再发，否则“实盘建议”消息块天然缺失。
+    """
+    init_legacy_path()
+    from utils.trading_calendar import is_trading_day, next_trading_day
+    from tracker.position_tracker import PositionTracker
+    from notifier.dingtalk import DingTalkNotifier
+    from app.services.config_service import get_notification_config_dict, get_config
+
+    run = db.get(AnalysisRun, run_id)
+    if not run:
+        raise ValueError("关联 run 不存在")
+
+    stage_cache = StageCache(_stage_cache_path(run_id))
+    analyzed_news = stage_cache.get("analyzed_news", [])
+    summary = stage_cache.get("summary", [])
+    operations = stage_cache.get("operations", [])
+    rec_result = stage_cache.get("rec_result", {})
+    review_result = stage_cache.get("review_result", {})
+    review_input_positions = stage_cache.get("review_input_positions", [])
+    snapshot = stage_cache.get("snapshot", {})
+
+    high_th = 8.0
+    mid_th = 6.5
+    try:
+        high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+        mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    except Exception:
+        pass
+    high_value = [n for n in analyzed_news if float(n.get("score") or 0) >= high_th]
+    mid_value = [n for n in analyzed_news if mid_th <= float(n.get("score") or 0) < high_th]
+
+    tracker = PositionTracker()
+    _restore_db_positions_into_tracker(db, tracker)
+    _restore_db_closed_positions_into_tracker(db, tracker)
+    try:
+        if snapshot:
+            tracker.update_prices(snapshot)
+    except Exception as e:
+        logger.warning(f"[manual-ai] 收尾 tracker.update_prices 失败（忽略）: {e}")
+
+    tracking_positions, new_tracking_positions = _build_tracking_context(
+        review_input_positions,
+        tracker.get_open_positions(),
+    )
+    run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
+
+    run.status = "completed"
+    run.completed_at = datetime.now()
+    run.total_news = len(analyzed_news) if analyzed_news else run.total_news
+    run.high_value_count = len(high_value) if analyzed_news else run.high_value_count
+    run.mid_value_count = len(mid_value) if analyzed_news else run.mid_value_count
+    run.pdf_path = None
+    run.error_msg = None
+    db.commit()
+
+    if push_dingtalk:
+        try:
+            patch_legacy_config(notification_config=get_notification_config_dict(db))
+            notifier = DingTalkNotifier()
+            if notifier.has_targets:
+                notifier.send_daily_report(
+                    rec_result=rec_result,
+                    open_positions=tracking_positions,
+                    review_result=review_result,
+                    operations=operations,
+                    tracker_stats=tracker.get_stats(),
+                    watchlist=tracker.get_watchlist(),
+                    is_trading_day=is_trading_day(),
+                    next_trading_day=str(next_trading_day()),
+                    report_date=run_date_str,
+                    live_advice=live_advice,
+                    new_positions_count=len(new_tracking_positions),
+                )
+        except Exception as e:
+            logger.warning(f"[manual-ai] 手动流程最终钉钉推送失败（不影响入库）: {e}")
+
+    try:
+        from app.services import outcome_backfill
+        outcome_backfill.run_for_today(db)
+    except Exception as e:
+        logger.warning(f"[manual-ai] outcome 回填失败（不影响流程）: {e}")
+
+    try:
+        stage_cache.clear()
+    except Exception:
+        pass
+
+    _pipeline_state.update(
+        running=False,
+        current_step="完成（手动AI）",
+        progress=100,
+        manual_task_id=None,
+        manual_task_type=None,
+        interrupted_run_id=None,
+    )
+    set_current_run_id(None)
+    return {
+        "run_id": run.id,
+        "status": "completed",
+        "total_news": run.total_news,
+        "high_value": run.high_value_count,
+        "mid_value": run.mid_value_count,
+        "buy_count": len((rec_result or {}).get("buy_recommendations", []) or []),
+        "live_advice_id": live_advice.get("id") if isinstance(live_advice, dict) else None,
+    }
+
+
+def _position_identity(position: dict) -> str:
+    """追踪持仓比对用的稳定主键。优先 id，缺失时回退 code。"""
+    if not isinstance(position, dict):
+        return ""
+    return str(position.get("id") or position.get("code") or "")
+
+
+def _clone_positions(positions: list | None) -> list:
+    """复制持仓快照，避免后续交易动作覆盖 review 前的展示语义。"""
+    return [deepcopy(p) for p in (positions or []) if isinstance(p, dict)]
+
+
+def _build_tracking_context(
+    review_input_positions: list | None,
+    current_open_positions: list | None,
+) -> tuple[list, list]:
+    """构建持仓追踪展示上下文。
+
+    - tracking_positions：本次 review 实际评估过的持仓（交易前快照）
+    - new_positions：review 之后新开出来、应留待下一次评估的持仓
+    """
+    tracking_positions = _clone_positions(review_input_positions)
+    tracked_ids = {
+        _position_identity(p) for p in tracking_positions if _position_identity(p)
+    }
+    new_positions = []
+    for pos in current_open_positions or []:
+        ident = _position_identity(pos)
+        if ident and ident not in tracked_ids:
+            new_positions.append(deepcopy(pos))
+    return tracking_positions, new_positions
+
+
+def _parse_position_pct(size_str: str) -> float:
+    """从 '轻仓5%' / '累计25%' / '剩余3%' 中抽出仓位百分比。"""
+    import re as _re
+    m = _re.search(r"(\d+(?:\.\d+)?)", str(size_str or ""))
+    return float(m.group(1)) if m else 0.0
+
+
+def _format_position_pct(pct: float) -> str:
+    """统一累计仓位展示格式。"""
+    if pct <= 0:
+        return ""
+    rounded = round(float(pct), 1)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return f"累计{int(round(rounded))}%"
+    return f"累计{rounded:.1f}%"
+
+
+def _merge_reopened_same_code_positions(db: Session, tracker, open_positions: list) -> int:
+    """把同代码历史遗留 open 行并入当前 open 持仓，避免被简单打成 stale。
+
+    触发条件：
+    - DB 中仍是 open（尚未被清理）
+    - tracker JSON 当前 open 里存在同代码新仓
+    - 旧行与新行 id 不同
+
+    合并规则：
+    - entry_price：按 position_size 百分比做加权平均
+    - position_size：百分比累加
+    - unrealized_pnl：按新均价重算
+    - 旧行状态改为 merged，保留审计痕迹
+    """
+    tracker_open_by_code = {
+        str(p.get("code") or ""): p
+        for p in (open_positions or [])
+        if isinstance(p, dict) and p.get("code")
+    }
+    if not tracker_open_by_code:
+        return 0
+
+    db_open_by_code = {}
+    for row in db.query(Position).filter(Position.status == "open").all():
+        if row.id in {_position_identity(p) for p in open_positions if _position_identity(p)}:
+            db_open_by_code[row.code] = row
+
+    merged = 0
+    tracker_dirty = False
+    today_str = date.today().strftime("%Y-%m-%d")
+    for old_row in db.query(Position).filter(Position.status.in_(["open", "stale"])).all():
+        current_json = tracker_open_by_code.get(old_row.code)
+        current_db = db_open_by_code.get(old_row.code)
+        if not current_json or not current_db:
+            continue
+        current_id = _position_identity(current_json)
+        if not current_id or old_row.id == current_id or current_db.id != current_id:
+            continue
+
+        old_pct = _parse_position_pct(old_row.position_size or "")
+        cur_pct = _parse_position_pct(current_json.get("position_size", ""))
+        total_pct = old_pct + cur_pct
+        if total_pct <= 0:
+            continue
+
+        old_entry = float(old_row.entry_price or 0)
+        cur_entry = float(current_json.get("entry_price") or 0)
+        weighted_entry = (
+            (old_entry * old_pct + cur_entry * cur_pct) / total_pct
+            if old_pct > 0 and cur_pct > 0 and old_entry > 0 and cur_entry > 0
+            else (cur_entry or old_entry)
+        )
+        current_price = float(current_json.get("current_price") or current_db.current_price or 0)
+        if weighted_entry > 0 and current_price > 0:
+            unrealized = (current_price - weighted_entry) / weighted_entry * 100
+        else:
+            unrealized = float(current_json.get("unrealized_pnl") or current_db.unrealized_pnl or 0)
+
+        note = {
+            "date": today_str,
+            "action": "merge_reopen",
+            "reason": f"合并同代码历史残留仓位 {old_row.id}",
+            "size": old_row.position_size or "",
+            "merged_position_id": old_row.id,
+            "merged_entry_price": old_entry,
+        }
+        notes = current_json.setdefault("add_position_notes", [])
+        if isinstance(notes, list):
+            notes.append(note)
+        else:
+            current_json["add_position_notes"] = [note]
+
+        current_json["entry_price"] = round(weighted_entry, 4) if weighted_entry > 0 else current_json.get("entry_price", 0)
+        current_json["position_size"] = _format_position_pct(total_pct)
+        current_json["unrealized_pnl"] = round(unrealized, 4)
+        current_json["highest_price"] = max(
+            float(current_json.get("highest_price") or 0),
+            float(old_row.highest_price or 0),
+        )
+        if old_row.entry_date:
+            old_entry_date = str(old_row.entry_date)
+            cur_entry_date = str(current_json.get("entry_date") or "")
+            if not cur_entry_date or old_entry_date < cur_entry_date:
+                current_json["entry_date"] = old_entry_date
+            cur_report_date = str(current_json.get("report_date") or "")
+            old_report_date = str(old_row.report_date or old_row.entry_date)
+            if old_report_date and (not cur_report_date or old_report_date < cur_report_date):
+                current_json["report_date"] = old_report_date
+
+        current_db.entry_price = current_json["entry_price"]
+        current_db.position_size = current_json["position_size"]
+        current_db.unrealized_pnl = current_json["unrealized_pnl"]
+        current_db.highest_price = current_json.get("highest_price", current_db.highest_price)
+        current_db.entry_date = _parse_date(current_json.get("entry_date")) or current_db.entry_date
+        current_db.report_date = _parse_date(current_json.get("report_date")) or current_db.report_date
+        current_db.add_position_notes = json.dumps(current_json.get("add_position_notes", []), ensure_ascii=False)
+
+        old_row.status = "merged"
+        old_row.last_updated = date.today()
+        old_row.exit_reason = f"merged_into:{current_id}"
+        merged += 1
+        tracker_dirty = True
+
+        logger.warning(
+            f"[positions-sync] 合并同代码历史仓位 {old_row.code}: "
+            f"{old_row.id} ({old_pct:.0f}%) -> {current_id} ({cur_pct:.0f}%=>{total_pct:.0f}%)"
+        )
+
+    if tracker_dirty and hasattr(tracker, "_save"):
+        tracker._save()
+    return merged
+
+
+def _restore_db_positions_into_tracker(db: Session, tracker) -> int:
+    """把 DB 中未明确结束的持仓补回 tracker JSON open。
+
+    业务规则：
+    - 只要没有明确平仓，就应继续追踪
+    - JSON 缺仓视为同步丢失，不视为业务结束
+
+    恢复范围：
+    - DB status == open
+    - DB status == stale 且没有 exit_date，且不是 merged 产物
+    """
+    tracker_open = tracker.get_open_positions()
+    existing_ids = {
+        _position_identity(p) for p in tracker_open if _position_identity(p)
+    }
+    restored = 0
+    for row in db.query(Position).filter(Position.status.in_(["open", "stale"])).all():
+        if row.id in existing_ids:
+            if row.status == "stale":
+                row.status = "open"
+                restored += 1
+            continue
+        if row.status == "stale":
+            if row.exit_date or (row.exit_reason or "").startswith("merged_into:"):
+                continue
+            row.status = "open"
+
+        notes = []
+        if row.add_position_notes:
+            try:
+                notes = json.loads(row.add_position_notes)
+            except Exception:
+                notes = []
+
+        tracker._data.setdefault("open", []).append({
+            "id": row.id,
+            "code": row.code,
+            "name": row.name or "",
+            "entry_price": float(row.entry_price or 0),
+            "entry_date": str(row.entry_date) if row.entry_date else "",
+            "report_date": str(row.report_date) if row.report_date else "",
+            "reason": row.reason or "",
+            "news_title": row.news_title or "",
+            "target_price": float(row.target_price or 0),
+            "stop_loss": float(row.stop_loss or 0),
+            "position_size": row.position_size or "",
+            "holding_type": row.holding_type or "",
+            "status": "open",
+            "current_price": float(row.current_price or row.entry_price or 0),
+            "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
+            "unrealized_pnl": float(row.unrealized_pnl or 0),
+            "days_held": int(row.days_held or 0),
+            "last_updated": str(row.last_updated) if row.last_updated else "",
+            "exit_price": None,
+            "exit_date": None,
+            "exit_reason": None,
+            "realized_pnl": None,
+            "add_position_notes": notes,
+            "source_watchlist_item_id": row.source_watchlist_item_id or "",
+        })
+        existing_ids.add(row.id)
+        restored += 1
+
+    if restored:
+        if hasattr(tracker, "_save"):
+            tracker._save()
+        logger.warning(
+            f"[positions-restore] 从 DB 补回 {restored} 只未明确平仓的持仓到 tracker JSON"
+        )
+    return restored
+
+
+def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
+    """把 DB 中已平仓历史补回 tracker JSON closed。
+
+    DB positions 表是平台持仓生命周期真值源；tracker JSON 是运行时执行缓存。
+    历史 bug 会让 DB 里有 closed，但 JSON closed 缺失，导致钉钉/AI 看到的
+    "已平仓战绩"比前端看板少很多。这里在 pipeline 入口把 closed 历史补齐。
+    """
+    tracker_closed = tracker.get_closed_positions() if hasattr(tracker, "get_closed_positions") else []
+    tracker_open = tracker.get_open_positions() if hasattr(tracker, "get_open_positions") else []
+    existing_ids = {
+        _position_identity(p)
+        for p in list(tracker_closed or []) + list(tracker_open or [])
+        if _position_identity(p)
+    }
+
+    restored = 0
+    for row in db.query(Position).filter(Position.status == "closed").all():
+        if row.id in existing_ids:
+            continue
+        notes = []
+        if row.add_position_notes:
+            try:
+                notes = json.loads(row.add_position_notes)
+            except Exception:
+                notes = []
+        tracker._data.setdefault("closed", []).append({
+            "id": row.id,
+            "code": row.code,
+            "name": row.name or "",
+            "entry_price": float(row.entry_price or 0),
+            "entry_date": str(row.entry_date) if row.entry_date else "",
+            "report_date": str(row.report_date) if row.report_date else "",
+            "reason": row.reason or "",
+            "news_title": row.news_title or "",
+            "target_price": float(row.target_price or 0),
+            "stop_loss": float(row.stop_loss or 0),
+            "position_size": row.position_size or "",
+            "holding_type": row.holding_type or "",
+            "status": "closed",
+            "current_price": float(row.current_price or row.exit_price or row.entry_price or 0),
+            "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
+            "unrealized_pnl": float(row.unrealized_pnl or 0),
+            "realized_pnl": float(row.realized_pnl or 0),
+            "days_held": int(row.days_held or 0),
+            "last_updated": str(row.last_updated) if row.last_updated else "",
+            "exit_price": float(row.exit_price or row.current_price or 0),
+            "exit_date": str(row.exit_date) if row.exit_date else "",
+            "exit_reason": row.exit_reason or "",
+            "add_position_notes": notes,
+            "source_watchlist_item_id": row.source_watchlist_item_id or "",
+        })
+        existing_ids.add(row.id)
+        restored += 1
+
+    if restored:
+        if hasattr(tracker, "_update_stats"):
+            tracker._update_stats()
+        if hasattr(tracker, "_save"):
+            tracker._save()
+        logger.warning(
+            f"[positions-restore] 从 DB 补回 {restored} 笔已平仓历史到 tracker JSON"
+        )
+    return restored
+
+
+def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
+    """同步 JSON 持仓到数据库，附带板块和仓位调整记录"""
+
+    # —— 先做一次全局板块异常检测 ——
+    # 若 >50% open 持仓共享同一 sector，说明整批都被老 bug 污染，全部强制重查
+    open_positions = tracker.get_open_positions()
+    closed_positions = tracker.get_closed_positions() if hasattr(tracker, "get_closed_positions") else []
+    sector_bulk_suspicious = False
+    if len(open_positions) >= 4:
+        from collections import Counter
+        db_opens = db.query(Position).filter(Position.status == "open").all()
+        sector_counts = Counter((p.sector or "") for p in db_opens)
+        if sector_counts:
+            top_sector, top_n = sector_counts.most_common(1)[0]
+            if top_sector and top_n >= max(4, len(db_opens) // 2 + 1):
+                sector_bulk_suspicious = True
+                logger.warning(
+                    f"[sector-anomaly] 检测到 {top_n}/{len(db_opens)} 只持仓共享板块 {top_sector!r}，"
+                    f"判定为历史脏数据，将对所有 open 持仓强制重查行业"
+                )
+
+    # —— 行业批量预热（C2 优化）——
+    # 之前每只可疑持仓在 _lookup_sector 内串行调外网（同花顺 HTML 解析 ~3-5s/只），
+    # 一次 pipeline 卡 30-50s。改为先批量预热到缓存，再让 _lookup_sector 直接命中。
+    try:
+        from app.services.pipeline.industry import _prefetch_industries_batch
+        suspicious_codes = [
+            p["code"] for p in open_positions
+            if sector_bulk_suspicious or _is_suspicious_sector(
+                next((q.sector for q in db.query(Position).filter_by(id=p["id"]).all()), None)
+            )
+        ]
+        if suspicious_codes:
+            _prefetch_industries_batch(list(set(suspicious_codes)))
+    except Exception as e:
+        logger.warning(f"[industry] 批量预热失败（不影响流程）: {e}")
+
+    # 注：加仓/减仓是否落地由 tracker JSON 决定；
+    # 现在买入/卖出/减仓都先进入待触发池，由 trigger_monitor 分钟监控执行。
+    # 这里只把 tracker JSON 里的 add_position_notes 同步到 DB。
+    for p in tracker.get_open_positions():
+        existing = db.query(Position).filter_by(id=p["id"]).first()
+        if existing:
+            existing.status = "open"
+            existing.current_price = p.get("current_price", 0)
+            existing.highest_price = p.get("highest_price", 0)
+            existing.unrealized_pnl = p.get("unrealized_pnl", 0)
+            existing.days_held = p.get("days_held", 0)
+            existing.last_updated = date.today()
+            # 同步 position_size（可能被 apply_add/apply_reduce 更新）
+            if p.get("position_size"):
+                existing.position_size = p["position_size"]
+            # —— 入场信息回写（tracker JSON = source of truth） ——
+            # 修正历史脏数据场景：fix_position_prices 等脚本改了 JSON 的 entry_price /
+            # target_price 等，下次 pipeline 必须把修正同步进 DB，否则前端一直读到旧值。
+            if p.get("entry_price") is not None:
+                existing.entry_price = p.get("entry_price") or existing.entry_price
+            ed = _parse_date(p.get("entry_date"))
+            if ed:
+                existing.entry_date = ed
+            rd = _parse_date(p.get("report_date"))
+            if rd:
+                existing.report_date = rd
+            if p.get("target_price") is not None:
+                existing.target_price = p.get("target_price")
+            if p.get("stop_loss") is not None:
+                existing.stop_loss = p.get("stop_loss")
+            if p.get("holding_type"):
+                existing.holding_type = p.get("holding_type")
+            if p.get("reason"):
+                existing.reason = p.get("reason")
+            if p.get("news_title"):
+                existing.news_title = p.get("news_title")
+            if p.get("source_watchlist_item_id"):
+                existing.source_watchlist_item_id = p.get("source_watchlist_item_id")
+            # 同步仓位调整记录
+            raw_notes = p.get("add_position_notes")
+            try:
+                notes_list: list = (
+                    raw_notes if isinstance(raw_notes, list)
+                    else json.loads(raw_notes) if raw_notes
+                    else []
+                )
+            except Exception:
+                notes_list = []
+            if notes_list:
+                existing.add_position_notes = json.dumps(notes_list, ensure_ascii=False)
+            # 补充/纠正板块：
+            #   - 原为空 / "其他" / 含"金融"的宽类目 → 可疑脏数据，强制重查
+            #   - 全局异常检测触发时（>50% 持仓共享同一板块）→ 所有 open 都重查
+            needs_refresh = sector_bulk_suspicious or _is_suspicious_sector(existing.sector)
+            if needs_refresh:
+                new_sector = _lookup_sector(db, p["code"], p.get("name", ""))
+                # 仅当查到了一个"更具体"的板块时才覆盖；查不到就保持原状
+                if new_sector and new_sector != "其他" and new_sector != existing.sector:
+                    existing.sector = new_sector
+        else:
+            sector = _lookup_sector(db, p["code"], p.get("name", ""))
+            db.add(Position(
+                id=p["id"], code=p["code"], name=p.get("name", ""),
+                entry_price=p.get("entry_price", 0),
+                entry_date=_parse_date(p.get("entry_date")),
+                report_date=_parse_date(p.get("report_date")),
+                reason=p.get("reason", ""),
+                target_price=p.get("target_price", 0),
+                stop_loss=p.get("stop_loss", 0),
+                position_size=p.get("position_size", ""),
+                holding_type=p.get("holding_type", ""),
+                sector=sector,
+                status="open",
+                current_price=p.get("current_price", 0),
+                highest_price=p.get("highest_price", 0),
+                unrealized_pnl=p.get("unrealized_pnl", 0),
+                days_held=p.get("days_held", 0),
+                last_updated=date.today(),
+                source_watchlist_item_id=p.get("source_watchlist_item_id", ""),
+            ))
+
+    for p in closed_positions:
+        existing = db.query(Position).filter_by(id=p["id"]).first()
+        if existing:
+            existing.status = "closed"
+            existing.exit_price = p.get("exit_price", 0)
+            existing.exit_date = _parse_date(p.get("exit_date"))
+            existing.last_updated = date.today()
+            existing.exit_reason = p.get("exit_reason", "")
+            existing.realized_pnl = p.get("realized_pnl", 0)
+            # —— 入场信息回写（同 open 分支：修脏数据要能传导到 DB） ——
+            if p.get("entry_price") is not None:
+                existing.entry_price = p.get("entry_price") or existing.entry_price
+            ed = _parse_date(p.get("entry_date"))
+            if ed:
+                existing.entry_date = ed
+            if p.get("days_held") is not None:
+                try:
+                    existing.days_held = int(p.get("days_held") or 0)
+                except (TypeError, ValueError):
+                    pass
+            if p.get("source_watchlist_item_id"):
+                existing.source_watchlist_item_id = p.get("source_watchlist_item_id")
+        else:
+            # 当天开当天关、或 CLI 时代累积的 closed 持仓，从未作为 open 入过库
+            # 必须补插一条 closed 行，否则平台"股票买卖"页的胜率/总收益会对不上 JSON
+            db.add(Position(
+                id=p["id"], code=p["code"], name=p.get("name", ""),
+                entry_price=p.get("entry_price", 0),
+                entry_date=_parse_date(p.get("entry_date")),
+                report_date=_parse_date(p.get("report_date")),
+                reason=p.get("reason", ""),
+                news_title=p.get("news_title", ""),
+                target_price=p.get("target_price", 0),
+                stop_loss=p.get("stop_loss", 0),
+                position_size=p.get("position_size", ""),
+                holding_type=p.get("holding_type", ""),
+                status="closed",
+                current_price=p.get("current_price", 0),
+                highest_price=p.get("highest_price", 0),
+                unrealized_pnl=p.get("unrealized_pnl", 0),
+                realized_pnl=p.get("realized_pnl", 0),
+                days_held=p.get("days_held", 0),
+                last_updated=_parse_date(p.get("last_updated")) or date.today(),
+                exit_price=p.get("exit_price", 0),
+                exit_date=_parse_date(p.get("exit_date")),
+                exit_reason=p.get("exit_reason", ""),
+                source_watchlist_item_id=p.get("source_watchlist_item_id", ""),
+            ))
+
+    merged_same_code = _merge_reopened_same_code_positions(db, tracker, open_positions)
+    if merged_same_code:
+        logger.warning(
+            f"[positions-sync] 合并 {merged_same_code} 条同代码历史残留仓位到当前 open"
+        )
+
+    db.commit()
+
+
+# ──────────────────────────────────────────────────────────
+# 价格回填（AI schema 已不输出价格字段，统一在 pipeline 层用真实市场价补齐）
+# ──────────────────────────────────────────────────────────
+def _snap_price(snapshot: dict, code: str) -> float:
+    """从 snapshot 取真实当日价，缺失返回 0。"""
+    if not snapshot or not code:
+        return 0.0
+    info = snapshot.get(code) or {}
+    try:
+        return float(info.get("price") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _backfill_prices_into_rec(rec_result: dict, snapshot: dict):
+    """对 buy_recommendations 中每条 dict 写入真实 entry_price。
+
+    AI 现在不输出 entry_price，但消费方（钉钉/落库）按此字段读取——
+    没有就显示 0。这里用 snapshot 当日真实价回填。
+    缺市场价时保留 AI 给的（如果还残留）作为最后兜底。
+    """
+    if not isinstance(rec_result, dict):
+        return
+    for rec in rec_result.get("buy_recommendations", []) or []:
+        if not isinstance(rec, dict):
+            continue
+        code = rec.get("code", "")
+        market = _snap_price(snapshot, code)
+        if market > 0:
+            rec["entry_price"] = market
+        else:
+            # 兜底：保留旧值或 0（下游有 0 容错日志）
+            rec.setdefault("entry_price", float(rec.get("entry_price") or 0))
+
+
+def _backfill_prices_into_review(review_result: dict, snapshot: dict, tracker):
+    """对 review_result 三组（hold/reduce/sell）每条 dict 写入真实价。
+
+    - sell_recommendations[*].exit_price → 当日 snapshot 真实价（卖出参考）
+    - reduce_recommendations[*].exit_price → 同上（用于钉钉提示卖价）
+    - hold_reviews[*].current_price → 当日 snapshot 价（前端兼容）
+    若 snapshot 缺，回退到持仓 current_price。
+    """
+    if not isinstance(review_result, dict):
+        return
+    # 持仓现价表：兜底用
+    holding_price = {}
+    try:
+        for p in tracker.get_open_positions():
+            try:
+                holding_price[p["code"]] = float(p.get("current_price") or 0)
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        pass
+
+    def _resolve(code: str) -> float:
+        m = _snap_price(snapshot, code)
+        if m > 0:
+            return m
+        return holding_price.get(code, 0.0)
+
+    for sell in review_result.get("sell_recommendations", []) or []:
+        if isinstance(sell, dict):
+            p = _resolve(sell.get("code", ""))
+            if p > 0:
+                sell["exit_price"] = p
+            else:
+                sell.setdefault("exit_price", float(sell.get("exit_price") or 0))
+
+    for red in review_result.get("reduce_recommendations", []) or []:
+        if isinstance(red, dict):
+            p = _resolve(red.get("code", ""))
+            if p > 0:
+                red["exit_price"] = p
+            else:
+                red.setdefault("exit_price", float(red.get("exit_price") or 0))
+
+    for hold in review_result.get("hold_reviews", []) or []:
+        if isinstance(hold, dict):
+            p = _resolve(hold.get("code", ""))
+            if p > 0:
+                hold["current_price"] = p

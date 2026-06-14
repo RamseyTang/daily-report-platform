@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 环境与密钥
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# 数据库 / 运行数据 / 输出产物（不入库）
+backend/*.db
+backend/*.sqlite*
+backend/data/*.db
+backend/data/*.sqlite*
+backend/data/*.json
+backend/data/archive/
+backend/legacy/data/*.json
+backend/legacy/data/*.bak_*
+backend/legacy/data/*.bak
+backend/legacy/output/*.pdf
+backend/legacy/output/*.html
+backend/legacy/cache/
+backend/legacy/.cache/
+
+# 阶段缓存
+backend/data/runs/
+backend/data/cache/
+
+# 日志
+*.log
+logs/
+
+# 前端构建产物 / 依赖
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+
+# 编辑器 / 系统
+.claude/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# start.sh 写入的 PID 文件
+.run/

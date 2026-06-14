@@ -1,0 +1,120 @@
+"""实盘运营模拟账户模型
+
+设计要点：
+- 单账户模型（id 固定为 1），区别于持仓追踪的"百分比仓位 + 可超 100%"。
+- 严格按本金计算：cash_balance + sum(holding 市值) = total_value，
+  cash_balance 不允许为负 → 自然实现"最多满仓 100%"约束。
+"""
+
+from sqlalchemy import Column, Integer, String, Float, DateTime, Text, ForeignKey
+from sqlalchemy.sql import func
+from app.database import Base
+
+
+class LiveAccount(Base):
+    __tablename__ = "live_accounts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(50), default="实盘模拟账户")
+    initial_capital = Column(Float, nullable=False)
+    cash_balance = Column(Float, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class LiveHolding(Base):
+    __tablename__ = "live_holdings"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+    quantity = Column(Integer, nullable=False, default=0)        # 持仓股数
+    avg_cost = Column(Float, nullable=False, default=0)          # 加权平均成本
+    current_price = Column(Float)                                 # 最新价
+    last_updated = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class LiveAdvice(Base):
+    """AI 实盘建议历史。
+
+    每次生成建议都落一条，含策略思路（strategy_notes）。
+    后续生成会把最近若干条思路喂给 AI，让它辩证判断"延续 / 转向"。
+    """
+    __tablename__ = "live_advices"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
+    source = Column(String(20), default="manual")        # pipeline | manual
+    summary = Column(Text)                                # 当次结论（80字以内）
+    strategy_notes = Column(Text)                         # 完整策略思路（关键）
+    continuity = Column(String(20))                       # continued | adjusted | pivoted | new
+    continuity_reason = Column(Text)                      # 与前次思路的关系说明
+    prior_advice_id = Column(Integer, ForeignKey("live_advices.id"))  # 参照的上一条
+    actions_json = Column(Text)                           # 校验后的 actions 数组
+    account_snapshot = Column(Text)                       # 当时账户快照 JSON（cash/total/pos%）
+    run_id = Column(Integer)                              # 触发的 pipeline run（pipeline 来源时填）
+    raw_response = Column(Text)                           # AI 原始返回，便于排查
+    # 第三批：连续性补强——AI 主动列出"前期判断中已被验证 / 已被打脸"的论点
+    # 都是 JSON list[str]，可空；前端用红绿徽章展示。
+    verified_conditions = Column(Text)
+    invalidated_conditions = Column(Text)
+    created_at = Column(DateTime, server_default=func.now(), index=True)
+
+
+class LiveTrade(Base):
+    __tablename__ = "live_trades"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+    action = Column(String(10), nullable=False)   # buy | sell
+    price = Column(Float, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    amount = Column(Float, nullable=False)        # price * quantity
+    realized_pnl = Column(Float)                  # 卖出时记录本笔已实现盈亏
+    reason = Column(Text)
+    source = Column(String(20), default="manual") # manual | ai
+    traded_at = Column(DateTime, server_default=func.now())
+
+
+class LiveTriggerCandidate(Base):
+    """实盘运营待触发买入池。
+
+    tracker buy 先落到这里，盘中监控只轮询这些 code；条件满足后再写
+    LiveTrade/LiveHolding，避免“推荐即成交”高估真实可执行性。
+    """
+    __tablename__ = "live_trigger_candidates"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
+    run_id = Column(Integer, index=True)
+    tracker_item_id = Column(String(80), index=True)
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+    ref_price = Column(Float)
+    target_price = Column(Float)
+    stop_loss = Column(Float)
+    position_size = Column(String(20))
+    holding_type = Column(String(20))
+    reason = Column(Text)
+    catalyst = Column(Text)
+    trigger_condition = Column(Text)
+    invalidate_condition = Column(Text)
+    trigger_rule_json = Column(Text)       # 结构化触发规则，文本条件只做展示/兜底
+    lifecycle_status = Column(String(30))  # watching | blocked | archived | triggered
+    lifecycle_reason = Column(Text)
+    last_eval_json = Column(Text)
+    max_active_days = Column(Integer, default=21)
+    status = Column(String(20), default="pending", index=True)  # pending | triggered | archived | blocked
+    last_price = Column(Float)
+    last_change_pct = Column(Float)
+    last_volume_ratio = Column(Float)
+    last_checked_at = Column(DateTime)
+    trigger_reason = Column(Text)
+    archive_reason = Column(Text)
+    live_trade_id = Column(Integer, ForeignKey("live_trades.id"))
+    created_at = Column(DateTime, server_default=func.now(), index=True)
+    triggered_at = Column(DateTime)
+    archived_at = Column(DateTime)

@@ -1,0 +1,1468 @@
+"""手动 AI 任务服务。
+
+设计目标：
+- 默认不影响 API/DeepSeek 自动分析；
+- manual 模式只负责暂停、展示输入上下文、接收 JSON 输出；
+- 业务落库仍由服务端完成，保证价格、候选池、复盘等口径不被前端绕过。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import date, datetime, timedelta
+from typing import Any, Optional
+
+from sqlalchemy import desc
+from sqlalchemy.orm import Session
+
+from app.models.analysis import AnalysisRun
+from app.models.manual_ai import ManualAITask
+from app.services.config_service import get_ai_mode_config_dict, get_config
+from app.services.pipeline.cache import StageCache, _stage_cache_path
+
+logger = logging.getLogger(__name__)
+
+TASK_PIPELINE_SCORING = "pipeline_scoring"
+TASK_PIPELINE_DECISION = "pipeline_decision"
+TASK_LIVE_ADVICE = "live_advice"
+TASK_PHASE_C = "phase_c"
+TASK_STOCK_ANALYSIS = "stock_analysis"
+
+VALID_TASK_TYPES = {
+    TASK_PIPELINE_SCORING,
+    TASK_PIPELINE_DECISION,
+    TASK_LIVE_ADVICE,
+    TASK_PHASE_C,
+    TASK_STOCK_ANALYSIS,
+}
+
+SERENITY_MANUAL_GUIDE = {
+    "principle": "Serenity 口径：先证明真实瓶颈/催化存在，再判断 A 股映射、可交易性、反证和执行节奏；不要把新闻热度直接等同于买入理由。",
+    "evidence_ladder": [
+        "S1 官方公告/交易所文件/财报/监管文件",
+        "S2 公司确认/权威媒体/产业链可交叉验证数据",
+        "S3 单一媒体/市场传闻/券商观点/无法交叉验证内容",
+    ],
+    "checklist": [
+        "证据等级是什么，是否有第二来源或可验证事实",
+        "真实瓶颈是什么：供需缺口、订单、价格、政策、技术突破或产能约束",
+        "A 股受益路径是否清楚：谁直接受益，谁只是概念沾边",
+        "价格与交易条件是否支持：不追高，明确触发/失效/止损",
+        "反证条件是否写清：什么发生时说明这条 thesis 错了",
+        "复盘时按 thesis 归因：理解错、映射错、时机错、执行错、市场系统性因素",
+    ],
+}
+
+SERENITY_FIELDS_HINT = {
+    "evidence_level": "S1/S2/S3",
+    "bottleneck_type": "供需缺口/订单验证/政策约束/技术突破/价格上行/产能瓶颈/无真实瓶颈",
+    "beneficiary_path": "从新闻事实到 A 股标的的受益链条",
+    "counter_evidence": "会推翻该判断的反证",
+    "tradability": "可交易性判断：价格位置、流动性、拥挤度、触发条件",
+}
+
+
+def get_ai_mode(db: Session, key: str) -> str:
+    """读取单个 AI 模式。未知/空值统一回落 api。"""
+    return get_ai_mode_config_dict(db).get(key, "api")
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _json_loads(text: str | None, default: Any = None) -> Any:
+    if text is None or text == "":
+        return default
+    try:
+        return json.loads(text)
+    except Exception:
+        return default
+
+
+def _parse_output(value: Any) -> Any:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError("output 不能为空")
+        return json.loads(value)
+    return value
+
+
+def _clip(value: Any, limit: int = 180) -> str:
+    text = str(value or "").strip().replace("\n", " ")
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_manual_workflow_guardrails(task_type: str) -> dict:
+    """给手动 AI 工作台的流程护栏。
+
+    这不是交易逻辑，只是把过去复盘里反复踩过的口径问题前置到输入：
+    - 先校验状态，再分析；
+    - tracker/live 分账；
+    - 收盘后新候选缺 last_price 不等于缺数据；
+    - 回踩触发必须有确认条件。
+    """
+    common = {
+        "read_state_audit_first": True,
+        "account_scope_rule": "所有结论必须标注 tracker / live / integration，不能把持仓追踪账户和实盘账户混成一套持仓。",
+        "time_scope_rule": "涉及现金、仓位、成交、候选状态时，必须说明采用的是 state_audit.current_as_of、advice_snapshot_as_of 还是 run_snapshot_as_of。",
+        "post_close_candidate_rule": "收盘后新建且 last_price 为空的 pending 候选，应表述为“待下个交易日开盘刷新”，不要判定为“缺价/数据缺失”。",
+        "execution_rule": "先查最新 live_trades/live_holdings；如果交易已发生，不得再把同一动作写成“尚未成交/只是建议”。",
+    }
+    by_type = {
+        TASK_PIPELINE_DECISION: {
+            "required_order": [
+                "1. 复核上一轮 tomorrow_focus / lessons 是否已兑现或失效",
+                "2. 先处理 tracker 已有持仓的 sell/reduce/hold 风险",
+                "3. 再复核已触发仓位质量和待触发候选是否保留/降级/归档",
+                "4. 最后才新增 buy 候选",
+            ],
+            "buy_candidate_contract": {
+                "required_fields": [
+                    "code", "name", "reason", "position_size", "holding_type",
+                    "target_price", "stop_loss", "trigger_condition",
+                    "invalidate_condition", "max_active_days", "trigger_rule",
+                ],
+                "trigger_rule_contract": {
+                    "breakout": {
+                        "trigger_type": "breakout",
+                        "breakout_price": "突破价",
+                        "min_volume_ratio": "可选，放量确认阈值，例如 1.5",
+                    },
+                    "pullback": {
+                        "trigger_type": "pullback",
+                        "price_min": "回踩区间下沿，可选",
+                        "price_max": "回踩区间上沿/不高于价格，必填",
+                        "confirm_required": True,
+                        "confirm_condition": "必须给出可机器/人工确认的企稳条件，例如 MACD金叉、RSI健康区间、5/15分钟不破",
+                        "min_volume_ratio": "可选，量能确认阈值",
+                    },
+                },
+                "pullback_rule": "若 trigger_condition 包含回踩/低吸/均线附近，trigger_rule.trigger_type 必须为 pullback，且必须写 confirm_condition；否则分钟监控只会提示到位，不会自动买入。",
+            },
+            "existing_candidate_review_contract": {
+                "field": "rec_result.candidate_reviews",
+                "actions": ["keep", "upgrade", "downgrade", "archive"],
+                "rule": "先复核已有待触发候选；如果 thesis 削弱但未证伪，用 downgrade 保留观察；如果催化证伪/价格追高/风险收益比不足，用 archive。",
+            },
+        },
+        TASK_LIVE_ADVICE: {
+            "required_order": [
+                "1. 复核上一条 live_advice 的 actions 是否已成交",
+                "2. 先处理 live 持仓的硬止损/锁利/仓位风险",
+                "3. 再从 tracker 首选候选池选择可执行动作",
+                "4. 若不采纳 tracker 候选，必须写明非价格原因",
+            ],
+            "output_contract": {
+                "must_include_tracker_reference": True,
+                "action_price_rule": "不要输出成交价；系统会用最新 snapshot 填充和校验。",
+                "live_only_rule": "live-only 风险管理动作必须明确说明不计入 tracker 推荐成败。",
+            },
+        },
+        TASK_PHASE_C: {
+            "required_order": [
+                "1. 已执行交易复核",
+                "2. 风险/止损/锁利复核",
+                "3. 已触发仓位质量复核",
+                "4. 待触发候选保留/降级/归档",
+                "5. 新机会和明日关注",
+            ],
+            "thesis_review_contract": {
+                "required_fields": [
+                    "code", "name", "account_scope", "thesis_status",
+                    "evidence_change", "price_validation", "execution_status",
+                    "failure_type", "next_action",
+                ],
+                "failure_type_values": ["新闻理解", "A股映射", "时机", "执行", "市场系统性", "数据口径"],
+            },
+        },
+        TASK_STOCK_ANALYSIS: {
+            "required_order": [
+                "1. 延续上次 thesis",
+                "2. 只总结证据增强/削弱/证伪的变化",
+                "3. 区分政策面、基本面、技术面、交易可执行性",
+            ],
+            "output_contract": {
+                "must_include_continuity": True,
+                "must_include_changed_factors": True,
+            },
+        },
+        TASK_PIPELINE_SCORING: {
+            "required_order": [
+                "1. 先判证据等级和真实瓶颈",
+                "2. 再判 A 股映射",
+                "3. 最后给分和可交易性",
+            ],
+        },
+    }
+    return {**common, **by_type.get(task_type, {})}
+
+
+def _latest_retrospect_summary(db: Session) -> dict:
+    try:
+        from app.models.daily_retrospect import DailyRetrospect
+
+        row = db.query(DailyRetrospect).order_by(desc(DailyRetrospect.date)).first()
+        if not row:
+            return {}
+        metrics = _json_loads(getattr(row, "metrics_json", None), {})
+        return {
+            "date": str(row.date),
+            "run_id": row.run_id,
+            "verdict": _clip(row.verdict, 220),
+            "lessons": (_json_loads(row.lessons, []) or [])[:6],
+            "tomorrow_focus": (_json_loads(row.tomorrow_focus, []) or [])[:8],
+            "sections": (metrics.get("retrospect_sections") or {}) if isinstance(metrics, dict) else {},
+            "consistency_warnings": (metrics.get("manual_consistency_warnings") or []) if isinstance(metrics, dict) else [],
+        }
+    except Exception as e:
+        logger.debug(f"[manual-ai] latest retrospect audit failed: {e}")
+        return {}
+
+
+def _live_account_audit(db: Session) -> dict:
+    try:
+        from app.models.live_trading import LiveAccount, LiveHolding
+
+        acc = db.query(LiveAccount).order_by(LiveAccount.id.asc()).first()
+        if not acc:
+            return {}
+        holdings = db.query(LiveHolding).filter(LiveHolding.account_id == acc.id).order_by(LiveHolding.id.asc()).all()
+        holding_rows = []
+        market_value = 0.0
+        for h in holdings:
+            mv = _safe_float(h.current_price) * _safe_int(h.quantity)
+            market_value += mv
+            holding_rows.append({
+                "code": h.code,
+                "name": h.name,
+                "quantity": h.quantity,
+                "avg_cost": h.avg_cost,
+                "current_price": h.current_price,
+                "market_value": round(mv, 2),
+                "last_updated": str(h.last_updated) if h.last_updated else "",
+            })
+        cash = _safe_float(acc.cash_balance)
+        total = cash + market_value
+        return {
+            "account_id": acc.id,
+            "name": acc.name,
+            "current_as_of": datetime.now().isoformat(timespec="seconds"),
+            "cash_balance": round(cash, 2),
+            "holdings_market_value": round(market_value, 2),
+            "total_value": round(total, 2),
+            "cash_pct": round(cash / total * 100, 2) if total > 0 else 0,
+            "position_pct": round(market_value / total * 100, 2) if total > 0 else 0,
+            "updated_at": str(acc.updated_at) if acc.updated_at else "",
+            "holdings": holding_rows,
+        }
+    except Exception as e:
+        logger.debug(f"[manual-ai] live account audit failed: {e}")
+        return {}
+
+
+def _latest_live_advice_audit(db: Session, run_id: Optional[int]) -> dict:
+    try:
+        from app.models.live_trading import LiveAdvice
+
+        q = db.query(LiveAdvice)
+        if run_id:
+            scoped = q.filter(LiveAdvice.run_id == run_id).order_by(desc(LiveAdvice.id)).first()
+            row = scoped or q.order_by(desc(LiveAdvice.id)).first()
+        else:
+            row = q.order_by(desc(LiveAdvice.id)).first()
+        if not row:
+            return {}
+        account_snapshot = _json_loads(row.account_snapshot, {}) or {}
+        actions = _json_loads(row.actions_json, []) or []
+        return {
+            "id": row.id,
+            "run_id": row.run_id,
+            "source": row.source,
+            "created_at": str(row.created_at) if row.created_at else "",
+            "summary": _clip(row.summary, 240),
+            "continuity": row.continuity,
+            "account_snapshot": account_snapshot,
+            "actions": [
+                {
+                    "action": a.get("action"),
+                    "code": a.get("code"),
+                    "name": a.get("name"),
+                    "quantity": a.get("quantity"),
+                    "valid": a.get("valid"),
+                    "executed": a.get("executed"),
+                    "executed_trade_id": a.get("executed_trade_id"),
+                    "reason": _clip(a.get("reason"), 140),
+                }
+                for a in actions if isinstance(a, dict)
+            ][:12],
+        }
+    except Exception as e:
+        logger.debug(f"[manual-ai] latest live advice audit failed: {e}")
+        return {}
+
+
+def _recent_live_trades_audit(db: Session) -> list[dict]:
+    try:
+        from app.models.live_trading import LiveTrade
+
+        rows = db.query(LiveTrade).order_by(desc(LiveTrade.traded_at), desc(LiveTrade.id)).limit(12).all()
+        return [
+            {
+                "id": r.id,
+                "code": r.code,
+                "name": r.name,
+                "action": r.action,
+                "quantity": r.quantity,
+                "price": r.price,
+                "amount": r.amount,
+                "realized_pnl": r.realized_pnl,
+                "source": r.source,
+                "traded_at": str(r.traded_at) if r.traded_at else "",
+                "reason": _clip(r.reason, 140),
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        logger.debug(f"[manual-ai] live trades audit failed: {e}")
+        return []
+
+
+def _trigger_candidates_audit(db: Session, run_id: Optional[int]) -> dict:
+    try:
+        from app.models.live_trading import LiveTriggerCandidate
+
+        q = db.query(LiveTriggerCandidate)
+        if run_id:
+            q = q.filter(
+                (LiveTriggerCandidate.run_id == run_id)
+                | (LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
+            )
+        rows = q.order_by(desc(LiveTriggerCandidate.id)).limit(40).all()
+        buckets: dict[str, list[dict]] = {"pending": [], "triggered": [], "blocked": [], "archived": [], "other": []}
+        warnings: list[str] = []
+        for r in rows:
+            status = r.status or "other"
+            try:
+                trigger_rule = json.loads(r.trigger_rule_json) if r.trigger_rule_json else {}
+            except Exception:
+                trigger_rule = {}
+            item = {
+                "id": r.id,
+                "run_id": r.run_id,
+                "tracker_item_id": r.tracker_item_id,
+                "code": r.code,
+                "name": r.name,
+                "status": r.status,
+                "ref_price": r.ref_price,
+                "last_price": r.last_price,
+                "last_checked_at": str(r.last_checked_at) if r.last_checked_at else "",
+                "target_price": r.target_price,
+                "stop_loss": r.stop_loss,
+                "trigger_condition": _clip(r.trigger_condition, 160),
+                "invalidate_condition": _clip(r.invalidate_condition, 160),
+                "trigger_rule": trigger_rule,
+                "lifecycle_status": r.lifecycle_status,
+                "lifecycle_reason": _clip(r.lifecycle_reason, 160),
+                "trigger_reason": _clip(r.trigger_reason, 160),
+                "archive_reason": _clip(r.archive_reason, 160),
+                "created_at": str(r.created_at) if r.created_at else "",
+                "triggered_at": str(r.triggered_at) if r.triggered_at else "",
+                "archived_at": str(r.archived_at) if r.archived_at else "",
+                "live_trade_id": r.live_trade_id,
+            }
+            buckets.setdefault(status, buckets["other"]).append(item)
+            if status == "pending" and r.last_price is None and r.created_at and r.created_at.hour >= 15:
+                warnings.append(
+                    f"{r.name or r.code}({r.code}) 是收盘后新建 pending 候选，last_price 为空表示待下个交易日刷新，不是缺价。"
+                )
+        for key in list(buckets.keys()):
+            buckets[key] = buckets[key][:8]
+        return {"buckets": buckets, "warnings": warnings[:8]}
+    except Exception as e:
+        logger.debug(f"[manual-ai] trigger candidates audit failed: {e}")
+        return {"buckets": {}, "warnings": []}
+
+
+def _run_outcomes_audit(db: Session, run_id: Optional[int]) -> list[dict]:
+    if not run_id:
+        return []
+    try:
+        from app.models.recommendation_outcome import RecommendationOutcome
+
+        rows = (
+            db.query(RecommendationOutcome)
+              .filter(RecommendationOutcome.run_id == run_id)
+              .order_by(RecommendationOutcome.id.asc())
+              .limit(30)
+              .all()
+        )
+        return [
+            {
+                "code": r.code,
+                "name": r.name,
+                "rec_type": r.rec_type,
+                "rec_date": str(r.rec_date) if r.rec_date else "",
+                "entry_price": r.entry_price,
+                "target_price": r.target_price,
+                "stop_loss": r.stop_loss,
+                "execution_status": r.execution_status,
+                "candidate_status": r.candidate_status,
+                "skip_reason": _clip(r.skip_reason, 120),
+                "watchlist_item_id": r.watchlist_item_id,
+                "live_candidate_id": r.live_candidate_id,
+                "live_trade_id": r.live_trade_id,
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        logger.debug(f"[manual-ai] run outcomes audit failed: {e}")
+        return []
+
+
+def build_manual_state_audit(
+    db: Session,
+    run_id: Optional[int] = None,
+    *,
+    task_type: str = "",
+) -> dict:
+    """构建手动分析前状态审计包。
+
+    目标是让每个手动任务都先看到“当前事实”，减少复盘/实盘里把旧建议、
+    已成交动作、收盘后待刷新候选误读成当前问题。
+    """
+    run = db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first() if run_id else None
+    live_account = _live_account_audit(db)
+    latest_advice = _latest_live_advice_audit(db, run_id)
+    candidates = _trigger_candidates_audit(db, run_id)
+    warnings = list(candidates.get("warnings") or [])
+    advice_snapshot = latest_advice.get("account_snapshot") or {}
+    if live_account and advice_snapshot:
+        advice_cash = _safe_float(advice_snapshot.get("cash_balance"))
+        current_cash = _safe_float(live_account.get("cash_balance"))
+        if abs(advice_cash - current_cash) > 1:
+            warnings.append(
+                f"最新 live_advice 快照现金 {advice_cash:.2f} 与当前账户现金 {current_cash:.2f} 不一致；"
+                "复盘/分析时需注明使用哪个时点。"
+            )
+    executed_actions = [
+        a for a in (latest_advice.get("actions") or [])
+        if a.get("executed") or a.get("executed_trade_id")
+    ]
+    if executed_actions:
+        warnings.append(
+            "最新 live_advice 中已有执行动作："
+            + "、".join(f"{a.get('name') or a.get('code')}({a.get('action')})" for a in executed_actions[:5])
+            + "；下一轮不得再写成尚未成交。"
+        )
+
+    return {
+        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "task_type": task_type,
+        "run": {
+            "id": run.id if run else run_id,
+            "run_date": str(run.run_date) if run and run.run_date else "",
+            "status": run.status if run else "",
+            "trigger": run.trigger if run else "",
+        },
+        "previous_retrospect": _latest_retrospect_summary(db),
+        "live_account_current": live_account,
+        "latest_live_advice": latest_advice,
+        "recent_live_trades": _recent_live_trades_audit(db),
+        "live_trigger_candidates": candidates.get("buckets") or {},
+        "run_recommendation_outcomes": _run_outcomes_audit(db, run_id),
+        "warnings": warnings[:12],
+    }
+
+
+def task_to_dict(task: ManualAITask, include_payload: bool = True) -> dict:
+    data = {
+        "id": task.id,
+        "task_type": task.task_type,
+        "run_id": task.run_id,
+        "status": task.status,
+        "input_ref": _json_loads(task.input_ref, task.input_ref),
+        "result_ref": _json_loads(task.result_ref, task.result_ref),
+        "schema_version": task.schema_version,
+        "error_msg": task.error_msg or "",
+        "created_at": str(task.created_at) if task.created_at else "",
+        "submitted_at": str(task.submitted_at) if task.submitted_at else "",
+        "applied_at": str(task.applied_at) if task.applied_at else "",
+    }
+    if include_payload:
+        data["input_json"] = _json_loads(task.input_json, {})
+        data["output_json"] = _json_loads(task.output_json, None)
+        data["schema"] = get_task_schema(task.task_type)
+    return data
+
+
+def create_task(
+    db: Session,
+    task_type: str,
+    *,
+    run_id: Optional[int] = None,
+    input_ref: Any = None,
+    input_json: Any = None,
+    schema_version: int = 1,
+    dedupe_pending: bool = True,
+) -> ManualAITask:
+    if task_type not in VALID_TASK_TYPES:
+        raise ValueError(f"未知手动任务类型: {task_type}")
+
+    if dedupe_pending:
+        q = db.query(ManualAITask).filter(
+            ManualAITask.task_type == task_type,
+            ManualAITask.status == "pending",
+        )
+        if run_id is None:
+            q = q.filter(ManualAITask.run_id.is_(None))
+        else:
+            q = q.filter(ManualAITask.run_id == run_id)
+        existing = q.order_by(desc(ManualAITask.id)).first()
+        if existing:
+            existing.input_ref = _json_dumps(input_ref or {})
+            existing.input_json = _json_dumps(input_json or {})
+            existing.schema_version = schema_version
+            db.commit()
+            db.refresh(existing)
+            return existing
+
+    task = ManualAITask(
+        task_type=task_type,
+        run_id=run_id,
+        status="pending",
+        input_ref=_json_dumps(input_ref or {}),
+        input_json=_json_dumps(input_json or {}),
+        schema_version=schema_version,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def list_tasks(
+    db: Session,
+    *,
+    status: str = "",
+    task_type: str = "",
+    limit: int = 50,
+) -> list[dict]:
+    q = db.query(ManualAITask)
+    if status:
+        q = q.filter(ManualAITask.status == status)
+    if task_type:
+        q = q.filter(ManualAITask.task_type == task_type)
+    rows = q.order_by(desc(ManualAITask.id)).limit(max(1, min(limit, 200))).all()
+    return [task_to_dict(t, include_payload=False) for t in rows]
+
+
+def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
+    task = db.get(ManualAITask, task_id)
+    if not task:
+        raise ValueError("任务不存在")
+    if task.status not in {"pending", "submitted", "failed"}:
+        raise ValueError(f"当前状态不能提交: {task.status}")
+
+    parsed = _parse_output(output)
+    task.output_json = _json_dumps(parsed)
+    task.status = "submitted"
+    task.submitted_at = datetime.now()
+    task.error_msg = None
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict:
+    task = db.get(ManualAITask, task_id)
+    if not task:
+        raise ValueError("任务不存在")
+    if task.status not in {"submitted", "failed"}:
+        raise ValueError("任务需要先提交 output_json 才能应用")
+
+    output = _json_loads(task.output_json, None)
+    if output is None:
+        raise ValueError("output_json 为空或无法解析")
+
+    try:
+        if task.task_type == TASK_PIPELINE_SCORING:
+            result = _apply_pipeline_scoring(db, task, output)
+        elif task.task_type == TASK_PIPELINE_DECISION:
+            result = _apply_pipeline_decision(db, task, output, push_dingtalk=push_dingtalk)
+        elif task.task_type == TASK_LIVE_ADVICE:
+            result = _apply_live_advice(db, task, output, push_dingtalk=push_dingtalk)
+        elif task.task_type == TASK_PHASE_C:
+            result = _apply_phase_c(db, task, output, push_dingtalk=push_dingtalk)
+        elif task.task_type == TASK_STOCK_ANALYSIS:
+            result = _apply_stock_analysis(db, task, output)
+        else:
+            raise ValueError(f"未知任务类型: {task.task_type}")
+        task.status = "applied"
+        task.applied_at = datetime.now()
+        task.result_ref = _json_dumps(result)
+        task.error_msg = None
+        db.commit()
+        db.refresh(task)
+        return result
+    except Exception as e:
+        task.status = "failed"
+        task.error_msg = str(e)
+        db.commit()
+        logger.error(f"[manual-ai] apply failed task#{task.id}: {e}", exc_info=True)
+        raise
+
+
+def _manual_waiting_meta(task: ManualAITask, phase: str, message: str) -> dict:
+    return {
+        "__manual_ai__": True,
+        "task_id": task.id,
+        "task_type": task.task_type,
+        "phase": phase,
+        "message": message,
+        "at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def mark_run_manual_waiting(
+    db: Session,
+    run: AnalysisRun,
+    task: ManualAITask,
+    *,
+    phase: str,
+    message: str,
+    progress: int,
+):
+    """把 pipeline run 标记为等待手动 AI 输出。"""
+    from app.services.pipeline.state import _pipeline_state
+    from app.utils.log_handler import set_current_run_id
+
+    run.status = "manual_waiting"
+    run.error_msg = _json_dumps(_manual_waiting_meta(task, phase, message))
+    db.commit()
+    _pipeline_state.update(
+        running=False,
+        current_step=message,
+        progress=progress,
+        manual_task_id=task.id,
+        manual_task_type=task.task_type,
+        paused_run_id=None,
+    )
+    set_current_run_id(None)
+
+
+def build_pipeline_scoring_input(run_id: int, raw_news: list) -> dict:
+    """给手动新闻打分用的输入。完整 raw_news 已在 StageCache；这里给可读预览。"""
+    preview = []
+    for idx, item in enumerate(raw_news or []):
+        if not isinstance(item, dict):
+            continue
+        preview.append({
+            "index": idx,
+            "title": item.get("title", ""),
+            "content": str(item.get("content") or item.get("brief") or "")[:600],
+            "source": item.get("source", ""),
+            "pub_time": str(item.get("pub_time", "")),
+            "url": item.get("url", ""),
+        })
+    return {
+        "run_id": run_id,
+        "stage_cache_path": _stage_cache_path(run_id),
+        "raw_news_count": len(raw_news or []),
+        "news": preview,
+        "output_schema": get_task_schema(TASK_PIPELINE_SCORING),
+    }
+
+
+def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
+    cache = StageCache(_stage_cache_path(run_id))
+    analyzed_news = cache.get("analyzed_news", [])
+    market_data = cache.get("market_data", {})
+    macro_data = cache.get("macro_data", {})
+    snapshot = cache.get("snapshot", {})
+    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+    high_news = [
+        {
+            "title": n.get("title", ""),
+            "score": n.get("score", 0),
+            "sentiment": n.get("sentiment", ""),
+            "sector": n.get("sector", ""),
+            "brief": n.get("brief", ""),
+            "operation": n.get("operation", ""),
+            "core_logic": n.get("core_logic", ""),
+            "evidence_level": n.get("evidence_level", ""),
+            "bottleneck_type": n.get("bottleneck_type", ""),
+            "beneficiary_path": n.get("beneficiary_path", ""),
+            "counter_evidence": n.get("counter_evidence", ""),
+            "tradability": n.get("tradability", ""),
+        }
+        for n in analyzed_news
+        if isinstance(n, dict) and float(n.get("score") or 0) >= high_th
+    ]
+    return {
+        "run_id": run_id,
+        "stage_cache_path": _stage_cache_path(run_id),
+        "analyzed_news_count": len(analyzed_news or []),
+        "high_news": high_news[:80],
+        "market_data": market_data,
+        "macro_data": macro_data,
+        "snapshot_sample": list((snapshot or {}).items())[:80],
+        "workflow_guardrails": get_manual_workflow_guardrails(TASK_PIPELINE_DECISION),
+        "state_audit": build_manual_state_audit(
+            db,
+            run_id,
+            task_type=TASK_PIPELINE_DECISION,
+        ),
+        "output_schema": get_task_schema(TASK_PIPELINE_DECISION),
+    }
+
+
+def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None = None) -> dict:
+    """构建手动收盘复盘输入，不调用 AI。"""
+    from app.models.analysis import AnalyzedNews
+    from app.models.live_trading import LiveAdvice
+    from app.models.position import Position
+    from app.models.stock_analysis import Recommendation
+
+    run_date = run_date or date.today()
+    requested_review_date = review_date
+    try:
+        from app.utils.legacy_bridge import init_legacy_path
+        init_legacy_path()
+        from utils.trading_calendar import is_trading_day as _is_td
+    except Exception:
+        _is_td = None
+    if _is_td is not None and not _is_td(review_date):
+        cand = review_date
+        for _ in range(10):
+            cand = cand - timedelta(days=1)
+            if _is_td(cand):
+                review_date = cand
+                break
+
+    run = (
+        db.query(AnalysisRun)
+          .filter(AnalysisRun.run_date == review_date,
+                  AnalysisRun.status == "completed")
+          .order_by(desc(AnalysisRun.id))
+          .first()
+    )
+    run_id = run.id if run else None
+    from app.services.phase_c_service import check_review_data_quality
+
+    data_quality = check_review_data_quality(db, review_date, run_id)
+    if not data_quality.get("valid"):
+        detail = "；".join(data_quality.get("issues") or [])
+        raise ValueError(
+            f"{review_date} 复盘数据不完整，无法创建手动复盘任务："
+            f"{detail or '缺少 completed run 或行情快照'}"
+        )
+    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+
+    high_news = []
+    if run_id:
+        rows = (
+            db.query(AnalyzedNews)
+              .filter(AnalyzedNews.run_id == run_id, AnalyzedNews.score >= high_th)
+              .order_by(desc(AnalyzedNews.score))
+              .limit(80)
+              .all()
+        )
+        high_news = [
+            {
+                "title": r.title,
+                "score": r.score,
+                "sector": r.sector,
+                "sentiment": r.sentiment,
+                "brief": r.brief,
+                "operation": r.operation,
+                "core_logic": r.core_logic,
+                "risk": r.risk,
+            }
+            for r in rows
+        ]
+
+    rec_rows = (
+        db.query(Recommendation)
+          .filter(Recommendation.run_id == run_id)
+          .order_by(Recommendation.id)
+          .all()
+    ) if run_id else []
+    recommendations = [
+        {
+            "rec_type": r.rec_type,
+            "code": r.code,
+            "name": r.name,
+            "rec_json": _json_loads(r.rec_json, {}),
+        }
+        for r in rec_rows
+    ]
+
+    advice_rows = (
+        db.query(LiveAdvice)
+          .filter(LiveAdvice.run_id == run_id)
+          .order_by(desc(LiveAdvice.id))
+          .limit(5)
+          .all()
+    ) if run_id else []
+    live_advices = [
+        {
+            "id": a.id,
+            "summary": a.summary,
+            "strategy_notes": a.strategy_notes,
+            "actions": _json_loads(a.actions_json, []),
+            "created_at": str(a.created_at) if a.created_at else "",
+        }
+        for a in advice_rows
+    ]
+
+    positions = [
+        {
+            "code": p.code,
+            "name": p.name,
+            "status": p.status,
+            "entry_price": p.entry_price,
+            "current_price": p.current_price,
+            "unrealized_pnl": p.unrealized_pnl,
+            "realized_pnl": p.realized_pnl,
+            "position_size": p.position_size,
+            "sector": p.sector,
+        }
+        for p in db.query(Position).filter(Position.status.in_(["open", "closed"])).limit(200).all()
+    ]
+
+    return {
+        "run_id": run_id,
+        "run_date": str(run_date),
+        "review_date": str(review_date),
+        "requested_review_date": str(requested_review_date),
+        "mode": "trading_day" if run_date == review_date else "weekend_or_holiday",
+        "high_news": high_news,
+        "recommendations": recommendations,
+        "live_advices": live_advices,
+        "positions": positions,
+        "metrics": {"data_quality": data_quality},
+        "workflow_guardrails": get_manual_workflow_guardrails(TASK_PHASE_C),
+        "state_audit": build_manual_state_audit(
+            db,
+            run_id,
+            task_type=TASK_PHASE_C,
+        ),
+        "output_schema": get_task_schema(TASK_PHASE_C),
+    }
+
+
+def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dict:
+    run = db.get(AnalysisRun, task.run_id)
+    if not run:
+        raise ValueError("关联 run 不存在")
+    cache = StageCache(_stage_cache_path(run.id))
+    raw_news = cache.get("raw_news", [])
+    if not raw_news:
+        raise ValueError("阶段缓存中没有 raw_news，无法应用手动评分")
+
+    items = output.get("items") if isinstance(output, dict) else output
+    if not isinstance(items, list):
+        raise ValueError("pipeline_scoring 输出必须是 list，或包含 items 的对象")
+
+    analyzed = []
+    for pos, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index", pos)
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            idx = pos
+        base = dict(raw_news[idx]) if 0 <= idx < len(raw_news) and isinstance(raw_news[idx], dict) else {}
+        merged = {**base, **{k: v for k, v in item.items() if k != "index"}}
+        try:
+            merged["score"] = float(merged.get("score") or 0)
+        except (TypeError, ValueError):
+            merged["score"] = 0.0
+        merged.setdefault("sentiment", "")
+        merged.setdefault("sector", "")
+        merged.setdefault("brief", str(merged.get("content") or merged.get("title") or "")[:120])
+        analyzed.append(merged)
+
+    if not analyzed:
+        raise ValueError("手动评分结果为空")
+
+    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+    mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    high_value = [n for n in analyzed if float(n.get("score") or 0) >= high_th]
+    mid_value = [n for n in analyzed if mid_th <= float(n.get("score") or 0) < high_th]
+
+    cache.set("analyzed_news", analyzed)
+    cache.set("phase_a_done", True)
+
+    run.status = "paused"
+    run.error_msg = _json_dumps({
+        "__paused__": True,
+        "phase": "after_news_scoring",
+        "manual_task_id": task.id,
+        "high_value": len(high_value),
+        "mid_value": len(mid_value),
+        "total_news": len(analyzed),
+        "at": datetime.now().isoformat(timespec="seconds"),
+    })
+    db.commit()
+    return {
+        "run_id": run.id,
+        "status": "paused",
+        "phase": "after_news_scoring",
+        "total_news": len(analyzed),
+        "high_value": len(high_value),
+        "mid_value": len(mid_value),
+    }
+
+
+def _apply_pipeline_decision(
+    db: Session,
+    task: ManualAITask,
+    output: dict,
+    *,
+    push_dingtalk: bool = True,
+) -> dict:
+    if not isinstance(output, dict):
+        raise ValueError("pipeline_decision 输出必须是 JSON object")
+    from app.services.pipeline_service import apply_manual_pipeline_decision
+
+    input_data = _json_loads(task.input_json, {})
+    consistency_warnings = _manual_consistency_warnings(db, task, output, input_data)
+    result = apply_manual_pipeline_decision(
+        db,
+        run_id=task.run_id,
+        payload=output,
+        push_dingtalk=push_dingtalk,
+    )
+    if isinstance(result, dict):
+        result["consistency_warnings"] = consistency_warnings
+    return result
+
+
+def _apply_live_advice(
+    db: Session,
+    task: ManualAITask,
+    output: dict,
+    *,
+    push_dingtalk: bool = True,
+) -> dict:
+    if not isinstance(output, dict):
+        raise ValueError("live_advice 输出必须是 JSON object")
+
+    from app.api.live_trading import (
+        ACCOUNT_ID,
+        _account_payload,
+        _advice_dict,
+        _resolve_analysis_run,
+        _snapshot_prices_for_run,
+        _validate_actions,
+    )
+    from app.models.live_trading import LiveAccount, LiveAdvice
+    from app.utils.legacy_bridge import init_legacy_path
+
+    acc = db.query(LiveAccount).filter(LiveAccount.id == ACCOUNT_ID).first()
+    if not acc:
+        raise ValueError("实盘账户未初始化")
+
+    payload = _account_payload(db, acc)
+    input_data = _json_loads(task.input_json, {})
+    consistency_warnings = _manual_consistency_warnings(db, task, output, input_data)
+    source = str(output.get("source") or input_data.get("source") or "manual_ai")[:20]
+    actions_raw = output.get("actions") or []
+    action_codes = [
+        str(a.get("code") or "").strip()
+        for a in actions_raw
+        if isinstance(a, dict) and str(a.get("code") or "").strip()
+    ]
+
+    snapshot = {}
+    try:
+        init_legacy_path()
+        from collectors.stock_universe import StockUniverse
+        snapshot = StockUniverse().get_market_snapshot(use_cache=False) or {}
+    except Exception as e:
+        logger.warning(f"[manual-ai] 实盘手动建议拉取最新 snapshot 失败，回退 DB 快照: {e}")
+
+    run = _resolve_analysis_run(db, task.run_id)
+    for code, price in _snapshot_prices_for_run(db, run, action_codes).items():
+        cur = snapshot.get(code) or {}
+        if not float((cur or {}).get("price") or 0):
+            snapshot[code] = {**cur, "price": price, "name": (cur or {}).get("name", code)}
+
+    actions = _validate_actions(
+        actions_raw,
+        payload["account"],
+        payload["holdings"],
+        snapshot=snapshot,
+    )
+
+    prior = output.get("prior_advice_id")
+    rec = LiveAdvice(
+        account_id=acc.id,
+        source=source,
+        summary=str(output.get("summary") or "")[:1000],
+        strategy_notes=str(output.get("strategy_notes") or "")[:3000],
+        continuity=str(output.get("continuity") or "new")[:20],
+        continuity_reason=str(output.get("continuity_reason") or "")[:1000],
+        prior_advice_id=int(prior) if prior else None,
+        actions_json=_json_dumps(actions),
+        account_snapshot=_json_dumps(payload["account"]),
+        run_id=task.run_id,
+        raw_response=task.output_json[:5000] if task.output_json else "",
+        verified_conditions=_json_dumps(output.get("verified_conditions") or []),
+        invalidated_conditions=_json_dumps(output.get("invalidated_conditions") or []),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    advice = _advice_dict(rec)
+    advice["consistency_warnings"] = consistency_warnings
+
+    if task.run_id and source == "pipeline":
+        try:
+            from app.services.pipeline_service import finalize_manual_pipeline_after_live_advice
+
+            advice["pipeline_finalize"] = finalize_manual_pipeline_after_live_advice(
+                db,
+                task.run_id,
+                advice,
+                push_dingtalk=push_dingtalk,
+            )
+        except Exception as e:
+            logger.warning(f"[manual-ai] 实盘建议后主流程收尾失败（不影响建议入库）: {e}")
+
+    return advice
+
+
+def _apply_stock_analysis(db: Session, task: ManualAITask, output: dict) -> dict:
+    if not isinstance(output, dict):
+        raise ValueError("stock_analysis 输出必须是 JSON object")
+    from app.services.stock_analysis_service import StockAnalysisService
+
+    service = StockAnalysisService()
+    input_data = _json_loads(task.input_json, {})
+    return service.save_manual_analysis(db, input_data, output)
+
+
+def _manual_consistency_warnings(
+    db: Session,
+    task: ManualAITask,
+    output: dict,
+    input_data: dict,
+) -> list[dict]:
+    """轻量一致性检查。
+
+    只提示，不阻断：手动分析可能有合理的自然语言例外，但这些 warning 会
+    落到 metrics 里，下一轮 state_audit 会继续提醒。
+    """
+    text = json.dumps(output, ensure_ascii=False, default=str)
+    audit = input_data.get("state_audit")
+    if not isinstance(audit, dict):
+        audit = build_manual_state_audit(db, task.run_id, task_type=task.task_type)
+
+    warnings: list[dict] = []
+    latest_advice = audit.get("latest_live_advice") or {}
+    executed_actions = [
+        a for a in (latest_advice.get("actions") or [])
+        if isinstance(a, dict) and (a.get("executed") or a.get("executed_trade_id"))
+    ]
+    not_done_words = ("尚未成交", "未成交", "未执行", "尚未执行", "只是建议", "建议而非已成交", "执行待确认")
+    for action in executed_actions:
+        code = str(action.get("code") or "")
+        name = str(action.get("name") or "")
+        if (code and code in text) or (name and name in text):
+            if any(w in text for w in not_done_words):
+                warnings.append({
+                    "type": "executed_action_described_as_pending",
+                    "message": (
+                        f"{name or code} 的最新实盘动作已标记 executed/trade_id="
+                        f"{action.get('executed_trade_id')}，输出里疑似仍写成未执行或只是建议。"
+                    ),
+                    "code": code,
+                    "name": name,
+                })
+
+    missing_price_words = ("缺价", "缺少当前价", "无当前价", "没有当前价", "数据缺失")
+    pending_candidates = (audit.get("live_trigger_candidates") or {}).get("pending") or []
+    for item in pending_candidates:
+        if not isinstance(item, dict) or item.get("last_price") is not None:
+            continue
+        code = str(item.get("code") or "")
+        name = str(item.get("name") or "")
+        if ((code and code in text) or (name and name in text)) and any(w in text for w in missing_price_words):
+            warnings.append({
+                "type": "post_close_candidate_marked_missing_price",
+                "message": (
+                    f"{name or code} 是 pending 候选且 last_price 为空；如果它是收盘后创建，"
+                    "应写成待下个交易日开盘刷新，而不是数据缺失。"
+                ),
+                "code": code,
+                "name": name,
+            })
+
+    current_account = audit.get("live_account_current") or {}
+    advice_snapshot = latest_advice.get("account_snapshot") or {}
+    current_cash = _safe_float(current_account.get("cash_balance"))
+    advice_cash = _safe_float(advice_snapshot.get("cash_balance"))
+    if current_cash > 0 and advice_cash > 0 and abs(current_cash - advice_cash) > 1:
+        warnings.append({
+            "type": "account_snapshot_time_mismatch",
+            "message": (
+                f"latest live_advice 快照现金 {advice_cash:.2f} 与当前账户现金 "
+                f"{current_cash:.2f} 不一致；输出中涉及现金/仓位时需标注时点。"
+            ),
+        })
+
+    # 去重，避免同一段话触发多次。
+    seen = set()
+    deduped = []
+    for w in warnings:
+        key = (w.get("type"), w.get("code"), w.get("message"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(w)
+    return deduped[:12]
+
+
+def _apply_phase_c(
+    db: Session,
+    task: ManualAITask,
+    output: dict,
+    *,
+    push_dingtalk: bool = True,
+) -> dict:
+    if not isinstance(output, dict):
+        raise ValueError("phase_c 输出必须是 JSON object")
+    from app.models.daily_retrospect import DailyRetrospect
+    from app.services.phase_c_service import (
+        _as_text_list,
+        _compose_overall_verdict,
+        _derive_legacy_fields,
+        _normalize_review_section,
+        _push_to_dingtalk,
+    )
+
+    input_data = _json_loads(task.input_json, {})
+    review_date = input_data.get("review_date") or output.get("review_date") or str(date.today())
+    run_date = input_data.get("run_date") or output.get("run_date") or str(date.today())
+    review_dt = datetime.strptime(str(review_date), "%Y-%m-%d").date()
+    run_dt = datetime.strptime(str(run_date), "%Y-%m-%d").date()
+    mode = output.get("mode") or input_data.get("mode") or "trading_day"
+
+    raw_sections = output.get("retrospect_sections") or {}
+    tracking_raw = (
+        raw_sections.get("tracking_review")
+        if isinstance(raw_sections, dict) and raw_sections
+        else output.get("tracking_review")
+    )
+    live_raw = (
+        raw_sections.get("live_review")
+        if isinstance(raw_sections, dict) and raw_sections
+        else output.get("live_review")
+    )
+    integration_raw = (
+        raw_sections.get("integration_thoughts")
+        if isinstance(raw_sections, dict) and raw_sections
+        else output.get("integration_thoughts")
+    )
+    sections = {
+        "tracking_review": _normalize_review_section(tracking_raw),
+        "live_review": _normalize_review_section(live_raw),
+        "integration_thoughts": _as_text_list(integration_raw, 3),
+    }
+    parsed_for_legacy = dict(output)
+    if not parsed_for_legacy.get("verdict"):
+        parsed_for_legacy["verdict"] = _compose_overall_verdict(
+            sections["tracking_review"],
+            sections["live_review"],
+            mode=mode,
+            run_date=run_dt,
+            review_date=review_dt,
+        )
+    verdict, highlights, lessons, tomorrow_focus = _derive_legacy_fields(
+        parsed_for_legacy,
+        sections,
+    )
+    verdict = verdict[:500]
+
+    metrics = input_data.get("metrics") or {}
+    consistency_warnings = _manual_consistency_warnings(db, task, output, input_data)
+    metrics["retrospect_sections"] = sections
+    metrics["manual_ai_task_id"] = task.id
+    metrics["mode"] = mode
+    metrics["run_date"] = str(run_dt)
+    metrics["review_date"] = str(review_dt)
+    metrics["workflow_guardrails"] = input_data.get("workflow_guardrails") or get_manual_workflow_guardrails(TASK_PHASE_C)
+    metrics["state_audit_warnings"] = (input_data.get("state_audit") or {}).get("warnings", [])
+    metrics["manual_consistency_warnings"] = consistency_warnings
+
+    obj = db.query(DailyRetrospect).filter(DailyRetrospect.date == review_dt).first()
+    if obj:
+        obj.run_id = task.run_id or input_data.get("run_id")
+        obj.verdict = verdict
+        obj.highlights = _json_dumps(highlights)
+        obj.lessons = _json_dumps(lessons)
+        obj.tomorrow_focus = _json_dumps(tomorrow_focus)
+        obj.metrics_json = _json_dumps(metrics)
+        obj.ai_model_name = "manual"
+        obj.ai_input_size = len(task.input_json or "")
+    else:
+        obj = DailyRetrospect(
+            date=review_dt,
+            run_id=task.run_id or input_data.get("run_id"),
+            verdict=verdict,
+            highlights=_json_dumps(highlights),
+            lessons=_json_dumps(lessons),
+            tomorrow_focus=_json_dumps(tomorrow_focus),
+            metrics_json=_json_dumps(metrics),
+            ai_model_name="manual",
+            ai_input_size=len(task.input_json or ""),
+        )
+        db.add(obj)
+    db.commit()
+    db.refresh(obj)
+
+    if push_dingtalk:
+        try:
+            _push_to_dingtalk(
+                review_dt, verdict, highlights, lessons, tomorrow_focus,
+                mode=mode, run_date=run_dt, sections=sections,
+            )
+        except Exception as e:
+            logger.warning(f"[manual-ai] phase_c 钉钉推送失败（不影响入库）: {e}")
+
+    return {
+        "id": obj.id,
+        "date": str(review_dt),
+        "run_date": str(run_dt),
+        "review_date": str(review_dt),
+        "mode": mode,
+        "run_id": obj.run_id,
+        "verdict": verdict,
+        "highlights": highlights,
+        "lessons": lessons,
+        "tomorrow_focus": tomorrow_focus,
+        "metrics": metrics,
+        "retrospect_sections": sections,
+        "consistency_warnings": consistency_warnings,
+    }
+
+
+def get_task_schema(task_type: str) -> dict:
+    serenity_note = {
+        "serenity_guide": SERENITY_MANUAL_GUIDE,
+        "serenity_fields_hint": SERENITY_FIELDS_HINT,
+        "workflow_guardrails": get_manual_workflow_guardrails(task_type),
+    }
+    schemas = {
+        TASK_PIPELINE_SCORING: {
+            "description": "新闻打分。可只返回必要字段，系统会按 index 合并原始新闻；建议按 Serenity 口径补充证据等级、真实瓶颈、受益路径和反证。",
+            **serenity_note,
+            "example": {
+                "items": [
+                    {
+                        "index": 0,
+                        "score": 8.6,
+                        "sector": "半导体",
+                        "sentiment": "利好",
+                        "brief": "一句话摘要",
+                        "market_direction": "对市场/板块方向的影响",
+                        "core_logic": "为什么重要",
+                        "operation": "关注/买入/观望/回避等",
+                        "risk": "主要风险",
+                        "evidence_level": "S1",
+                        "bottleneck_type": "供需缺口",
+                        "beneficiary_path": "新闻事实 -> 产业链环节 -> A股受益标的",
+                        "counter_evidence": "价格回落/订单未兑现/政策低于预期",
+                        "tradability": "不追高，等待放量突破或回踩确认",
+                    }
+                ]
+            },
+        },
+        TASK_PIPELINE_DECISION: {
+            "description": "主流程综合决策。提交后系统会落库推荐、待触发池、持仓同步并可推送钉钉；买入候选优先来自高证据等级、真实瓶颈清楚、触发条件明确的 thesis。",
+            **serenity_note,
+            "example": {
+                "summary": [{"title": "市场主线", "content": "今日核心判断"}],
+                "risks": [{"risk": "风险点", "level": "中", "suggestion": "应对"}],
+                "operations": [{
+                    "sector": "AI",
+                    "operation": "关注回踩机会",
+                    "evidence_level": "S2",
+                    "bottleneck_type": "订单验证",
+                    "counter_evidence": "成交额萎缩或核心标的跌破触发位",
+                }],
+                "review_result": {
+                    "hold_reviews": [{
+                        "code": "000002",
+                        "name": "示例持仓",
+                        "action": "继续持有",
+                        "thesis_validation": "核心 thesis 仍成立/削弱/证伪",
+                        "counter_evidence": "跌破止损或催化消失",
+                    }],
+                    "reduce_recommendations": [{
+                        "code": "000003",
+                        "name": "示例减仓",
+                        "reduce_to": "剩余3%",
+                        "reduce_reason": "thesis 削弱或价格触发风控",
+                    }],
+                    "sell_recommendations": [],
+                },
+                "rec_result": {
+                    "candidate_reviews": [
+                        {
+                            "watchlist_item_id": "watch_xxx",
+                            "code": "000001",
+                            "review_action": "keep",
+                            "reason": "thesis 仍成立，等待放量突破",
+                            "trigger_rule": {
+                                "trigger_type": "breakout",
+                                "breakout_price": 11.2,
+                                "min_volume_ratio": 1.5,
+                            },
+                        }
+                    ],
+                    "buy_recommendations": [
+                        {
+                            "code": "000001",
+                            "name": "示例股票",
+                            "reason": "候选逻辑",
+                            "position_size": "轻仓5%",
+                            "holding_type": "短线1-2周",
+                            "target_price": 12.3,
+                            "stop_loss": 10.8,
+                            "trigger_condition": "放量突破参考价",
+                            "trigger_rule": {
+                                "trigger_type": "breakout",
+                                "breakout_price": 11.2,
+                                "min_volume_ratio": 1.5,
+                                "max_chase_pct": 8,
+                            },
+                            "volume_condition": "放量或缩量企稳要求；回踩型候选必须填写",
+                            "confirm_condition": "5/15分钟不破、板块不弱、次日确认等；回踩型候选必须填写",
+                            "invalidate_condition": "跌破止损或催化证伪",
+                            "catalyst": "催化事件",
+                            "max_active_days": 10,
+                            "account_scope": "tracker",
+                            "serenity_thesis": {
+                                "evidence_level": "S1",
+                                "bottleneck_type": "供需缺口",
+                                "beneficiary_path": "新闻事实 -> 产业链环节 -> 公司受益路径",
+                                "why_this_stock": "相对同板块更直接受益/价格位置更可执行",
+                                "counter_evidence": "反证条件",
+                                "tradability": "等待触发，不追高",
+                            },
+                        }
+                    ]
+                },
+            },
+        },
+        TASK_LIVE_ADVICE: {
+            "description": "实盘运营建议。AI/人工不输出成交价，系统会用最新 snapshot 校验并填充 price；优先参考持仓追踪待触发候选，只在 thesis 与触发条件同时成立时行动。",
+            **serenity_note,
+            "example": {
+                "summary": "今日实盘维持观望/分批建仓等",
+                "strategy_notes": "完整策略思路",
+                "continuity": "continued",
+                "continuity_reason": "与上一条建议的关系",
+                "verified_conditions": ["已验证的前提"],
+                "invalidated_conditions": ["被证伪的前提"],
+                "tracker_reference": {
+                    "adopted": 1,
+                    "watched": 2,
+                    "rejected": 0,
+                    "notes": "说明哪些 tracker 候选被采纳/继续观察/不采纳",
+                },
+                "actions": [
+                    {
+                        "action": "buy",
+                        "code": "000001",
+                        "name": "示例股票",
+                        "quantity": 100,
+                        "reason": "触发理由",
+                        "thesis_check": "证据仍成立，价格触发，风险可控",
+                    }
+                ],
+            },
+        },
+        TASK_PHASE_C: {
+            "description": "收盘复盘。建议分 tracking_review/live_review/integration_thoughts；按 thesis 复盘，区分新闻理解、A股映射、时机、执行和市场系统性因素。",
+            **serenity_note,
+            "example": {
+                "verdict": "判断方向：⚠部分正确，执行仍需优化",
+                "tracking_review": {
+                    "verdict": "持仓追踪结论",
+                    "highlights": ["亮点"],
+                    "lessons": ["反思"],
+                    "tomorrow_focus": ["明日关注"],
+                    "thesis_reviews": [{
+                    "code": "000001",
+                    "name": "示例股票",
+                    "account_scope": "tracker",
+                    "thesis_status": "增强/削弱/证伪/待验证",
+                    "evidence_change": "证据增强/削弱/无变化，引用具体新闻或价格事实",
+                    "price_validation": "价格验证/未验证/反向验证",
+                    "execution_status": "未触发/已触发/已成交/已归档/待开盘刷新",
+                    "failure_type": "理解错/映射错/时机错/执行错/市场因素",
+                    "next_action": "继续观察/降权/归档/上调优先级",
+                }],
+                },
+                "live_review": {
+                    "verdict": "实盘运营结论",
+                    "highlights": ["亮点"],
+                    "lessons": ["反思"],
+                    "tomorrow_focus": ["明日关注"],
+                },
+                "integration_thoughts": ["追踪推荐对实盘的采纳关系"],
+            },
+        },
+        TASK_STOCK_ANALYSIS: {
+            "description": "个股分析。提交后系统保存为 StockAnalysis 记录；延续上次 thesis，只总结证据增强/削弱/证伪的变化。",
+            **serenity_note,
+            "example": {
+                "recommendation": "观望",
+                "confidence": "中",
+                "target_price": 0,
+                "stop_loss": 0,
+                "holding_period": "短线1-2周",
+                "core_logic": "核心逻辑",
+                "catalysts": ["催化"],
+                "risks": ["风险"],
+                "position_suggestion": "轻仓5%",
+                "technical_summary": "技术面",
+                "sector_outlook": "板块展望",
+                "continuity": "new",
+                "previous_view_validation": "无历史",
+                "changed_factors": [],
+                "serenity_thesis": {
+                    "evidence_level": "S2",
+                    "bottleneck_type": "订单验证",
+                    "beneficiary_path": "公司在产业链中的直接受益路径",
+                    "counter_evidence": "订单不及预期/价格跌破关键位",
+                    "tradability": "等待触发价或均线回踩确认",
+                },
+            },
+        },
+    }
+    return schemas.get(task_type, {})

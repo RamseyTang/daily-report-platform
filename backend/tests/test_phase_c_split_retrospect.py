@@ -81,6 +81,73 @@ def test_phase_c_quality_accepts_completed_run_with_snapshot(app_module, db):
     assert quality["run_id"] == run.id
 
 
+def test_find_review_run_prefers_latest_market_snapshot_match(app_module, db):
+    from app.models.analysis import AnalysisRun
+    from app.services.phase_c_service import find_review_run
+
+    db.query(AnalysisRun).delete()
+    db.commit()
+
+    review_date = date(2026, 6, 12)
+    friday_run = AnalysisRun(
+        run_date=review_date,
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="friday",
+    )
+    weekend_run = AnalysisRun(
+        run_date=date(2026, 6, 14),
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="weekend",
+    )
+    db.add_all([friday_run, weekend_run])
+    db.commit()
+
+    picked = find_review_run(db, review_date)
+
+    assert picked is not None
+    assert picked.id == weekend_run.id
+
+
+def test_build_position_text_uses_review_date_snapshot_not_current_position_state(app_module, db):
+    from app.models.position import Position
+    from app.models.snapshot import StockSnapshot
+    from app.services.phase_c_service import _build_position_text
+
+    db.query(Position).delete()
+    db.query(StockSnapshot).delete()
+    db.commit()
+
+    review_date = date(2026, 6, 12)
+    db.add(Position(
+        id="pos-hist-1",
+        code="600001",
+        name="历史仓位",
+        entry_date=date(2026, 6, 10),
+        entry_price=10.0,
+        status="open",
+        current_price=88.0,
+        unrealized_pnl=777.0,
+        sector="测试板块",
+    ))
+    db.add(StockSnapshot(
+        date=review_date,
+        code="600001",
+        name="历史仓位",
+        price=11.0,
+        change_pct=1.5,
+    ))
+    db.commit()
+
+    text, items = _build_position_text(db, review_date)
+
+    assert items[0]["unrealized_pnl"] == 10.0
+    assert items[0]["price"] == 11.0
+    assert "累计浮动 +10.00%" in text
+    assert "777.00%" not in text
+
+
 def test_phase_c_split_prompts_keep_live_input_isolated(app_module):
     from app.services import phase_c_service as svc
 

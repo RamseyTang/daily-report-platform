@@ -36,6 +36,7 @@ const SOURCE_LABELS: Record<string, string> = {
   cls_telegraph:      '财联社电报',
   announcement:       '上市公司公告',
   research_report:    '研报摘要',
+  tradingeasy_report: 'TradingEasy短线挖掘研报',
   sina_rss:           '新浪财经RSS',
   sina_global_news:   '新浪7x24',
   futu_news:          '富途快讯',

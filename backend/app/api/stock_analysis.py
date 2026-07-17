@@ -1,10 +1,11 @@
 """个股分析 API"""
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import json
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models.stock_analysis import StockAnalysis
 from app.services.stock_analysis_service import StockAnalysisService
 from app.services.manual_ai_service import (
@@ -22,6 +23,40 @@ from app.utils.auth import require_admin
 router = APIRouter(prefix="/api/stock-analysis", tags=["Stock Analysis"])
 
 
+def _prepare_manual_stock_input_with_timeout(
+    code: str,
+    context: str = "",
+    timeout_seconds: int = 8,
+) -> dict:
+    """Build manual stock-analysis context without letting slow collectors block navigation."""
+
+    def _build() -> dict:
+        local_db = SessionLocal()
+        try:
+            service = StockAnalysisService()
+            return service.prepare_manual_task_input(local_db, code, context)
+        finally:
+            local_db.close()
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_build)
+    try:
+        return future.result(timeout=timeout_seconds)
+    except TimeoutError:
+        future.cancel()
+        return {
+            "code": code,
+            "context": context or "",
+            "basic_info": {"code": code},
+            "factor": {},
+            "related_news": [],
+            "history_context": "个股分析上下文采集超时，已先创建手动任务；如需更完整上下文，可稍后重试或补充人工说明。",
+            "context_warning": f"prepare_manual_task_input timeout after {timeout_seconds}s",
+        }
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 @router.post("", dependencies=[Depends(require_admin)])
 def analyze_stock(req: StockAnalysisRequest, db: Session = Depends(get_db)):
     """分析个股"""
@@ -30,7 +65,7 @@ def analyze_stock(req: StockAnalysisRequest, db: Session = Depends(get_db)):
 
     service = StockAnalysisService()
     if get_ai_mode(db, "stock_analysis") == "manual":
-        input_data = service.prepare_manual_task_input(db, req.code, req.context)
+        input_data = _prepare_manual_stock_input_with_timeout(req.code, req.context)
         if "error" in input_data:
             raise HTTPException(status_code=500, detail=input_data["error"])
         input_data["workflow_guardrails"] = get_manual_workflow_guardrails(TASK_STOCK_ANALYSIS)
@@ -82,6 +117,11 @@ def get_analysis(analysis_id: int, db: Session = Depends(get_db)):
         "code": record.code,
         "name": record.name,
         "analysis_date": str(record.analysis_date),
+        "market_snapshot_date": str(record.market_snapshot_date) if record.market_snapshot_date else "",
+        "quote_at": str(record.quote_at) if record.quote_at else "",
+        "price_source": record.price_source or "",
+        "factor_date": str(record.factor_date) if record.factor_date else "",
+        "news_window_end": str(record.news_window_end) if record.news_window_end else "",
         "basic_info": json.loads(record.snapshot_data) if record.snapshot_data else {},
         "related_news": json.loads(record.related_news) if record.related_news else [],
         "ai_verdict": json.loads(record.ai_result) if record.ai_result else {},

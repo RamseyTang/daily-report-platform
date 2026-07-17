@@ -26,6 +26,23 @@
       </div>
     </section>
 
+    <section class="kline-status-card" :class="{ stale: klineStatus.stale || klineStatus.status === 'failed' || Number(klineStatus.missing || 0) > 0 }">
+      <div>
+        <p class="eyebrow">Daily K-line Health</p>
+        <h3>日K自动同步</h3>
+        <p class="status-copy">{{ klineStatusText }}</p>
+      </div>
+      <div class="meta-tags">
+        <el-tag :type="klineStatusTag">{{ klineStatus.enabled ? '自动同步已开启' : '自动同步未开启' }}</el-tag>
+        <el-tag type="info">应有 {{ klineStatus.target_date || '-' }}</el-tag>
+        <el-tag :type="klineStatus.stale ? 'danger' : 'success'">实际 {{ klineStatus.latest_kline_date || '-' }}</el-tag>
+        <el-tag type="info">快照 {{ klineStatus.latest_snapshot_date || '-' }}</el-tag>
+        <el-tag :type="Number(klineStatus.missing || 0) ? 'warning' : 'success'">
+          覆盖 {{ klineStatus.covered || 0 }}/{{ klineStatus.total || 0 }}
+        </el-tag>
+      </div>
+    </section>
+
     <section class="control-card">
       <div class="control-grid">
         <div class="control-block">
@@ -97,6 +114,48 @@
         </el-button>
       </div>
 
+      <div class="backtest-controls">
+        <div class="control-block">
+          <label>回测年限</label>
+          <el-input-number v-model="form.years" :min="1" :max="10" :step="1" />
+        </div>
+        <div class="control-block">
+          <label>买入方式</label>
+          <el-select v-model="form.entry_timing" style="width: 150px">
+            <el-option label="次日开盘" value="next_open" />
+            <el-option label="信号收盘" value="signal_close" />
+          </el-select>
+        </div>
+        <div class="control-block">
+          <label>止盈/止损</label>
+          <div class="inline-inputs">
+            <el-input-number v-model="form.take_profit_pct" :min="0.1" :max="80" :step="0.5" />
+            <el-input-number v-model="form.stop_loss_pct" :min="0.1" :max="50" :step="0.5" />
+          </div>
+        </div>
+        <div class="control-block">
+          <label>最长持有</label>
+          <el-input-number v-model="form.max_hold_days" :min="1" :max="250" :step="1" />
+        </div>
+        <div class="control-block">
+          <label>费用</label>
+          <el-input-number v-model="form.round_trip_fee_pct" :min="0" :max="5" :step="0.01" />
+          <span class="hint">单笔买卖合计百分比</span>
+        </div>
+        <div class="control-block">
+          <label>卖出规则</label>
+          <el-checkbox v-model="form.exit_on_ma_break">跌破命中均线卖出</el-checkbox>
+        </div>
+        <div class="control-block">
+          <label>明细数量</label>
+          <el-input-number v-model="form.trade_limit" :min="1" :max="5000" :step="100" />
+        </div>
+        <div class="control-block action-block">
+          <label>策略回测</label>
+          <el-button type="warning" :loading="loading" @click="backtest">近 {{ form.years }} 年全市场回测</el-button>
+        </div>
+      </div>
+
       <div v-if="job.job_id || loading" class="progress-panel">
         <div class="progress-line">
           <span>{{ progressText }}</span>
@@ -121,13 +180,59 @@
     <section class="result-card">
       <div class="result-head">
         <div>
+          <h3>回测结果</h3>
+          <p v-if="backtestMeta.message">{{ backtestMeta.message }}；区间 {{ backtestMeta.start_date || '-' }} ~ {{ backtestMeta.latest_snapshot_date || '-' }}</p>
+          <p v-else>配置形态和买卖策略后，点击“回测”查看近年盈亏。</p>
+        </div>
+        <div class="meta-tags">
+          <el-tag type="success">交易 {{ backtestSummary.total_trades || 0 }}</el-tag>
+          <el-tag type="info">胜率 {{ fmt(backtestSummary.win_rate_pct) }}%</el-tag>
+          <el-tag :type="Number(backtestSummary.avg_return_pct || 0) >= 0 ? 'success' : 'danger'">均值 {{ signed(backtestSummary.avg_return_pct) }}%</el-tag>
+          <el-tag :type="Number(backtestSummary.total_return_pct || 0) >= 0 ? 'success' : 'danger'">复利 {{ signed(backtestSummary.total_return_pct) }}%</el-tag>
+          <el-tag type="warning">回撤 {{ signed(backtestSummary.max_drawdown_pct) }}%</el-tag>
+        </div>
+      </div>
+
+      <el-table :data="backtestRows" size="small" stripe height="420" v-loading="loading && job.kind === 'backtest'">
+        <el-table-column label="股票" min-width="130" fixed>
+          <template #default="{ row }">
+            <strong>{{ row.name }}</strong>
+            <div class="muted">{{ row.code }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column prop="ma_name" label="均线" width="90" />
+        <el-table-column prop="signal_date" label="信号日" width="110" />
+        <el-table-column prop="entry_date" label="买入日" width="110" />
+        <el-table-column label="买入/卖出" width="150">
+          <template #default="{ row }">{{ fmt(row.entry_price) }} / {{ fmt(row.exit_price) }}</template>
+        </el-table-column>
+        <el-table-column prop="exit_date" label="卖出日" width="110" />
+        <el-table-column prop="exit_reason" label="卖出原因" width="110" />
+        <el-table-column label="收益" width="100" sortable>
+          <template #default="{ row }">
+            <span :class="row.pnl_pct >= 0 ? 'up' : 'down'">{{ signed(row.pnl_pct) }}%</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="hold_days" label="持有天数" width="95" />
+        <el-table-column prop="score" label="形态分" width="90" />
+      </el-table>
+    </section>
+
+    <section class="result-card">
+      <div class="result-head">
+        <div>
           <h3>扫描结果</h3>
           <p v-if="meta.message">{{ meta.message }}；快照日期 {{ meta.latest_snapshot_date || '-' }}</p>
           <p v-else>点击“开始扫描”后展示命中股票。</p>
+          <p v-if="meta.kline_warning" class="warn-text">{{ meta.kline_warning }}</p>
         </div>
         <div class="meta-tags">
           <el-tag type="success">命中 {{ rows.length }}</el-tag>
           <el-tag type="info">已扫 {{ meta.scanned || 0 }}</el-tag>
+          <el-tag v-if="meta.local_kline_total" :type="Number(meta.local_kline_stale_count || 0) ? 'warning' : 'success'">
+            K线覆盖 {{ Number(meta.local_kline_coverage_pct || 0).toFixed(1) }}%
+          </el-tag>
+          <el-tag v-if="meta.local_kline_latest_date" type="info">K线最新 {{ meta.local_kline_latest_date }}</el-tag>
           <el-tag type="warning">耗时 {{ meta.elapsed_seconds || 0 }}s</el-tag>
         </div>
       </div>
@@ -195,13 +300,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { getMARetestPatternJob, listMARetestPatternJobs, startMARetestPatternJob } from '@/api'
+import { getDailyKlineSyncStatus, getMARetestPatternJob, listMARetestPatternJobs, startMARetestBacktestJob, startMARetestPatternJob } from '@/api'
 
 const loading = ref(false)
 const rows = ref<any[]>([])
 const meta = ref<any>({})
+const backtestRows = ref<any[]>([])
+const backtestMeta = ref<any>({})
 const job = ref<any>({})
+const klineStatus = ref<any>({})
 let pollTimer: number | undefined
+let klineTimer: number | undefined
 const JOB_STORAGE_KEY = 'patterns_ma_retest_job_id'
 
 const form = reactive({
@@ -225,6 +334,14 @@ const form = reactive({
   min_volume: 0,
   min_turnover: 0,
   kline_year: 2026,
+  years: 5,
+  entry_timing: 'next_open',
+  take_profit_pct: 12,
+  stop_loss_pct: 6,
+  max_hold_days: 20,
+  exit_on_ma_break: true,
+  round_trip_fee_pct: 0.13,
+  trade_limit: 500,
 })
 
 const fmt = (v: any) => {
@@ -239,11 +356,12 @@ const signed = (v: any) => {
 }
 
 const progressText = computed(() => {
-  if (job.value.status === 'completed') return '扫描完成'
-  if (job.value.status === 'failed') return `扫描失败：${job.value.error || ''}`
+  const word = job.value.kind === 'backtest' ? '回测' : '扫描'
+  if (job.value.status === 'completed') return `${word}完成`
+  if (job.value.status === 'failed') return `${word}失败：${job.value.error || ''}`
   if (loading.value && job.value.stage_label) return `正在${job.value.stage_label}`
-  if (loading.value) return '正在扫描形态'
-  return '等待扫描'
+  if (loading.value) return `正在${word}`
+  return `等待${word}`
 })
 
 const scanButtonText = computed(() => {
@@ -251,6 +369,31 @@ const scanButtonText = computed(() => {
   if (job.value.status === 'running') return '查看扫描进度'
   return '开始扫描'
 })
+
+const backtestSummary = computed(() => backtestMeta.value.summary || {})
+const klineStatusTag = computed(() => {
+  if (!klineStatus.value.enabled || klineStatus.value.stale || klineStatus.value.status === 'failed') return 'danger'
+  if (klineStatus.value.status === 'running' || Number(klineStatus.value.missing || 0)) return 'warning'
+  return 'success'
+})
+const klineStatusText = computed(() => {
+  const state = klineStatus.value
+  if (!state.enabled) return '自动同步未启用，形态扫描仍可按需补齐本地K线。'
+  if (state.status === 'running') return `正在同步 ${state.target_date || ''}，进度 ${Number(state.progress || 0).toFixed(1)}%。`
+  if (state.status === 'waiting_close') return `等待 ${state.run_after || '15:30'} 收盘后同步 ${state.target_date || ''}。`
+  if (Number(state.missing || 0) > 0) return `目标交易日仍缺 ${state.missing} 只，后台将按重试周期继续补齐。`
+  if (state.stale) return `本地日K落后于应有交易日；${state.last_error || '后台将按重试周期继续补齐。'}`
+  return `同步正常；最近检查 ${state.last_checked_at || '-'}。`
+})
+
+const loadKlineStatus = async () => {
+  try {
+    const res: any = await getDailyKlineSyncStatus()
+    klineStatus.value = res.data || {}
+  } catch {
+    klineStatus.value = { enabled: true, status: 'failed', stale: true, last_error: '状态读取失败' }
+  }
+}
 
 const stopPolling = () => {
   if (pollTimer) {
@@ -273,8 +416,13 @@ const pollJob = async (jobId: string, notify = true) => {
     }
     const snapshot = job.value.result || {}
     if (Array.isArray(snapshot.items)) {
-      rows.value = snapshot.items || []
-      meta.value = snapshot
+      if (job.value.kind === 'backtest') {
+        backtestRows.value = snapshot.items || []
+        backtestMeta.value = snapshot
+      } else {
+        rows.value = snapshot.items || []
+        meta.value = snapshot
+      }
     }
     if (job.value.status === 'running') {
       loading.value = true
@@ -282,8 +430,13 @@ const pollJob = async (jobId: string, notify = true) => {
     }
     if (job.value.status === 'completed') {
       const data = job.value.result || {}
-      rows.value = data.items || []
-      meta.value = data
+      if (job.value.kind === 'backtest') {
+        backtestRows.value = data.items || []
+        backtestMeta.value = data
+      } else {
+        rows.value = data.items || []
+        meta.value = data
+      }
       loading.value = false
       stopPolling()
       if (!notify) {
@@ -371,12 +524,43 @@ const scan = async () => {
   }
 }
 
+const backtest = async () => {
+  if (!form.ma_types.length || !form.periods.length) {
+    ElMessage.warning('至少选择一种均线类型和一个周期')
+    return
+  }
+  stopPolling()
+  loading.value = true
+  backtestRows.value = []
+  backtestMeta.value = {}
+  job.value = {}
+  try {
+    const res: any = await startMARetestBacktestJob({ ...form, max_stocks: 0 })
+    job.value = res.data || {}
+    if (job.value.job_id) {
+      localStorage.setItem(JOB_STORAGE_KEY, job.value.job_id)
+      startPolling(job.value.job_id)
+      await pollJob(job.value.job_id)
+    }
+    if (job.value.reused) {
+      ElMessage.info('已有重任务在运行，已自动接回进度')
+    }
+  } catch (e: any) {
+    ElMessage.error(e.response?.data?.detail || '回测失败')
+    loading.value = false
+    stopPolling()
+  }
+}
+
 onMounted(() => {
   restoreLatestJob()
+  loadKlineStatus()
+  klineTimer = window.setInterval(loadKlineStatus, 30000)
 })
 
 onBeforeUnmount(() => {
   stopPolling()
+  if (klineTimer) clearInterval(klineTimer)
 })
 </script>
 
@@ -388,12 +572,32 @@ onBeforeUnmount(() => {
 }
 
 .hero-card,
+.kline-status-card,
 .control-card,
 .result-card {
   background: #fff;
   border: 1px solid #e8edf3;
   border-radius: 18px;
   box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+}
+
+.kline-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 18px 22px;
+  background: linear-gradient(135deg, #f0fdfa, #f8fafc);
+}
+
+.kline-status-card.stale {
+  border-color: #fed7aa;
+  background: linear-gradient(135deg, #fff7ed, #fff);
+}
+
+.status-copy {
+  margin: 6px 0 0;
+  color: #64748b;
 }
 
 .hero-card {
@@ -474,6 +678,15 @@ h3 {
   gap: 16px 20px;
 }
 
+.backtest-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(180px, 1fr));
+  gap: 16px 20px;
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px dashed #cbd5e1;
+}
+
 .control-block {
   display: flex;
   min-height: 70px;
@@ -484,6 +697,15 @@ h3 {
 .control-block label {
   color: #334155;
   font-weight: 700;
+}
+
+.inline-inputs {
+  display: flex;
+  gap: 8px;
+}
+
+.action-block {
+  justify-content: end;
 }
 
 .hint,
@@ -528,6 +750,11 @@ h3 {
   color: #64748b;
 }
 
+.result-head .warn-text {
+  color: #b45309;
+  font-weight: 700;
+}
+
 .meta-tags {
   display: flex;
   gap: 8px;
@@ -548,11 +775,17 @@ h3 {
     flex-direction: column;
   }
 
+  .kline-status-card {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
   .shape-mini {
     width: 100%;
   }
 
-  .control-grid {
+  .control-grid,
+  .backtest-controls {
     grid-template-columns: 1fr;
   }
 }

@@ -5,13 +5,15 @@
 
 import json
 import logging
-from datetime import datetime, date
+from datetime import date, datetime, time
 from typing import Optional
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.time_utils import local_now, local_today
+from app.utils.trading_dates import latest_trading_day_on_or_before
 from app.models.stock_analysis import StockAnalysis
 from app.models.analysis import AnalyzedNews
 
@@ -101,11 +103,16 @@ class StockAnalysisService:
         analysis_record = StockAnalysis(
             code=code,
             name=basic_info.get("name", ""),
-            analysis_date=date.today(),
+            analysis_date=local_today(),
             request_context=input_data.get("context", ""),
             ai_result=json.dumps(ai_result, ensure_ascii=False),
             related_news=json.dumps(selected_news, ensure_ascii=False, default=str),
             snapshot_data=json.dumps(basic_info, ensure_ascii=False),
+            market_snapshot_date=self._date_value(basic_info.get("market_snapshot_date")),
+            quote_at=self._datetime_value(basic_info.get("quote_at")),
+            price_source=basic_info.get("price_source"),
+            factor_date=self._date_value(basic_info.get("factor_date")),
+            news_window_end=self._datetime_value(basic_info.get("news_window_end")),
         )
         db.add(analysis_record)
         db.commit()
@@ -116,7 +123,7 @@ class StockAnalysisService:
             "factor": input_data.get("factor", {}),
             "related_news": selected_news,
             "ai_verdict": ai_result,
-            "analysis_date": str(date.today()),
+            "analysis_date": str(local_today()),
         }
 
     def analyze_stock(self, db: Session, code: str, context: str = "") -> dict:
@@ -178,11 +185,16 @@ class StockAnalysisService:
         analysis_record = StockAnalysis(
             code=code,
             name=basic_info["name"],
-            analysis_date=date.today(),
+            analysis_date=local_today(),
             request_context=context,
             ai_result=json.dumps(ai_result, ensure_ascii=False),
             related_news=json.dumps(selected_news, ensure_ascii=False, default=str),
             snapshot_data=json.dumps(basic_info, ensure_ascii=False),
+            market_snapshot_date=self._date_value(basic_info.get("market_snapshot_date")),
+            quote_at=self._datetime_value(basic_info.get("quote_at")),
+            price_source=basic_info.get("price_source"),
+            factor_date=self._date_value(basic_info.get("factor_date")),
+            news_window_end=self._datetime_value(basic_info.get("news_window_end")),
         )
         db.add(analysis_record)
         db.commit()
@@ -194,12 +206,13 @@ class StockAnalysisService:
             "factor": factor_map.get(code, {}),
             "related_news": selected_news,
             "ai_verdict": ai_result,
-            "analysis_date": str(date.today()),
+            "analysis_date": str(local_today()),
         }
 
     def _collect_stock_context(self, db: Session, code: str, context: str = "") -> tuple[dict, dict, list, str]:
         """收集个股分析上下文，不调用 AI。"""
         from collectors.stock_universe import StockUniverse
+        from collectors.stock_universe import get_snapshot_freshness
         universe = StockUniverse()
         snapshot = universe.get_market_snapshot(use_cache=True)
         stock_data = snapshot.get(code, {})
@@ -208,6 +221,12 @@ class StockAnalysisService:
             logger.warning(f"未找到股票 {code} 的快照数据")
             return {"error": f"未找到股票 {code} 的数据"}, {}, [], "暂无历史分析"
 
+        factor_date = latest_trading_day_on_or_before(local_today())
+        freshness = get_snapshot_freshness()
+        data_ts = freshness.get("data_ts") or 0
+        observed_at = datetime.fromtimestamp(data_ts) if data_ts else local_now()
+        if observed_at.date() != factor_date:
+            observed_at = datetime.combine(factor_date, time(15, 0))
         basic_info = {
             "code": code,
             "name": stock_data.get("name", ""),
@@ -218,6 +237,11 @@ class StockAnalysisService:
             "mkt_cap": round(stock_data.get("mkt_cap", 0) / 1e8, 2) if stock_data.get("mkt_cap", 0) > 1e6 else stock_data.get("mkt_cap", 0),
             "high_52w": stock_data.get("high_52w", 0),
             "low_52w": stock_data.get("low_52w", 0),
+            "market_snapshot_date": str(factor_date),
+            "quote_at": observed_at.isoformat(timespec="seconds"),
+            "price_source": stock_data.get("quote_source") or stock_data.get("source") or "stock_universe",
+            "factor_date": str(factor_date),
+            "news_window_end": local_now().isoformat(timespec="seconds"),
         }
 
         factor_map = {}
@@ -226,6 +250,7 @@ class StockAnalysisService:
             factor_map = build_factor_map(
                 db, [code],
                 snapshot={code: stock_data},
+                target_date=factor_date,
                 allow_remote=True,
             )
         except Exception as e:
@@ -339,7 +364,7 @@ class StockAnalysisService:
             try:
                 from collectors.news_collector import NewsCollector
                 collector = NewsCollector()
-                raw_news = collector.collect()
+                raw_news = collector.collect(refresh_channels=False)
                 for news in raw_news:
                     title = news.get("title", "")
                     content = news.get("content", "")
@@ -356,6 +381,24 @@ class StockAnalysisService:
                 logger.warning(f"从新闻缓存搜索失败: {e}")
 
         return results
+
+    @staticmethod
+    def _date_value(value) -> date | None:
+        if isinstance(value, date):
+            return value
+        try:
+            return date.fromisoformat(str(value)[:10]) if value else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _datetime_value(value) -> datetime | None:
+        if isinstance(value, datetime):
+            return value
+        try:
+            return datetime.fromisoformat(str(value)) if value else None
+        except (TypeError, ValueError):
+            return None
 
     def _call_ai(self, prompt: str) -> dict:
         """调用 AI API（自动同步前端保存的配置）"""
@@ -434,6 +477,8 @@ class StockAnalysisService:
                 "id": r.id,
                 "recommendation": ai_result.get("recommendation", ""),
                 "analysis_date": str(r.analysis_date),
+                "market_snapshot_date": str(r.market_snapshot_date) if r.market_snapshot_date else "",
+                "quote_at": str(r.quote_at) if r.quote_at else "",
                 "created_at": str(r.created_at),
             }
             if r.code not in grouped:

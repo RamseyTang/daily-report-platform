@@ -1,8 +1,8 @@
 """任务日志模型"""
 
 from sqlalchemy import Column, Integer, BigInteger, String, DateTime, Text, ForeignKey
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class TaskLog(Base):
@@ -14,7 +14,7 @@ class TaskLog(Base):
         primary_key=True, autoincrement=True,
     )
     run_id = Column(Integer, ForeignKey("analysis_runs.id"), index=True, nullable=True)
-    timestamp = Column(DateTime, server_default=func.now())
+    timestamp = Column(DateTime, default=local_now)
     level = Column(String(10))
     module = Column(String(50))
     message = Column(Text)

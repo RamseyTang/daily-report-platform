@@ -26,6 +26,7 @@ news_collector.py
   15. Tushare新闻          (需Token+权限，可选)
   16. Alpha Vantage 新闻   (需API Key，国际财经新闻+情感分析)
   17. Finnhub 新闻         (需API Key，全球市场新闻)
+  18. TradingEasy研报      (需登录账号，按线索拆分)
 """
 
 import hashlib
@@ -37,6 +38,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
+from statistics import median
 from typing import Any, Dict, List
 
 # 允许从 legacy 根目录 import utils.*
@@ -71,6 +73,7 @@ _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 SLOW_CHANNEL_WARN_SECONDS = 15.0
 CLS_TELEGRAPH_TIMEOUT_SECONDS = 8.0
+_SOURCE_HEALTH_FILE = os.path.join(DATA_DIR, "news_source_health.json")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -78,6 +81,13 @@ def _env_int(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         return default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _cache_path(channel: str) -> str:
@@ -116,6 +126,39 @@ def _save_cache(channel: str, items: List[Dict]):
         logger.debug(f"  [{channel}] 缓存写入失败: {e}")
 
 
+def _source_health_baselines() -> dict[str, float]:
+    try:
+        with open(_SOURCE_HEALTH_FILE, encoding="utf-8") as f:
+            history = json.load(f) or {}
+        return {
+            name: float(median([int(x) for x in counts[-7:]]))
+            for name, counts in history.items()
+            if isinstance(counts, list) and counts
+        }
+    except Exception:
+        return {}
+
+
+def _save_source_health(rows: List[Dict]) -> None:
+    try:
+        history = {}
+        if os.path.exists(_SOURCE_HEALTH_FILE):
+            with open(_SOURCE_HEALTH_FILE, encoding="utf-8") as f:
+                history = json.load(f) or {}
+        for row in rows:
+            if row.get("status") == "disabled":
+                continue
+            name = str(row.get("name") or "")
+            counts = history.get(name) if isinstance(history.get(name), list) else []
+            history[name] = (counts + [int(row.get("count") or 0)])[-14:]
+        tmp = _SOURCE_HEALTH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(history, f, ensure_ascii=False)
+        os.replace(tmp, _SOURCE_HEALTH_FILE)
+    except Exception as e:
+        logger.debug(f"  [source-health] 保存失败: {e}")
+
+
 import re
 
 # ── 标题归一化用的正则（A1 跨渠道去重：让"央行宣布降准 0.5 个百分点"和
@@ -150,6 +193,16 @@ def _title_hash(title: str) -> str:
     if not norm:
         return ""
     return hashlib.md5(norm.encode("utf-8")).hexdigest()
+
+
+def _source_evidence_metadata(source: str) -> Dict[str, str]:
+    """Return a conservative evidence class for a collector source label."""
+    label = str(source or "").strip()
+    if label in {"上交所", "深交所", "巨潮公告"}:
+        return {"source_type": "official_filing", "trust_level": "primary"}
+    if "研报" in label or label.startswith("TradingEasy"):
+        return {"source_type": "third_party_research", "trust_level": "secondary"}
+    return {"source_type": "market_news", "trust_level": "secondary"}
 
 
 def _merge_duplicate_news(base: Dict, duplicate: Dict) -> None:
@@ -275,21 +328,42 @@ def _parse_news_timestamp(value) -> float:
     return 0
 
 
+def _is_in_collection_window(value, window_start: datetime, window_end: datetime) -> bool:
+    ts = _parse_news_timestamp(value)
+    return ts == 0 or window_start.timestamp() <= ts <= window_end.timestamp()
+
+
 class NewsCollector:
 
     def __init__(self):
         # P1-1：每次 collect() 内会重新刷一次，构造时这俩字段只是给老调用兼容
         self.today     = _today()
         self.today_str = _today_str()
+        now = datetime.now()
+        self.window_start = now - timedelta(hours=72)
+        self.window_end = now
+        self.last_health: Dict[str, Any] = {"channels": [], "summary": {}}
+        self._cninfo_health: Dict[str, Any] = {}
 
     # ────────────────────────────────────────────────────────────
     # 公开入口
     # ────────────────────────────────────────────────────────────
-    def collect(self) -> List[Dict[str, Any]]:
+    def collect(
+        self,
+        window_start: datetime = None,
+        window_end: datetime = None,
+        refresh_channels: bool = True,
+    ) -> List[Dict[str, Any]]:
         # P1-1：每次进入 collect 都重新取当前日期，保证跨天进程不会读旧缓存
         self.today     = _today()
         self.today_str = _today_str()
+        self.window_end = window_end or datetime.now()
+        self.window_start = window_start or (self.window_end - timedelta(hours=72))
+        self.window_start = max(self.window_start, self.window_end - timedelta(days=7))
+        self._cninfo_health = {}
         all_news: List[Dict[str, Any]] = []
+        health_rows: List[Dict[str, Any]] = []
+        baselines = _source_health_baselines()
 
         from config import NEWS_SOURCES
         try:
@@ -313,6 +387,7 @@ class NewsCollector:
             ("深交所公告",     self._collect_szse_announcements, "szse_announcements"),
             ("上市公司公告",   self._collect_announcements,        "announcement"),
             ("研究报告摘要",   self._collect_research_reports,     "research_report"),
+            ("TradingEasy研报", self._collect_tradingeasy_reports,  "tradingeasy_report"),
             ("Tushare新闻",    self._collect_tushare_news,         "tushare_news"),
             ("AlphaVantage",   self._collect_alpha_vantage_news,   "alpha_vantage_news"),
             ("Finnhub",        self._collect_finnhub_news,         "finnhub_news"),
@@ -321,29 +396,126 @@ class NewsCollector:
         for name, func, flag in collectors:
             if flag is not None and not NEWS_SOURCES.get(flag, True):
                 logger.info(f"  [{name}] 已在配置中禁用，跳过")
+                health_rows.append({"name": name, "status": "disabled", "count": 0})
                 continue
             started_at = time.time()
+            cached_count = 0
+            fresh_count = 0
+            used_cached_fallback = False
             try:
                 logger.info(f"  [{name}] 开始采集")
-                # 先尝试读缓存
+                # 缓存是增量采集的种子，不是“当天永不再拉”的终止条件。
                 cached = _load_cache(name, ttl_seconds=NEWS_CACHE_TTL_SECONDS)
-                if cached:
+                cached_count = len(cached)
+                if cached and not refresh_channels:
                     items = cached
                 else:
-                    items = func()
-                    if items:
+                    try:
+                        fresh = func()
+                        fresh_count = len(fresh or [])
+                    except Exception:
+                        if not cached:
+                            raise
+                        logger.warning(f"  [{name}] 增量采集失败，保留已有缓存")
+                        fresh = []
+                        used_cached_fallback = True
+                    merged = cached + (fresh or [])
+                    unique = {}
+                    for item in merged:
+                        key = (
+                            str(item.get("url") or "").strip()
+                            or f"{item.get('source', name)}|{item.get('title', '')}|{item.get('pub_time', '')}"
+                        )
+                        unique[key] = item
+                    items = list(unique.values())
+                    if fresh:
                         _save_cache(name, items)
 
                 for item in items:
                     item.setdefault("source",   name)
                     item.setdefault("pub_time", _today_str() + " 00:00:00")
                     item.setdefault("url",      "")
+                    evidence = _source_evidence_metadata(item.get("source", ""))
+                    if not item.get("source_type"):
+                        item["source_type"] = evidence["source_type"]
+                    if not item.get("trust_level"):
+                        item["trust_level"] = evidence["trust_level"]
+                    merged_sources = item.get("merged_sources")
+                    if isinstance(merged_sources, str):
+                        try:
+                            merged_sources = json.loads(merged_sources)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            merged_sources = [merged_sources]
+                    if not isinstance(merged_sources, list) or not merged_sources:
+                        merged_sources = [item.get("source", "")]
+                    item["merged_sources"] = [s for s in merged_sources if s]
+                    try:
+                        item["source_count"] = max(
+                            len(item["merged_sources"]),
+                            int(item.get("source_count") or 1),
+                        )
+                    except (TypeError, ValueError):
+                        item["source_count"] = max(1, len(item["merged_sources"]))
                 elapsed = time.time() - started_at
+                timestamped = [
+                    (_parse_news_timestamp(item.get("pub_time", "")), item)
+                    for item in items
+                ]
+                parseable = [(ts, item) for ts, item in timestamped if ts > 0]
+                in_window_count = sum(
+                    1 for ts, _ in parseable
+                    if self.window_start.timestamp() <= ts <= self.window_end.timestamp()
+                )
+                latest_ts = max((ts for ts, _ in parseable), default=0)
+                baseline = baselines.get(name, 0.0)
+                if not items:
+                    status = "empty"
+                elif used_cached_fallback:
+                    status = "degraded_cache"
+                elif not parseable:
+                    status = "unparseable"
+                elif in_window_count == 0:
+                    status = "stale"
+                else:
+                    status = "ok"
+                cninfo_meta = self._cninfo_health if name == "巨潮快讯" else {}
+                if cninfo_meta and not cninfo_meta.get("complete", True):
+                    status = "incomplete"
+                if status == "ok" and baseline >= 5 and in_window_count < baseline * 0.2:
+                    status = "low"
+                health_rows.append({
+                    "name": name,
+                    "status": status,
+                    "count": in_window_count,
+                    "fetched_count": fresh_count,
+                    "fresh_count": in_window_count,
+                    "total_available_count": len(items),
+                    "cached_count": cached_count,
+                    "baseline_count": round(baseline, 1),
+                    "latest_pub_time": (
+                        datetime.fromtimestamp(latest_ts).strftime("%Y-%m-%d %H:%M:%S")
+                        if latest_ts else ""
+                    ),
+                    "latest_age_seconds": max(0, int(self.window_end.timestamp() - latest_ts)) if latest_ts else None,
+                    "elapsed_seconds": round(elapsed, 2),
+                    **({"pagination": cninfo_meta} if cninfo_meta else {}),
+                })
                 log_fn = logger.warning if elapsed >= SLOW_CHANNEL_WARN_SECONDS else logger.info
                 log_fn(f"  [{name}] {len(items)} 条，用时 {elapsed:.1f}s")
                 all_news.extend(items)
             except Exception as e:
                 elapsed = time.time() - started_at
+                health_rows.append({
+                    "name": name,
+                    "status": "failed",
+                    "count": 0,
+                    "fresh_count": fresh_count,
+                    "cached_count": cached_count,
+                    "baseline_count": round(baselines.get(name, 0.0), 1),
+                    "latest_pub_time": "",
+                    "elapsed_seconds": round(elapsed, 2),
+                    "error": f"{type(e).__name__}: {e}"[:240],
+                })
                 logger.warning(f"  [{name}] 采集失败，用时 {elapsed:.1f}s: ({type(e).__name__}) {e}")
 
         # ── A4：显然低价值规则预过滤（在去重前做，让日志数字更直观）──
@@ -376,10 +548,7 @@ class NewsCollector:
         # 按发布时间倒序
         unique.sort(key=lambda x: x.get("pub_time", ""), reverse=True)
 
-        # 时效性过滤：去掉超过 NEWS_MAX_AGE_HOURS 的旧消息
-        from config import NEWS_MAX_AGE_HOURS
-        from datetime import datetime as _dt
-        cutoff = _dt.now().timestamp() - NEWS_MAX_AGE_HOURS * 3600
+        # 增量窗口过滤：以上一次流程开始时间为下界，覆盖晚间公告和周末间隔。
         fresh = []
         stale_count = 0
         unparseable_count = 0
@@ -389,7 +558,7 @@ class NewsCollector:
                 # 时间字段无法解析 → 视为可疑数据，记录但保留（避免误丢）
                 unparseable_count += 1
                 fresh.append(item)
-            elif ts >= cutoff:
+            elif _is_in_collection_window(item.get("pub_time", ""), self.window_start, self.window_end):
                 fresh.append(item)
             else:
                 stale_count += 1
@@ -397,8 +566,22 @@ class NewsCollector:
         logger.info(
             f"  [汇总] 原始:{len(all_news)} → 低价值过滤:{prefilter_drop} "
             f"→ 跨渠道去重后:{len(unique)}(合并重复:{duplicate_count}) → 时效过滤后:{len(fresh)} "
-            f"（剔除{NEWS_MAX_AGE_HOURS}h外:{stale_count} | 时间无法解析保留:{unparseable_count}）"
+            f"（窗口{self.window_start:%Y-%m-%d %H:%M}~{self.window_end:%Y-%m-%d %H:%M}外:"
+            f"{stale_count} | 时间无法解析保留:{unparseable_count}）"
         )
+        warning_statuses = {
+            "empty", "failed", "degraded_cache", "low", "stale", "unparseable", "incomplete",
+        }
+        self.last_health = {
+            "channels": health_rows,
+            "summary": {
+                "enabled": sum(1 for row in health_rows if row.get("status") != "disabled"),
+                "healthy": sum(1 for row in health_rows if row.get("status") == "ok"),
+                "warning": sum(1 for row in health_rows if row.get("status") in warning_statuses),
+                "has_warnings": any(row.get("status") in warning_statuses for row in health_rows),
+            },
+        }
+        _save_source_health(health_rows)
         return fresh
 
     # ────────────────────────────────────────────────────────────
@@ -550,29 +733,33 @@ class NewsCollector:
         同花顺全球快讯。akshare stock_info_global_ths() 单次约返回 20 条，
         但本函数同时直接拉同花顺官网的 news_stock_finance 接口获取更多翻页数据。
         """
-        import akshare as ak
         g = self._get
         news: List[Dict] = []
         seen = set()
 
         # 1) akshare 接口（单次约 20 条，兜底）
-        try:
-            df = no_proxy_call(ak.stock_info_global_ths, timeout=8)
-            if df is not None and not df.empty:
-                for _, row in df.iterrows():
-                    title = g(row, "标题", "title", "新闻标题")
-                    if not title or title in seen:
-                        continue
-                    seen.add(title)
-                    news.append({
-                        "title":    title,
-                        "content":  g(row, "内容", "content", "摘要", default=title),
-                        "pub_time": g(row, "发布时间", "time", "pub_time", default=_today_str()),
-                        "source":   "同花顺",
-                        "url":      g(row, "链接", "url"),
-                    })
-        except Exception as e:
-            logger.debug(f"同花顺快讯(akshare)失败: {e}")
+        # 2026-06-22：本地环境出现 akshare 导入阶段长时间卡住，甚至拖住 FastAPI
+        # 主事件循环。默认先走官网 HTTP 翻页；确实需要 akshare 兜底时再显式开启。
+        if _env_bool("THS_AKSHARE_FALLBACK", False):
+            try:
+                import akshare as ak
+
+                df = no_proxy_call(ak.stock_info_global_ths, timeout=8)
+                if df is not None and not df.empty:
+                    for _, row in df.iterrows():
+                        title = g(row, "标题", "title", "新闻标题")
+                        if not title or title in seen:
+                            continue
+                        seen.add(title)
+                        news.append({
+                            "title":    title,
+                            "content":  g(row, "内容", "content", "摘要", default=title),
+                            "pub_time": g(row, "发布时间", "time", "pub_time", default=_today_str()),
+                            "source":   "同花顺",
+                            "url":      g(row, "链接", "url"),
+                        })
+            except Exception as e:
+                logger.debug(f"同花顺快讯(akshare)失败: {e}")
 
         # 2) 官网接口翻页扩展
         headers = {
@@ -580,10 +767,10 @@ class NewsCollector:
             "Referer":    "https://news.10jqka.com.cn/today_list/",
         }
         # 默认翻 10 页（pagesize=50，最多 ~500 条），可用 THS_NEWS_MAX_PAGES 调整；
-        # 遇到全重复或翻到昨天提前退出。
+        # 遇到全重复或翻过增量窗口下界时提前退出。
         max_pages = max(1, _env_int("THS_NEWS_MAX_PAGES", 10))
         session = no_proxy_session()
-        today_min_ts = int(datetime.strptime(_today_str(), "%Y-%m-%d").timestamp())
+        window_start_ts = int(self.window_start.timestamp())
         for page in range(1, max_pages + 1):
             try:
                 url = f"https://news.10jqka.com.cn/tapp/news/push/stock/?page={page}&tag=&track=website&pagesize=50"
@@ -618,8 +805,8 @@ class NewsCollector:
                     })
                 if not any_new:
                     break
-                # 翻到昨天之前的数据就停（pipeline 下游也会按 NEWS_MAX_AGE_HOURS 过滤）
-                if earliest_ts and earliest_ts < today_min_ts:
+                # 翻过本次增量窗口下界就停。
+                if earliest_ts and earliest_ts < window_start_ts:
                     break
                 time.sleep(0.3)
             except Exception as e:
@@ -633,7 +820,10 @@ class NewsCollector:
     # ────────────────────────────────────────────────────────────
     def _collect_cninfo_news(self) -> List[Dict]:
         from collectors.cninfo_collector import CninfoCollector
-        return CninfoCollector().collect_news()
+        collector = CninfoCollector()
+        rows = collector.collect_news(self.window_start, self.window_end)
+        self._cninfo_health = dict(getattr(collector, "last_announcement_meta", {}) or {})
+        return rows
 
     # ────────────────────────────────────────────────────────────
     # 渠道4：财联社电报
@@ -711,7 +901,7 @@ class NewsCollector:
         # 可用 SINA_ROLL_MAX_PAGES 调整。
         # 触底（同页或下页与已采集内容大量重复）则提前停止。
         # 每页都在内部按时间倒序，因此遇到上一页最早的时间点之前的全是历史可截断。
-        today_min_ts = int(datetime.strptime(_today_str(), "%Y-%m-%d").timestamp())
+        window_start_ts = int(self.window_start.timestamp())
         max_pages = max(1, _env_int("SINA_ROLL_MAX_PAGES", 8))
         session = no_proxy_session()
         for lid in ("2509", "2516"):
@@ -743,10 +933,10 @@ class NewsCollector:
                             "source":   "新浪财经",
                             "url":      item.get("url", ""),
                         })
-                    # 全是已见过的标题 / 翻到昨天之前 → 停止
+                    # 全是已见过的标题 / 翻过增量窗口下界 → 停止
                     if not any_new:
                         break
-                    if earliest_ts and earliest_ts < today_min_ts:
+                    if earliest_ts and earliest_ts < window_start_ts:
                         break
                     time.sleep(0.3)
                 except Exception as e:
@@ -769,7 +959,7 @@ class NewsCollector:
                    "Referer":    "https://wallstreetcn.com/live/global"}
         seen = set()
         cursor = 0
-        today_min_ts = int(datetime.strptime(_today_str(), "%Y-%m-%d").timestamp())
+        window_start_ts = int(self.window_start.timestamp())
         max_pages = max(1, _env_int("WALLSTCN_MAX_PAGES", 5))
         session = no_proxy_session()
         for page in range(max_pages):
@@ -806,8 +996,8 @@ class NewsCollector:
                         "source":   "华尔街见闻",
                         "url":      f"https://wallstreetcn.com/live/global",
                     })
-                # 已经翻到昨天的数据，停止
-                if earliest_ts and earliest_ts < today_min_ts:
+                # 已经翻过增量窗口下界，停止
+                if earliest_ts and earliest_ts < window_start_ts:
                     break
                 next_cursor = payload.get("next_cursor") or (earliest_ts if earliest_ts else 0)
                 if not next_cursor or next_cursor == cursor:
@@ -913,7 +1103,10 @@ class NewsCollector:
         # date 的版本（实测能稳定返回 2000+ 行近期公告）。
         df = None
         try:
-            df = no_proxy_call(ak.stock_notice_report, symbol="全部", date=self.today, timeout=12)
+            kwargs = {"symbol": "全部"}
+            if self.window_start.date() == self.window_end.date():
+                kwargs["date"] = self.today
+            df = no_proxy_call(ak.stock_notice_report, timeout=12, **kwargs)
         except Exception as e:
             logger.debug(f"  [公告] 带 date 调用失败: {type(e).__name__} {e}，回退不带 date")
             try:
@@ -967,12 +1160,10 @@ class NewsCollector:
     # 在 1.x 抛 KeyError 'infoCode'，所以绕过 akshare 直接调底层接口 + 翻页）
     # ────────────────────────────────────────────────────────────
     def _collect_research_reports(self) -> List[Dict]:
-        from datetime import timedelta as _td
         news: List[Dict] = []
         seen = set()
-        # 取最近 2 天范围（昨天+今天，下游会按 NEWS_MAX_AGE_HOURS 二次过滤）
-        end   = datetime.now().strftime("%Y-%m-%d")
-        begin = (datetime.now() - _td(days=2)).strftime("%Y-%m-%d")
+        begin = self.window_start.strftime("%Y-%m-%d")
+        end = self.window_end.strftime("%Y-%m-%d")
         url = "https://reportapi.eastmoney.com/report/list"
         headers = {"User-Agent": _UA, "Referer": "https://data.eastmoney.com/"}
         # qType=0 个股研报，默认 pageNo 翻 1..8，单页 50 条 → 上限 400 条；
@@ -1027,6 +1218,11 @@ class NewsCollector:
                 logger.debug(f"研报 p{page} 失败: {e}")
                 break
         return news
+
+    def _collect_tradingeasy_reports(self) -> List[Dict]:
+        from collectors.tradingeasy_collector import TradingEasyCollector
+
+        return TradingEasyCollector().collect()
 
     # ────────────────────────────────────────────────────────────
     # 渠道12：Alpha Vantage 全球财经新闻 + 情感分析（需 API Key）
@@ -1132,8 +1328,8 @@ class NewsCollector:
             import tushare as ts
             ts.set_token(TUSHARE_TOKEN)
             pro   = ts.pro_api()
-            start = (datetime.now() - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
-            end   = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            start = self.window_start.strftime("%Y-%m-%d %H:%M:%S")
+            end = self.window_end.strftime("%Y-%m-%d %H:%M:%S")
             df    = no_proxy_call(pro.news, src="sina", start_date=start, end_date=end, timeout=12)
             if df is None or df.empty:
                 return []

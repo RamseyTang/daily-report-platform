@@ -1,8 +1,8 @@
 """系统配置模型"""
 
 from sqlalchemy import Column, String, Text, DateTime
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class SystemConfig(Base):
@@ -12,4 +12,4 @@ class SystemConfig(Base):
     value = Column(Text, nullable=False)  # JSON string
     category = Column(String(30), index=True)
     description = Column(String(200))
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)

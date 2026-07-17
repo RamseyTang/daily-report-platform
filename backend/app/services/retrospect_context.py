@@ -23,6 +23,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
+from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ def build_retrospect_context(
     max_records: int = 3,
     max_lessons_per_day: int = 3,
     max_focus_per_day: int = 3,
+    as_of_date: Optional[date] = None,
 ) -> str:
     """构造一段复盘上下文文本，可直接注入到 AI prompt。
 
@@ -77,10 +79,12 @@ def build_retrospect_context(
     """
     try:
         from app.models.daily_retrospect import DailyRetrospect
-        cutoff = date.today() - timedelta(days=days)
+        anchor = as_of_date or local_today()
+        cutoff = anchor - timedelta(days=days)
         rows = (
             db.query(DailyRetrospect)
               .filter(DailyRetrospect.date >= cutoff)
+              .filter(DailyRetrospect.date < anchor)
               .order_by(desc(DailyRetrospect.date))
               .limit(max_records)
               .all()
@@ -136,11 +140,18 @@ def build_retrospect_context(
     return "\n".join(lines)
 
 
-def has_retrospect(db: Session, days: int = 5) -> bool:
+def has_retrospect(db: Session, days: int = 5, as_of_date: Optional[date] = None) -> bool:
     """快速判断最近 N 天是否有任何复盘记录"""
     try:
         from app.models.daily_retrospect import DailyRetrospect
-        cutoff = date.today() - timedelta(days=days)
-        return db.query(DailyRetrospect).filter(DailyRetrospect.date >= cutoff).first() is not None
+        anchor = as_of_date or local_today()
+        cutoff = anchor - timedelta(days=days)
+        return (
+            db.query(DailyRetrospect)
+              .filter(DailyRetrospect.date >= cutoff)
+              .filter(DailyRetrospect.date < anchor)
+              .first()
+            is not None
+        )
     except Exception:
         return False

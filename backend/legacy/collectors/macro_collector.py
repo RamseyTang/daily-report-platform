@@ -3,16 +3,27 @@ macro_collector.py
 采集宏观数据：CPI / PPI / PMI / LPR / 外贸数据等
 """
 
+import json
 import logging
+import os
+import sys
+from datetime import datetime
 from typing import Dict, Any
 
+_LEGACY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _LEGACY_ROOT not in sys.path:
+    sys.path.insert(0, _LEGACY_ROOT)
+from utils.no_proxy_http import no_proxy_call  # noqa: E402
+
 logger = logging.getLogger(__name__)
+_CACHE_FILE = os.path.join(_LEGACY_ROOT, "data", "macro_cache.json")
 
 
 class MacroCollector:
     """宏观经济数据采集器"""
 
     def collect(self) -> Dict[str, Any]:
+        cached = self._load_cache()
         data = {}
         tasks = [
             ("cpi",  self._get_cpi),
@@ -22,16 +33,54 @@ class MacroCollector:
         ]
         for key, func in tasks:
             try:
-                data[key] = func()
+                value = func()
+                if value:
+                    value.update({
+                        "source": value.get("source") or "akshare",
+                        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+                        "cached": False,
+                    })
+                    data[key] = value
+                elif cached.get(key):
+                    data[key] = {**cached[key], "cached": True}
+                    logger.warning("  宏观[%s]实时数据为空，使用最近成功缓存", key)
+                else:
+                    data[key] = {}
             except Exception as e:
                 logger.warning(f"  宏观[{key}]采集失败: {e}")
-                data[key] = {}
+                data[key] = {**cached[key], "cached": True} if cached.get(key) else {}
+        if any(value and not value.get("cached") for value in data.values()):
+            self._save_cache(data)
         return data
+
+    @staticmethod
+    def _load_cache() -> Dict[str, Any]:
+        try:
+            with open(_CACHE_FILE, encoding="utf-8") as f:
+                value = json.load(f)
+            return value if isinstance(value, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _save_cache(data: Dict[str, Any]) -> None:
+        try:
+            os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
+            existing = MacroCollector._load_cache()
+            for key, value in data.items():
+                if value and not value.get("cached"):
+                    existing[key] = value
+            tmp = _CACHE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(existing, f, ensure_ascii=False)
+            os.replace(tmp, _CACHE_FILE)
+        except Exception as e:
+            logger.debug("  宏观缓存写入失败: %s", e)
 
     def _get_cpi(self) -> Dict:
         try:
             import akshare as ak
-            df = ak.macro_china_cpi_monthly()
+            df = no_proxy_call(ak.macro_china_cpi_monthly, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
             row = df.iloc[-1]
@@ -39,13 +88,14 @@ class MacroCollector:
                 "date":  str(row.get("月份", "")),
                 "value": float(row.get("全国当月", row.get("value", 0))),
             }
-        except Exception:
-            return {"date": "2026-02", "value": 0.7}
+        except Exception as e:
+            logger.warning("  CPI 获取失败，标记为缺失: %s", e)
+            return {}
 
     def _get_ppi(self) -> Dict:
         try:
             import akshare as ak
-            df = ak.macro_china_ppi_monthly()
+            df = no_proxy_call(ak.macro_china_ppi_monthly, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
             row = df.iloc[-1]
@@ -53,35 +103,38 @@ class MacroCollector:
                 "date":  str(row.get("月份", "")),
                 "value": float(row.get("当月", row.get("value", 0))),
             }
-        except Exception:
-            return {"date": "2026-02", "value": -1.2}
+        except Exception as e:
+            logger.warning("  PPI 获取失败，标记为缺失: %s", e)
+            return {}
 
     def _get_pmi(self) -> Dict:
         try:
             import akshare as ak
-            df = ak.macro_china_pmi_monthly()
+            df = no_proxy_call(ak.macro_china_pmi_monthly, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
             row = df.iloc[-1]
             return {
                 "date":         str(row.get("月份", "")),
-                "manufacturing":float(row.get("制造业-指数", 50.2)),
-                "services":     float(row.get("非制造业-商务活动", 52.5)),
+                "manufacturing":float(row.get("制造业-指数")),
+                "services":     float(row.get("非制造业-商务活动")),
             }
-        except Exception:
-            return {"date": "2026-02", "manufacturing": 50.2, "services": 52.5}
+        except Exception as e:
+            logger.warning("  PMI 获取失败，标记为缺失: %s", e)
+            return {}
 
     def _get_lpr(self) -> Dict:
         try:
             import akshare as ak
-            df = ak.macro_china_lpr()
+            df = no_proxy_call(ak.macro_china_lpr, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
             row = df.iloc[-1]
             return {
                 "date":   str(row.get("TRADE_DATE", "")),
-                "1y_lpr": float(row.get("LPR1Y", 3.1)),
-                "5y_lpr": float(row.get("LPR5Y", 3.6)),
+                "1y_lpr": float(row.get("LPR1Y")),
+                "5y_lpr": float(row.get("LPR5Y")),
             }
-        except Exception:
-            return {"date": "2026-03", "1y_lpr": 3.1, "5y_lpr": 3.6}
+        except Exception as e:
+            logger.warning("  LPR 获取失败，标记为缺失: %s", e)
+            return {}

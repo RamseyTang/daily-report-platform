@@ -10,9 +10,9 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
 )
-from sqlalchemy.sql import func
 
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class StockKline(Base):
@@ -34,7 +34,7 @@ class StockKline(Base):
     volume = Column(BigInteger)
     change_pct = Column(Float)
     source = Column(String(50), default="legacy_stock_universe")
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
     __table_args__ = (UniqueConstraint("date", "code", name="uix_kline_date_code"),)

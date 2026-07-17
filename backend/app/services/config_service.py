@@ -146,6 +146,7 @@ DEFAULT_CONFIGS = {
     "news.cls_telegraph": {"value": True, "category": "news_sources", "description": "财联社电报"},
     "news.announcement": {"value": True, "category": "news_sources", "description": "上市公司公告"},
     "news.research_report": {"value": True, "category": "news_sources", "description": "研报摘要"},
+    "news.tradingeasy_report": {"value": True, "category": "news_sources", "description": "TradingEasy短线挖掘研报（账号凭据从本机环境变量读取）"},
     "news.sina_rss": {"value": True, "category": "news_sources", "description": "新浪财经RSS"},
     "news.sina_global_news": {"value": True, "category": "news_sources", "description": "新浪7x24全局快讯"},
     "news.futu_news": {"value": True, "category": "news_sources", "description": "富途快讯"},

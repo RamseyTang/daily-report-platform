@@ -1,0 +1,218 @@
+"""
+TradingEasy 登录后研报采集器。
+
+该来源本质是第三方研究观点，不是原始新闻。采集时按报告中的“线索”拆分，
+避免整篇长报告进入评分 prompt，同时显式标记低信任层级供下游识别。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import datetime, timedelta
+from html.parser import HTMLParser
+from typing import Dict, List
+from urllib.parse import quote, urljoin
+
+try:
+    from utils.no_proxy_http import no_proxy_session
+except ModuleNotFoundError:
+    from legacy.utils.no_proxy_http import no_proxy_session
+
+logger = logging.getLogger(__name__)
+
+_SPACE_RE = re.compile(r"\s+")
+_CLUE_PREFIX_RE = re.compile(r"^[^\w\u4e00-\u9fff]*线索\s*\d+\s*[：:]\s*")
+_STAR_ONLY_RE = re.compile(r"^[★☆⭐🔥🔴🟡🟢\s]+$")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_text(value: str) -> str:
+    return _SPACE_RE.sub(" ", str(value or "")).strip()
+
+
+class _ReportSectionParser(HTMLParser):
+    """提取 h3 线索及其后、下一个 h2/h3 之前的正文。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.sections: List[Dict[str, str]] = []
+        self._heading_level = ""
+        self._heading_parts: List[str] = []
+        self._current_title = ""
+        self._current_parts: List[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in ("script", "style"):
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag in ("h2", "h3"):
+            self._flush_section()
+            self._heading_level = tag
+            self._heading_parts = []
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("script", "style") and self._skip_depth:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if tag in ("h2", "h3") and self._heading_level == tag:
+            heading = _clean_text(" ".join(self._heading_parts))
+            self._current_title = heading if tag == "h3" else ""
+            self._heading_level = ""
+            self._heading_parts = []
+
+    def handle_data(self, data):
+        if self._skip_depth:
+            return
+        text = _clean_text(data)
+        if not text:
+            return
+        if self._heading_level:
+            self._heading_parts.append(text)
+        elif self._current_title:
+            self._current_parts.append(text)
+
+    def close(self):
+        super().close()
+        self._flush_section()
+
+    def _flush_section(self):
+        if self._current_title:
+            self.sections.append({
+                "title": self._current_title,
+                "content": _clean_text(" ".join(self._current_parts)),
+            })
+        self._current_title = ""
+        self._current_parts = []
+
+
+def parse_report_sections(html: str) -> List[Dict[str, str]]:
+    parser = _ReportSectionParser()
+    parser.feed(html or "")
+    parser.close()
+    return parser.sections
+
+
+class TradingEasyCollector:
+    BASE_URL = "https://report.tradingeasy.cn/"
+
+    def __init__(self):
+        self.username = os.getenv("TRADINGEASY_USERNAME", "").strip()
+        self.password = os.getenv("TRADINGEASY_PASSWORD", "")
+        self.timeout = max(5, _env_int("TRADINGEASY_TIMEOUT_SECONDS", 30))
+        self.max_reports = max(1, _env_int("TRADINGEASY_MAX_REPORTS", 3))
+        self.max_sections = max(1, _env_int("TRADINGEASY_MAX_SECTIONS_PER_REPORT", 8))
+        self.max_content_chars = max(300, _env_int("TRADINGEASY_MAX_CONTENT_CHARS", 1800))
+        self.max_age_hours = max(1, _env_int("TRADINGEASY_MAX_AGE_HOURS", 24))
+
+    def collect(self) -> List[Dict]:
+        if not self.username or not self.password:
+            logger.info("  [TradingEasy研报] 未配置账号凭据，跳过")
+            return []
+
+        session = no_proxy_session()
+        login = session.post(
+            urljoin(self.BASE_URL, "login"),
+            data={"username": self.username, "password": self.password},
+            timeout=self.timeout,
+            allow_redirects=True,
+        )
+        login.raise_for_status()
+        if "/login" in login.url:
+            logger.warning("  [TradingEasy研报] 登录失败，请检查本机环境变量中的账号凭据")
+            return []
+
+        preview = session.get(
+            urljoin(self.BASE_URL, "api/reports-preview"),
+            timeout=self.timeout,
+        )
+        preview.raise_for_status()
+        cutoff = datetime.now() - timedelta(hours=self.max_age_hours)
+        reports = self._recent_reports(preview.json(), cutoff)
+
+        items: List[Dict] = []
+        for report in reports[: self.max_reports]:
+            items.extend(self._collect_report(session, report))
+        return items
+
+    def _recent_reports(self, payload: dict, cutoff: datetime) -> List[Dict]:
+        reports: List[Dict] = []
+        for market in ("cn", "us"):
+            for raw in payload.get(market) or []:
+                report_dt = self._parse_report_date(raw.get("date"))
+                if report_dt and report_dt >= cutoff:
+                    reports.append({**raw, "_market": market, "_datetime": report_dt})
+        reports.sort(key=lambda item: item["_datetime"], reverse=True)
+        return reports
+
+    def _collect_report(self, session, report: Dict) -> List[Dict]:
+        filename = os.path.basename(str(report.get("filename") or ""))
+        if not filename.lower().endswith(".html"):
+            return []
+
+        report_url = urljoin(self.BASE_URL, quote(filename))
+        response = session.get(report_url, timeout=self.timeout)
+        response.raise_for_status()
+        sections = parse_report_sections(response.text)
+        if not sections:
+            sections = self._preview_fallback(report)
+
+        market_label = "A股/港股" if report.get("_market") == "cn" else "海外市场"
+        pub_time = report["_datetime"].strftime("%Y-%m-%d %H:%M:%S")
+        items = []
+        for section in sections[: self.max_sections]:
+            title = _CLUE_PREFIX_RE.sub("", _clean_text(section.get("title", "")))
+            content = _clean_text(section.get("content", ""))[: self.max_content_chars]
+            if not title:
+                continue
+            items.append({
+                "title": title,
+                "content": (
+                    f"[第三方研究观点·{market_label}，非原始事实源，需交叉验证] "
+                    f"{content}"
+                ),
+                "source": "TradingEasy研报",
+                "source_type": "third_party_research",
+                "trust_level": "secondary",
+                "pub_time": pub_time,
+                "url": report_url,
+            })
+        return items
+
+    @staticmethod
+    def _preview_fallback(report: Dict) -> List[Dict[str, str]]:
+        sections = []
+        for insight in report.get("insights") or []:
+            stars = _clean_text(insight.get("stars", ""))
+            summary = _clean_text(insight.get("summary", ""))
+            if stars and not _STAR_ONLY_RE.fullmatch(stars):
+                title, content = stars, summary
+            else:
+                title, content = summary, stars
+            if title:
+                sections.append({"title": title, "content": content})
+        return sections
+
+    @staticmethod
+    def _parse_report_date(value) -> datetime | None:
+        text = _clean_text(value)
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        return None

@@ -7,8 +7,8 @@
 """
 
 from sqlalchemy import Column, Integer, String, Float, DateTime, Text, ForeignKey
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class LiveAccount(Base):
@@ -18,8 +18,8 @@ class LiveAccount(Base):
     name = Column(String(50), default="实盘模拟账户")
     initial_capital = Column(Float, nullable=False)
     cash_balance = Column(Float, nullable=False)
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
 
 class LiveHolding(Base):
@@ -32,7 +32,9 @@ class LiveHolding(Base):
     quantity = Column(Integer, nullable=False, default=0)        # 持仓股数
     avg_cost = Column(Float, nullable=False, default=0)          # 加权平均成本
     current_price = Column(Float)                                 # 最新价
-    last_updated = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    current_price_at = Column(DateTime)
+    current_price_source = Column(String(50))
+    last_updated = Column(DateTime, default=local_now, onupdate=local_now)
 
 
 class LiveAdvice(Base):
@@ -59,7 +61,7 @@ class LiveAdvice(Base):
     # 都是 JSON list[str]，可空；前端用红绿徽章展示。
     verified_conditions = Column(Text)
     invalidated_conditions = Column(Text)
-    created_at = Column(DateTime, server_default=func.now(), index=True)
+    created_at = Column(DateTime, default=local_now, index=True)
 
 
 class LiveTrade(Base):
@@ -76,7 +78,7 @@ class LiveTrade(Base):
     realized_pnl = Column(Float)                  # 卖出时记录本笔已实现盈亏
     reason = Column(Text)
     source = Column(String(20), default="manual") # manual | ai
-    traded_at = Column(DateTime, server_default=func.now())
+    traded_at = Column(DateTime, default=local_now)
 
 
 class LiveTriggerCandidate(Base):
@@ -103,10 +105,11 @@ class LiveTriggerCandidate(Base):
     trigger_condition = Column(Text)
     invalidate_condition = Column(Text)
     trigger_rule_json = Column(Text)       # 结构化触发规则，文本条件只做展示/兜底
-    lifecycle_status = Column(String(30))  # watching | blocked | archived | triggered
+    lifecycle_status = Column(String(30))  # watching | price_deviated | blocked | archived | triggered
     lifecycle_reason = Column(Text)
     last_eval_json = Column(Text)
     max_active_days = Column(Integer, default=21)
+    candidate_valid_days = Column(Integer, default=21)
     status = Column(String(20), default="pending", index=True)  # pending | triggered | archived | blocked
     last_price = Column(Float)
     last_change_pct = Column(Float)
@@ -115,6 +118,24 @@ class LiveTriggerCandidate(Base):
     trigger_reason = Column(Text)
     archive_reason = Column(Text)
     live_trade_id = Column(Integer, ForeignKey("live_trades.id"))
-    created_at = Column(DateTime, server_default=func.now(), index=True)
+    created_at = Column(DateTime, default=local_now, index=True)
     triggered_at = Column(DateTime)
     archived_at = Column(DateTime)
+
+
+class LiveQuoteSample(Base):
+    """分钟监控采样行情。
+
+    只保存待触发池轮询到的少量候选股价格，用于跨重启延续“观察 N 分钟不破”
+    这类确认条件；不是全市场分钟线。
+    """
+    __tablename__ = "live_quote_samples"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    code = Column(String(10), nullable=False, index=True)
+    name = Column(String(50))
+    price = Column(Float, nullable=False)
+    change_pct = Column(Float)
+    volume = Column(Float)
+    source = Column(String(30), default="trigger_monitor")
+    sampled_at = Column(DateTime, default=local_now, index=True)

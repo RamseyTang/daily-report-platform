@@ -99,10 +99,13 @@ class TestLiveTradePriceValidation:
     """4 个核心场景：偏离 4% 通过 / 偏离 20% 拒 / 瞎填价拒 / 无市场价拒"""
 
     @pytest.fixture(autouse=True)
-    def _setup_account(self, app_module):
+    def _setup_account(self, app_module, monkeypatch):
         """每个 case 跑前清空账户、初始化"""
+        from app.api import live_trading
         from app.database import SessionLocal
         from app.models.live_trading import LiveAccount, LiveHolding, LiveTrade
+
+        monkeypatch.setattr(live_trading, "_is_trading_day_today", lambda: True)
 
         db = SessionLocal()
         try:
@@ -213,6 +216,25 @@ class TestLiveTradePriceValidation:
         assert r.status_code == 400
         detail = r.json().get("detail", "")
         assert "无法取到" in detail or "市场价" in detail, f"提示缺失: {detail}"
+
+    def test_non_trading_day_rejects_trade(self, client, auth_headers, fixed_market_price, monkeypatch):
+        """周末/节假日不允许实盘模拟成交，避免把非交易日 advice 直接入账。"""
+        from datetime import date
+        from app.api import live_trading
+
+        fixed_market_price(10.0)
+        monkeypatch.setattr(live_trading, "_is_trading_day_today", lambda: False)
+        monkeypatch.setattr(live_trading, "next_trading_day_safe", lambda day=None: date(2026, 6, 15))
+
+        r = client.post("/api/live-trading/trade", json={
+            "code": "TEST05", "name": "非交易日测试", "action": "buy",
+            "price": 10.0, "quantity": 100,
+        }, headers=auth_headers)
+
+        assert r.status_code == 400
+        detail = r.json().get("detail", "")
+        assert "非交易日" in detail and "禁止实盘模拟成交" in detail
+        assert "2026-06-15" in detail
 
     def test_zero_price_rejected(self, client, auth_headers, fixed_market_price):
         """price <= 0 永远拒绝（pydantic 422 或业务 400 都可接受）"""
@@ -516,6 +538,7 @@ class TestAdvicePathPriceLockdown:
         """P1-3 后采纳路径会重查市场价。这里 mock 掉避免真飞外部接口。
         默认返回 12.30（与 advice 价一致），偏离 0%，符合测试预期。"""
         from app.api import live_trading
+        monkeypatch.setattr(live_trading, "_is_trading_day_today", lambda: True)
         monkeypatch.setattr(live_trading, "_get_market_price",
                              lambda code, prefer_fresh=False: 12.30)
 

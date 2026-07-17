@@ -30,6 +30,12 @@ backend/legacy/.cache/
 # 阶段缓存
 backend/data/runs/
 backend/data/cache/
+backend/legacy/data/stage_cache/
+backend/legacy/data/*.pkl
+
+# 手动分析工作台生成物（保留 README / 审计文档）
+manual-analysis/inputs/
+manual-analysis/outputs/
 
 # 日志
 *.log
@@ -43,6 +49,7 @@ frontend/coverage/
 
 # 编辑器 / 系统
 .claude/
+.playwright-cli/
 .vscode/
 .idea/
 *.swp

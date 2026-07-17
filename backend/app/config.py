@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     HIGH_VALUE_THRESHOLD: float = 8.0
     MID_VALUE_THRESHOLD: float = 6.5
 
+    # 策略基线版本。修改 prompt、决策规则或仓位框架时应显式递增；
+    # 模型名和评分阈值会在 outcome 落库时追加，形成完整版本快照。
+    STRATEGY_VERSION: str = "tracker-v2"
+
     # 钉钉
     DINGTALK_WEBHOOK: str = ""
     DINGTALK_SECRET: str = ""
@@ -53,6 +57,13 @@ class Settings(BaseSettings):
     # 盘中待触发监控：start.sh 默认打开；测试/手动运行不显式设置则关闭。
     TRIGGER_MONITOR_ENABLED: bool = False
     TRIGGER_MONITOR_INTERVAL_SEC: int = 60
+
+    # 收盘后本地日K增量同步。start.sh 默认启用；测试/独立导入默认关闭。
+    DAILY_KLINE_SYNC_ENABLED: bool = False
+    DAILY_KLINE_SYNC_AFTER: str = "15:30"
+    DAILY_KLINE_SYNC_CHECK_SEC: int = 300
+    DAILY_KLINE_SYNC_RETRY_SEC: int = 3600
+    DAILY_KLINE_SYNC_WORKERS: int = 8
 
     # CORS
     CORS_ORIGINS: list = ["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"]

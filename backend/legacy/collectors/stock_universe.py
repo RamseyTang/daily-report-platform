@@ -20,7 +20,7 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
 
 # ── C1：进程内 snapshot 单例缓存 ────────────────────────────────
@@ -38,6 +38,13 @@ _SNAPSHOT_MEM_TTL  = 1800   # 30 分钟（行情数据 30 分钟内不会显著�
 #               每次 hit 文件或内存复用都更新
 # 旧 ts 字段保留作 alias=data_ts 以做向后兼容
 _SNAPSHOT_MEM      = {"data_ts": 0.0, "loaded_ts": 0.0, "data": None, "key": ""}
+_INDUSTRY_MEM_LOCK = threading.Lock()
+_INDUSTRY_MEM = {"key": "", "data": {}}
+_SNAPSHOT_HEALTH_LOCK = threading.Lock()
+_LAST_SNAPSHOT_HEALTH = {
+    "status": "unknown", "source": "", "actual_count": 0,
+    "expected_count": 0, "coverage_ratio": 0.0, "accepted_by": "not_checked",
+}
 
 
 def get_snapshot_freshness() -> dict:
@@ -65,7 +72,18 @@ def get_snapshot_freshness() -> dict:
             "loaded_ts":  loaded_ts,
             "ts":         data_ts,   # 兼容老调用方
             "ttl":        _SNAPSHOT_MEM_TTL,
+            "coverage": get_snapshot_coverage_health(),
         }
+
+
+def get_snapshot_coverage_health() -> dict:
+    with _SNAPSHOT_HEALTH_LOCK:
+        return dict(_LAST_SNAPSHOT_HEALTH)
+
+
+def _set_snapshot_coverage_health(**values) -> None:
+    with _SNAPSHOT_HEALTH_LOCK:
+        _LAST_SNAPSHOT_HEALTH.update(values)
 
 # 允许从 legacy 根目录 import utils.*
 _LEGACY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,6 +107,23 @@ def _today_num() -> str:
     return datetime.now().strftime("%Y%m%d")
 
 
+def _required_history_date() -> date:
+    """Latest completed A-share session required in a daily-K cache."""
+    from utils.trading_calendar import TradingCalendar
+
+    calendar = TradingCalendar()
+    now = datetime.now()
+    candidate = now.date()
+    if calendar.is_trading_day(candidate) and (now.hour, now.minute) >= (15, 10):
+        return candidate
+    candidate -= timedelta(days=1)
+    for _ in range(30):
+        if calendar.is_trading_day(candidate):
+            return candidate
+        candidate -= timedelta(days=1)
+    return candidate
+
+
 # 旧别名仅供向后兼容外部 import；运行时不要再读这俩
 TODAY_STR = _today_str()
 TODAY_NUM = _today_num()
@@ -103,8 +138,113 @@ _HEADERS = {
     )
 }
 
+_MIN_SNAPSHOT_COVERAGE_RATIO = 0.90
+_MIN_SNAPSHOT_ABSOLUTE = 1000
+_MIN_SNAPSHOT_HIGH_COVERAGE_ACCEPT = 4900
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
 
 class StockUniverse:
+
+    @staticmethod
+    def _annotate_snapshot(snapshot: Dict[str, Dict], data_ts: float, source: str) -> Dict[str, Dict]:
+        """Attach source and real collection time without changing quote values."""
+        if not snapshot:
+            return snapshot
+        captured = datetime.fromtimestamp(data_ts or time.time())
+        is_final = (captured.hour, captured.minute) >= (15, 0)
+        quote_at = (
+            datetime.combine(captured.date(), datetime.min.time()).replace(hour=15)
+            if is_final else captured
+        )
+        for item in snapshot.values():
+            if not isinstance(item, dict):
+                continue
+            item.setdefault("quote_source", source)
+            item.setdefault("quote_at", quote_at.isoformat(timespec="seconds"))
+            item.setdefault("captured_at", captured.isoformat(timespec="seconds"))
+            item.setdefault("market_phase", "close" if is_final else "intraday")
+            item.setdefault("is_final", is_final)
+        return snapshot
+
+    def _load_industry_map(self) -> Dict[str, str]:
+        """Load one market-wide industry map; never issue per-stock requests here."""
+        key = _today_num()
+        with _INDUSTRY_MEM_LOCK:
+            if _INDUSTRY_MEM["key"] == key:
+                return dict(_INDUSTRY_MEM["data"])
+
+        cache_file = os.path.join(DATA_DIR, f"industries_{key}.json")
+        data: Dict[str, str] = {}
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, encoding="utf-8") as f:
+                    data = {str(k): str(v) for k, v in (json.load(f) or {}).items() if v}
+            except Exception as e:
+                logger.debug(f"  [行业映射] 当日缓存读取失败: {e}")
+
+        # 历史行业主缓存通常已经覆盖全市场，优先复用，避免每次新交易日都
+        # 触发 Tushare stock_basic 的低频限额。
+        if len(data) < 1000:
+            try:
+                with open(os.path.join(DATA_DIR, "stock_industry.json"), encoding="utf-8") as f:
+                    raw = json.load(f) or {}
+                for code, value in raw.items():
+                    industry = value.get("sector") if isinstance(value, dict) else value
+                    if industry:
+                        data.setdefault(str(code), str(industry))
+            except Exception as e:
+                logger.debug(f"  [行业映射] 历史行业缓存读取失败: {e}")
+
+        if len(data) < 1000:
+            try:
+                import config as legacy_config
+                token = str(getattr(legacy_config, "TUSHARE_TOKEN", "") or "").strip()
+                if token:
+                    import tushare as ts
+                    ts.set_token(token)
+                    df = no_proxy_call(
+                        ts.pro_api().stock_basic,
+                        exchange="",
+                        list_status="L",
+                        fields="ts_code,industry",
+                        timeout=20,
+                    )
+                    if df is not None and not df.empty:
+                        for _, row in df.iterrows():
+                            code = str(row.get("ts_code") or "").split(".")[0].zfill(6)
+                            industry = str(row.get("industry") or "").strip()
+                            if code and industry and industry.lower() != "nan":
+                                data[code] = industry
+            except Exception as e:
+                logger.warning(f"  [行业映射] Tushare stock_basic 失败，回退已有缓存: {e}")
+
+        if len(data) >= 1000:
+            try:
+                tmp = cache_file + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, cache_file)
+            except Exception as e:
+                logger.debug(f"  [行业映射] 当日缓存写入失败: {e}")
+        with _INDUSTRY_MEM_LOCK:
+            _INDUSTRY_MEM.update(key=key, data=data)
+        return dict(data)
+
+    def _enrich_snapshot_industry(self, snapshot: Dict[str, Dict]) -> Dict[str, Dict]:
+        industry_map = self._load_industry_map()
+        if not industry_map:
+            return snapshot
+        for code, item in snapshot.items():
+            if isinstance(item, dict) and not item.get("industry") and industry_map.get(code):
+                item["industry"] = industry_map[code]
+        return snapshot
 
     # ──────────────────────────────────────────────────────────
     # 全量股票列表
@@ -178,7 +318,7 @@ class StockUniverse:
                         and mem["key"] == mem_key
                         and time.time() - loaded_ts < _SNAPSHOT_MEM_TTL):
                     logger.info(f"  [行情快照] 内存命中，{len(mem['data'])} 只")
-                    return mem["data"]
+                    return self._enrich_snapshot_industry(mem["data"])
 
             # 2. 文件缓存（2 小时）
             if os.path.exists(cache_file):
@@ -188,44 +328,75 @@ class StockUniverse:
                     with open(cache_file, encoding="utf-8") as f:
                         data = json.load(f)
                     logger.info(f"  [行情快照] 文件命中，{len(data)} 只 ({int(age)}s 前采集)")
+                    try:
+                        expected = len(self._expected_snapshot_codes(self.get_all_stocks(use_cache=True)))
+                    except Exception:
+                        expected = 0
+                    _set_snapshot_coverage_health(
+                        status=("ok" if not expected or len(data) >= self._snapshot_min_expected(expected) else "warning"),
+                        source="snapshot_file_cache",
+                        actual_count=len(data),
+                        expected_count=expected,
+                        coverage_ratio=round(len(data) / expected, 4) if expected else None,
+                        accepted_by="file_cache",
+                    )
                     # P2-2：data_ts 用文件 mtime（真实采集时间，可能 1 小时前），
                     # loaded_ts 用 now（用于 30min 内存 TTL 判断）。
                     # 老版本两个字段都用 now，导致 90 分钟前的行情显示成"刚刚"。
                     with _SNAPSHOT_MEM_LOCK:
                         _SNAPSHOT_MEM.update(
-                            data=data, key=mem_key,
+                            data=self._enrich_snapshot_industry(
+                                self._annotate_snapshot(data, file_mtime, "snapshot_file_cache")
+                            ), key=mem_key,
                             data_ts=file_mtime,
                             loaded_ts=time.time(),
                         )
-                    return data
+                    return _SNAPSHOT_MEM["data"]
 
         snapshot: Dict[str, Dict] = {}
+        try:
+            expected_count = len(self._expected_snapshot_codes(self.get_all_stocks(use_cache=True)))
+        except Exception as e:
+            logger.debug(f"  [行情快照] 股票列表数量获取失败，覆盖率仅按绝对数量判断: {e}")
+            expected_count = 0
 
-        # 新浪/腾讯优先，东方财富兜底（EM 易被代理阻断）
+        # 新浪/腾讯 HTTP 直连是主路径；AData/AkShare 这类三方库导入在部分
+        # macOS/Python 环境会卡在动态库加载阶段，默认不进入主流程关键路径。
         sources = [
             ("新浪财经",       self._snapshot_from_sina),
             ("腾讯证券",       self._snapshot_from_tencent),
-            ("AData",          self._snapshot_from_adata),
-            ("东方财富全量",   self._snapshot_from_em_all),
-            ("东方财富分市",   self._snapshot_from_em_split),
         ]
+        if _env_bool("SNAPSHOT_ADATA_ENABLED", False):
+            sources.append(("AData", self._snapshot_from_adata))
+        if _env_bool("SNAPSHOT_AKSHARE_ENABLED", False):
+            sources.extend([
+                ("东方财富全量", self._snapshot_from_em_all),
+                ("东方财富分市", self._snapshot_from_em_split),
+            ])
 
+        selected_source = ""
         for label, func in sources:
-            if snapshot:
-                break
             logger.info(f"  [行情快照] 尝试数据源: {label}...")
             try:
-                snapshot = func()
+                candidate = func()
             except Exception as e:
                 logger.warning(f"  [行情快照-{label}] 异常: {e}")
+                continue
+            if self._snapshot_has_enough_coverage(candidate, expected_count, label):
+                snapshot = candidate
+                selected_source = label
+                break
 
         if snapshot:
+            now_ts = time.time()
+            snapshot = self._enrich_snapshot_industry(
+                self._annotate_snapshot(snapshot, now_ts, selected_source or "market_snapshot")
+            )
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(snapshot, f, ensure_ascii=False)
             logger.info(f"  [行情快照] 最终获取 {len(snapshot)} 只")
             # P2-2：远端真实拉取的——data_ts 和 loaded_ts 都是 now（同时刻）
             with _SNAPSHOT_MEM_LOCK:
-                now_ts = time.time()
                 _SNAPSHOT_MEM.update(
                     data=snapshot, key=mem_key,
                     data_ts=now_ts, loaded_ts=now_ts,
@@ -320,7 +491,7 @@ class StockUniverse:
             return {}
 
         batch_size = 200
-        limit      = min(len(stocks), 3000)
+        limit      = len(stocks)
 
         for i in range(0, limit, batch_size):
             batch = stocks[i: i + batch_size]
@@ -352,8 +523,8 @@ class StockUniverse:
                         "volume":     self._f(fields[6]),
                         "turnover":   self._f(fields[38]) if len(fields) > 38 else 0.0,
                         "mkt_cap":    self._f(fields[45]) if len(fields) > 45 else 0.0,
-                        "pe":         0.0,
-                        "pb":         0.0,
+                        "pe":         self._f(fields[39]) if len(fields) > 39 else 0.0,
+                        "pb":         self._f(fields[46]) if len(fields) > 46 else 0.0,
                         "high_52w":   self._f(fields[41]) if len(fields) > 41 else 0.0,
                         "low_52w":    self._f(fields[42]) if len(fields) > 42 else 0.0,
                     }
@@ -386,7 +557,7 @@ class StockUniverse:
                        for s in stocks}
         snapshot: Dict[str, Dict] = {}
         batch_size = 200
-        limit = min(len(stocks), 3000)
+        limit = len(stocks)
 
         for i in range(0, limit, batch_size):
             batch_codes = [
@@ -406,8 +577,7 @@ class StockUniverse:
                 logger.debug(f"  [AData batch {i//batch_size+1}] 失败: {e}")
 
         if snapshot:
-            # get_market_snapshot 的降级策略是“任一数据源非空即停止”；
-            # AData 作为兜底源时，不能让少量局部结果截断后续东方财富兜底。
+            # get_market_snapshot 还会做全局覆盖率校验；这里先拦住明显异常的小样本。
             min_expected = min(1000, max(1, int(limit * 0.5)))
             if len(snapshot) < min_expected:
                 logger.warning(
@@ -416,6 +586,88 @@ class StockUniverse:
                 return {}
             logger.info(f"  [快照-AData] {len(snapshot)} 只")
         return snapshot
+
+    @staticmethod
+    def _expected_snapshot_codes(stocks: List[Dict]) -> set[str]:
+        """Normalize the universe to the same non-ST, A-share code scope as snapshots."""
+        codes = set()
+        for stock in stocks or []:
+            code = str(stock.get("code") or "").strip().zfill(6)
+            name = str(stock.get("name") or "").strip().upper()
+            if (
+                len(code) == 6
+                and code.isdigit()
+                and code.startswith(("0", "3", "6", "8", "4", "9"))
+                and "ST" not in name
+                and "退" not in name
+            ):
+                codes.add(code)
+        return codes
+
+    @staticmethod
+    def _snapshot_min_expected(expected_count: int) -> int:
+        """全市场快照的最低可接受覆盖率。"""
+        try:
+            expected = int(expected_count or 0)
+        except (TypeError, ValueError):
+            expected = 0
+        if expected >= _MIN_SNAPSHOT_ABSOLUTE:
+            return max(_MIN_SNAPSHOT_ABSOLUTE, int(expected * _MIN_SNAPSHOT_COVERAGE_RATIO))
+        return _MIN_SNAPSHOT_ABSOLUTE
+
+    def _snapshot_has_enough_coverage(
+        self,
+        snapshot: Dict[str, Dict],
+        expected_count: int,
+        label: str,
+    ) -> bool:
+        """防止局部行情源被当成全量行情缓存。"""
+        if not snapshot:
+            _set_snapshot_coverage_health(
+                status="error", source=label, actual_count=0,
+                expected_count=int(expected_count or 0), coverage_ratio=0.0,
+                accepted_by="empty",
+            )
+            logger.warning(f"  [行情快照-{label}] 返回空数据，继续后续兜底")
+            return False
+        min_expected = self._snapshot_min_expected(expected_count)
+        ratio = len(snapshot) / expected_count if expected_count else 0.0
+        if len(snapshot) < min_expected:
+            # cninfo 股票列表偶发只拿到深市/重复口径，expected_count 会虚高。
+            # 新浪/腾讯能拿到 4900+ 非 ST A 股时，已足够支撑当日推荐和实盘校验，
+            # 不应为了十几只缺口继续进入慢/易挂死的三方库兜底。
+            if (
+                len(snapshot) >= _MIN_SNAPSHOT_HIGH_COVERAGE_ACCEPT
+                and expected_count
+                and len(snapshot) >= int(expected_count * 0.89)
+            ):
+                logger.warning(
+                    f"  [行情快照-{label}] 覆盖 {len(snapshot)}/预期{expected_count} "
+                    f"略低于阈值 {min_expected}，按高覆盖容错接受"
+                )
+                _set_snapshot_coverage_health(
+                    status="warning", source=label, actual_count=len(snapshot),
+                    expected_count=expected_count, coverage_ratio=round(ratio, 4),
+                    accepted_by="high_coverage_tolerance", minimum_required=min_expected,
+                )
+                return True
+            expected_text = f"/预期{expected_count}" if expected_count else ""
+            logger.warning(
+                f"  [行情快照-{label}] 覆盖不足 {len(snapshot)}{expected_text}，"
+                f"低于最低阈值 {min_expected}，继续后续兜底"
+            )
+            _set_snapshot_coverage_health(
+                status="error", source=label, actual_count=len(snapshot),
+                expected_count=expected_count, coverage_ratio=round(ratio, 4),
+                accepted_by="rejected", minimum_required=min_expected,
+            )
+            return False
+        _set_snapshot_coverage_health(
+            status="ok", source=label, actual_count=len(snapshot),
+            expected_count=expected_count, coverage_ratio=round(ratio, 4) if expected_count else None,
+            accepted_by="threshold", minimum_required=min_expected,
+        )
+        return True
 
     def _parse_adata_snapshot_df(self, df, stock_names: Optional[Dict[str, str]] = None) -> Dict[str, Dict]:
         stock_names = stock_names or {}
@@ -473,15 +725,30 @@ class StockUniverse:
                           use_cache: bool = True) -> List[Dict]:
         cache_file = os.path.join(DATA_DIR, f"hist_{code}_{_today_num()}.json")
         if use_cache and os.path.exists(cache_file):
-            with open(cache_file, encoding="utf-8") as f:
-                return json.load(f)
+            try:
+                with open(cache_file, encoding="utf-8") as f:
+                    cached = json.load(f)
+                latest = max(
+                    (str(row.get("date") or "")[:10] for row in cached if isinstance(row, dict)),
+                    default="",
+                )
+                required = _required_history_date().isoformat()
+                min_rows = max(1, min(200, int(days * 0.4)))
+                if latest >= required and len(cached) >= min_rows:
+                    return cached
+                logger.info(
+                    f"  [历史缓存 {code}] 末日/长度 {latest or '缺失'}/{len(cached)} "
+                    f"未满足 {required}/{min_rows}，重新拉取"
+                )
+            except Exception as e:
+                logger.debug(f"  [历史缓存 {code}] 读取失败，重新拉取: {e}")
 
-        # 腾讯日K优先（当前对 A 股历史K线最稳），AData / 新浪 / akshare 兜底
+        # 日常全市场增量由 Tushare 批量接口完成；这里只补少量历史不足股票。
         history = self._history_from_tencent(code, days)
         if not history:
-            history = self._history_from_adata(code, days)
-        if not history:
             history = self._history_from_sina(code, days)
+        if not history:
+            history = self._history_from_adata(code, days)
         if not history:
             history = self._history_from_akshare(code, days)
 
@@ -558,20 +825,20 @@ class StockUniverse:
         return history
 
     def _history_from_tencent(self, code: str, days: int) -> List[Dict]:
-        """腾讯证券复权日K线。"""
+        """腾讯证券未复权日 K，应急兜底。"""
         session = no_proxy_session()
         try:
             prefix = "sh" if code.startswith(("6", "9")) else "sz"
             secid = f"{prefix}{code}"
             resp = session.get(
-                "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
-                params={"param": f"{secid},day,,,{int(days)},qfq"},
+                "https://web.ifzq.gtimg.cn/appstock/app/kline/kline",
+                params={"param": f"{secid},day,,,{int(days)}"},
                 headers=_HEADERS,
                 timeout=10,
             )
             data = resp.json()
             node = (data.get("data") or {}).get(secid) or {}
-            rows = node.get("qfqday") or node.get("day") or []
+            rows = node.get("day") or []
             history = []
             for row in rows:
                 if isinstance(row, list) and len(row) >= 5:
@@ -583,6 +850,7 @@ class StockUniverse:
                         "low":   self._f(row[4]),
                         "volume": self._f(row[5]) if len(row) > 5 else 0.0,
                         "change_pct": 0.0,
+                        "_source": "tencent_unadjusted",
                     })
             return history
         except Exception as e:
@@ -590,35 +858,31 @@ class StockUniverse:
             return []
 
     def _history_from_sina(self, code: str, days: int) -> List[Dict]:
-        """新浪财经历史K线"""
+        """新浪财经 JSON 未复权日 K，应急兜底。"""
         session = no_proxy_session()
         try:
             prefix  = "sh" if code.startswith(("6", "9")) else "sz"
-            end_str = datetime.now().strftime("%Y-%m-%d")
-            sta_str = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-            url = (
-                f"https://finance.sina.com.cn/realstock/company/"
-                f"{prefix}{code}/hisdata/klc_kl.js"
-                f"?d={end_str}"
+            url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+            resp = session.get(
+                url,
+                params={"symbol": f"{prefix}{code}", "scale": 240, "ma": "no", "datalen": int(days)},
+                headers={**_HEADERS, "Referer": "https://finance.sina.com.cn/"},
+                timeout=8,
             )
-            resp = session.get(url, headers=_HEADERS, timeout=8)
-            # 新浪返回 JS 格式，简单解析
-            m = re.search(r'\[(.*)\]', resp.text, re.DOTALL)
-            if not m:
-                return []
-            import ast
-            rows = json.loads("[" + m.group(1) + "]")
+            resp.raise_for_status()
+            rows = resp.json()
             history = []
             for row in rows:
-                if isinstance(row, list) and len(row) >= 5:
+                if isinstance(row, dict):
                     history.append({
-                        "date":  str(row[0]),
-                        "open":  self._f(row[1]),
-                        "high":  self._f(row[2]),
-                        "low":   self._f(row[3]),
-                        "close": self._f(row[4]),
-                        "volume": self._f(row[5]) if len(row) > 5 else 0.0,
+                        "date":  str(row.get("day") or ""),
+                        "open":  self._f(row.get("open")),
+                        "high":  self._f(row.get("high")),
+                        "low":   self._f(row.get("low")),
+                        "close": self._f(row.get("close")),
+                        "volume": self._f(row.get("volume")),
                         "change_pct": 0.0,
+                        "_source": "sina_unadjusted",
                     })
             return history
         except Exception as e:

@@ -62,7 +62,7 @@ def no_proxy_session():
 def no_proxy_call(
     fn,
     *args,
-    timeout: float | None = None,
+    timeout: float | None = 15,
     retries: int = 1,
     retry_delay: float = 0.5,
     **kwargs,

@@ -11,6 +11,7 @@ AI股票推荐引擎
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -54,8 +55,8 @@ def _route_list_to_review_dict(items: list) -> dict:
 
 # ── 买入推荐 Prompt（拆分为 SYSTEM 静态规则 + USER 动态数据） ──
 # 历史交易复盘也放进 system：同一天内 buy/review 共享，借 prompt cache 复用。
-SYSTEM_BUY = """你是一位专业的A股中长线投资策略分析师，针对用户给出的市场信息和候选池，
-推荐 3-8 只【新标的】（持仓周期 3-12 个月）。
+SYSTEM_BUY = """你是一位专业的A股投资策略分析师，针对用户给出的市场信息和候选池，
+推荐 3-8 只【新标的】，并为每只股票选择且只选择一种持有周期。
 
 【重要约束】
 1. 【不得重复推荐】已在"已持仓/待买标的列表"中的股票代码，一律不推荐
@@ -69,10 +70,11 @@ SYSTEM_BUY = """你是一位专业的A股中长线投资策略分析师，针对
 3. 技术面：现价距 52 周低点有安全边际，非追高
 4. 中长线逻辑清晰，有持续催化剂
 
-【仓位建议说明】仓位百分比指该股票占总可用资金的比例：
-- 重仓（20-30%）：确定性极高，业绩+政策+资金三重共振
-- 中仓（10-15%）：逻辑清晰，等待催化剂兑现
-- 轻仓（3-5%）：主题概念，试探性建仓
+【持有周期与仓位】
+- short / 短线1-2周：计划 5-15 个交易日，初始仓上限 3%，总仓上限 5%
+- medium / 中线1-3月：计划 20-60 个交易日，初始仓上限 5%，总仓上限 8%
+- long / 中长线3-6月：计划 60-180 个交易日，初始仓上限 5%，总仓上限 12%
+- 仓位百分比指该股票占总资金比例。最终仓位由服务端按周期、证据等级和止损距离进一步取低值。
 本次推荐后预估总仓位请控制在 80% 以内，留 20% 现金应对波动。
 
 请严格按以下 JSON 格式返回，不要有任何额外文字：
@@ -83,9 +85,10 @@ SYSTEM_BUY = """你是一位专业的A股中长线投资策略分析师，针对
       "name":             "平安银行",
       "target_price":     13.00,
       "stop_loss":        9.20,
-      "position_size":    "中仓15%",
-      "position_pct":     15,
-      "holding_type":     "中线3-6月",
+      "position_size":    "轻仓5%",
+      "position_pct":     5,
+      "horizon":          "medium",
+      "holding_type":     "中线1-3月",
       "is_add_position":  false,
       "reason":           "受益于利率下行+净息差修复，估值底部，股息率具吸引力",
       "catalyst":         "Q1业绩披露+分红政策",
@@ -93,7 +96,11 @@ SYSTEM_BUY = """你是一位专业的A股中长线投资策略分析师，针对
       "related_news":     "农行业绩超预期引发银行板块重估",
       "trigger_condition":    "突破 10.8 元 / 利率政策落地确认 / Q1 业绩超预期",
       "invalidate_condition": "跌破 9.5 元 / 利率反转 / Q1 业绩低于预期",
+      "hard_stop_loss":      9.20,
+      "soft_stop_loss":      9.50,
+      "thesis_invalidation": "Q1业绩低于预期或净息差继续恶化",
       "catalyst_eta_days":    14,
+      "candidate_valid_days": 21,
       "max_active_days":      21
     }
   ],
@@ -120,7 +127,9 @@ SYSTEM_BUY = """你是一位专业的A股中长线投资策略分析师，针对
 - invalidate_condition：失效条件——什么信号出现就放弃这个推荐（用于自动下架）
   例：跌破 Y 元 / 政策反转 / 业绩低于预期
 - catalyst_eta_days：催化剂预计 N 天内发生（整数 1-60；不确定写 14）
-- max_active_days：超过 N 天未触发就归档（整数；短线 7、中线 21、长线 60）
+- candidate_valid_days / max_active_days：候选超过 N 个交易日未触发就归档；它不是持仓期限（短线 7、中线 21、长线 60）
+- 计划最短/最长交易日、复核频率和总仓上限由服务端根据 horizon 固定生成，不要自行输出或修改
+- hard_stop_loss：灾难止损，触发后立即退出；soft_stop_loss：结构止损，需确认；thesis_invalidation：基本面/事件逻辑证伪条件
 
 【利用复盘做学习闭环 - 强制要求】
 USER 中『最近收盘复盘的反思与关注事件』里：
@@ -169,7 +178,7 @@ SYSTEM_REVIEW = """你是一位专业的A股持仓管理分析师，对用户给
    - 最高价回撤超过 10% 是否需要重新评估？
 
 3. 时间维度
-   - 持有天数是否超出预期持有周期？
+   - 按交易日判断是否达到 planned_min/max_trading_days，不得把候选有效期当持仓期
    - 催化剂是否已经兑现（利好出尽）？
 
 4. 今日资讯影响
@@ -206,6 +215,9 @@ SYSTEM_REVIEW = """你是一位专业的A股持仓管理分析师，对用户给
       "reduce_to":      "5%",
       "reduce_reason":  "催化剂已基本兑现，涨幅已达目标价 80%，建议锁定部分利润",
       "keep_reason":    "长期逻辑仍在，保留底仓等待下一个催化窗口",
+      "trigger_condition": "现价低于或跌破 10.80 元",
+      "execute_on_next_quote": false,
+      "exit_reason_category": "soft_stop",
       "urgency":        "medium"
     }
   ],
@@ -216,6 +228,9 @@ SYSTEM_REVIEW = """你是一位专业的A股持仓管理分析师，对用户给
       "action":         "止损出局",
       "exit_reason":    "地产政策低于预期，原买入逻辑（政策转向）已被证伪",
       "loss_analysis":  "当前亏损 -8.5%，若继续持有下行风险较大，止损控制损失",
+      "trigger_condition": "下一有效行情立即退出",
+      "execute_on_next_quote": true,
+      "exit_reason_category": "thesis_invalidated",
       "urgency":        "high"
     }
   ]
@@ -228,6 +243,10 @@ urgency 只能是：high、medium、low
 - **不要输出 exit_price 字段**——卖出价由系统用当日市场快照价自动填入
 - 你的判断已经基于 USER 中给出的"各持仓今日行情"（含真实当前价）做出
 - 是否卖出、卖出时机由 reason / urgency 表达；价格不是你的决策范畴
+- 无条件退出必须写 execute_on_next_quote=true 和 trigger_condition="下一有效行情立即退出"
+- 条件卖出必须给出可机器判定的明确价格条件；reduce_to 必须是单一确定值，禁止“0%-0.5%”区间
+- exit_reason_category 只能是 hard_stop / soft_stop / thesis_invalidated / take_profit / tactical_exit
+- 中线/长线未达到最短计划交易日时，只有 hard_stop、thesis_invalidated、take_profit 可立即退出；其他退出必须给明确价格条件，由系统连续两个交易日尾盘确认
 
 【强制约束 - 重要】
 1. 顶层必须是 JSON 对象 `{...}`，不能直接是数组 `[...]`
@@ -265,10 +284,8 @@ USER_REVIEW = """【历史交易复盘（AI 自我学习参考）】
 class StockRecommender:
     """一次请求完成全量股票分析的AI推荐引擎"""
 
-    # 方案5：候选池两阶段筛选——先用规则（基本面+热点）粗筛到 PRESELECT_TOP，
-    # 再让 AI 在小池子里精挑。300 行 ~10K token 的 stock_table 直接砍到 ~80 行 ~2.5K token。
+    # 全市场先做轻量排序，再把 80 只候选及结构化因子交给 AI。
     MAX_STOCKS_IN_PROMPT = 80    # 单次 Prompt 最多放入的股票数（之前 300）
-    PRESELECT_POOL       = 600   # 规则粗筛阶段先看这么多只（按市值）
     MAX_NEWS_IN_PROMPT   = 15    # 摘要中使用的高价值新闻数
 
     def __init__(self):
@@ -311,6 +328,7 @@ class StockRecommender:
         market_data:    Dict = None,
         retrospect_context: str = "",
         factor_map:     Dict[str, Dict] = None,
+        candidate_codes: List[str] = None,
     ) -> Dict[str, Any]:
         """
         一次API调用，基于全量行情+今日资讯+最近复盘推荐买入标的
@@ -323,7 +341,12 @@ class StockRecommender:
 
         news_summary    = self._build_news_summary(analyzed_news)
         market_overview = self._build_market_overview(market_data or {}, snapshot)
-        stock_table     = self._build_stock_table(snapshot, analyzed_news, factor_map=factor_map)
+        stock_table     = self._build_stock_table(
+            snapshot,
+            analyzed_news,
+            factor_map=factor_map,
+            candidate_codes=candidate_codes,
+        )
 
         # 计算已持仓+待买区的代码列表，用于去重提示
         from tracker.position_tracker import PositionTracker as _PT
@@ -701,88 +724,283 @@ class StockRecommender:
             lines.append(f"A股涨跌比: {up}涨 / {down}跌")
         ns = market_data.get("north_south", {})
         if ns:
-            lines.append(f"北向资金: {ns.get('north_net_today',0):+.1f}亿")
+            if ns.get("north_net_available", "north_net_today" in ns):
+                lines.append(f"北向资金: {ns.get('north_net_today',0):+.1f}亿")
+            else:
+                lines.append("北向资金: 当前披露口径不可用")
+            if "south_net_today" in ns:
+                lines.append(f"南向资金: {ns.get('south_net_today',0):+.1f}亿")
         return "\n".join(lines) if lines else "行情数据暂缺"
 
-    def select_candidate_codes(self, snapshot: Dict, analyzed_news: List[Dict]) -> List[str]:
+    def select_candidate_codes(
+        self,
+        snapshot: Dict,
+        analyzed_news: List[Dict],
+        *,
+        factor_map: Dict[str, Dict] = None,
+        forced_codes: List[str] = None,
+    ) -> List[str]:
         """给 app 层预计算因子用：返回最终会进入候选池 prompt 的代码。"""
-        return [code for code, _, _, _ in self._select_stock_candidates(snapshot, analyzed_news)]
+        return [
+            item["code"]
+            for item in self.select_candidate_details(
+                snapshot,
+                analyzed_news,
+                factor_map=factor_map,
+                forced_codes=forced_codes,
+            )
+        ]
 
-    def _select_stock_candidates(self, snapshot: Dict, analyzed_news: List[Dict]) -> List:
-        """
-        两阶段筛选候选池：
-          阶段A（规则粗筛）：按基本面硬指标过滤 + 取大市值前 PRESELECT_POOL 只
-                            指标：市值≥20亿、PE 合理（>0 且 <80）、PB<8、非 ST
-                            （之所以宽松，因为 AI 那里还会再做精挑）
-          阶段B（相关性+市值排序）：在粗筛池内，按"与今日新闻关键词的名称匹配度"
-                                优先排序，其次市值，截断到 MAX_STOCKS_IN_PROMPT
-        """
+    def select_candidate_details(
+        self,
+        snapshot: Dict,
+        analyzed_news: List[Dict],
+        *,
+        factor_map: Dict[str, Dict] = None,
+        forced_codes: List[str] = None,
+    ) -> List[Dict]:
+        """全市场轻量排序，并保留估值风险和入选理由供手动/API 共用。"""
         if not snapshot:
             return []
 
-        candidates = []
-        for code, info in snapshot.items():
-            name = info.get("name", "") or ""
-            # 跳过 ST / *ST / 退市类
+        factor_map = factor_map or {}
+        forced = {str(code or "").strip() for code in (forced_codes or []) if str(code or "").strip()}
+        news_rows = sorted(
+            (n for n in (analyzed_news or []) if isinstance(n, dict)),
+            key=lambda n: _safe_num(n.get("score")),
+            reverse=True,
+        )[:50]
+        news_contexts = [
+            (
+                " ".join(str(news.get(k) or "") for k in (
+                    "title", "brief", "operation", "core_logic", "beneficiary_path"
+                )),
+                str(news.get("sector") or "").strip(),
+                _safe_num(news.get("score")),
+            )
+            for news in news_rows
+        ]
+
+        ranked = []
+        for code, raw_info in snapshot.items():
+            info = dict(raw_info or {})
+            code = str(code or "").strip()
+            name = str(info.get("name") or "").strip()
             upper_name = name.upper()
-            if "ST" in upper_name or "退" in name:
+            is_forced = code in forced
+            if not is_forced and ("ST" in upper_name or "退" in name):
                 continue
-            mkt_cap = info.get("mkt_cap", 0) or 0
+
+            mkt_cap = _safe_num(info.get("mkt_cap"))
             mkt_cap_yi = mkt_cap / 1e8 if mkt_cap > 1e6 else mkt_cap
-            if mkt_cap_yi < 20:                    # 小于 20 亿过滤
+            if not is_forced and mkt_cap_yi < 20:
                 continue
-            pe_raw = info.get("pe")
-            pb_raw = info.get("pb")
-            pe = _safe_num(pe_raw)
-            pb = _safe_num(pb_raw)
+
+            pe_raw, pb_raw = info.get("pe"), info.get("pb")
+            pe, pb = _safe_num(pe_raw), _safe_num(pb_raw)
             pe_missing = pe_raw in (None, "", "--", "-") or pe == 0
             pb_missing = pb_raw in (None, "", "--", "-") or pb == 0
-            if pe_missing and pb_missing:
-                continue
-            if not pe_missing and (pe < 0 or pe > 80):   # 亏损 / 估值过高
-                continue
-            if not pb_missing and (pb < 0 or pb > 8):
-                continue
+            valuation_flags = []
+            if pe_missing:
+                valuation_flags.append("pe_missing")
+            elif pe < 0:
+                valuation_flags.append("loss_making")
+            elif pe > 80:
+                valuation_flags.append("high_pe")
+            if pb_missing:
+                valuation_flags.append("pb_missing")
+            elif pb < 0 or pb > 8:
+                valuation_flags.append("high_pb")
+
+            score = 0.0
+            reasons = []
+            direct_matches = 0
+            sector_matches = 0
+            industry = str(info.get("industry") or info.get("sector") or "").strip()
+            for text, news_sector, news_score in news_contexts:
+                if name and len(name) >= 2 and name in text:
+                    direct_matches += 1
+                    score += 8.0 + max(0.0, news_score - 6.0)
+                if industry and news_sector and (industry in news_sector or news_sector in industry):
+                    sector_matches += 1
+                    score += 2.0
+            if direct_matches:
+                reasons.append(f"新闻直连{direct_matches}")
+            if sector_matches:
+                reasons.append(f"行业共振{sector_matches}")
+
+            change_pct = _safe_num(info.get("change_pct"))
+            turnover = max(0.0, _safe_num(info.get("turnover")))
+            if -2.0 <= change_pct <= 5.0:
+                score += 2.0 + max(0.0, change_pct) * 0.5
+                reasons.append("相对强度适中")
+            elif change_pct > 8.0:
+                score -= min(6.0, (change_pct - 8.0) * 0.8)
+                reasons.append("当日过热")
+            elif change_pct < -5.0:
+                score -= 3.0
+                reasons.append("当日弱势")
+            score += min(3.0, math.log1p(turnover))
+            score += min(2.0, math.log10(max(20.0, mkt_cap_yi)) * 0.6)
+
+            valuation_penalty = 0.0
+            for flag in valuation_flags:
+                valuation_penalty += {
+                    "pe_missing": 1.5,
+                    "pb_missing": 1.5,
+                    "loss_making": 3.0,
+                    "high_pe": 2.5,
+                    "high_pb": 2.5,
+                }.get(flag, 0.0)
+            score -= valuation_penalty
+            if valuation_flags:
+                reasons.append("估值风险降权")
+
+            factor = factor_map.get(code) or {}
+            for key, weight in (
+                ("composite_score", 0.10),
+                ("technical_score", 0.04),
+                ("money_flow_score", 0.04),
+                ("quality_score", 0.04),
+            ):
+                value = factor.get(key)
+                if value is not None:
+                    score += (_safe_num(value) - 50.0) * weight
+            if factor:
+                reasons.append("结构化因子")
+                confidence = factor.get("data_confidence")
+                if confidence is not None and _safe_num(confidence) < 60:
+                    score -= 2.0
+                    reasons.append("因子置信度低")
+            if is_forced:
+                score += 1000.0
+                reasons.insert(0, "持仓/待触发强制纳入")
+
+            size_bucket = "small" if mkt_cap_yi < 100 else "mid" if mkt_cap_yi < 500 else "large"
+            event_bucket = "company_event" if direct_matches else "sector_event" if sector_matches else "market_factor"
             info["_valuation_missing_count"] = int(pe_missing) + int(pb_missing)
-            candidates.append((code, info, mkt_cap_yi))
+            info["_candidate_score"] = round(score, 3)
+            info["_candidate_reasons"] = reasons
+            info["_valuation_flags"] = valuation_flags
+            ranked.append({
+                "code": code,
+                "info": info,
+                "score": score,
+                "mkt_cap_yi": mkt_cap_yi,
+                "size_bucket": size_bucket,
+                "event_bucket": event_bucket,
+                "sector": industry,
+                "forced": is_forced,
+                "reasons": reasons,
+                "valuation_flags": valuation_flags,
+            })
 
-        if not candidates:
-            return []
+        ranked.sort(key=lambda x: (x["score"], x["mkt_cap_yi"]), reverse=True)
+        if len(ranked) <= self.MAX_STOCKS_IN_PROMPT:
+            return ranked
 
-        # 先按市值降序砍到 PRESELECT_POOL，避免在所有 5000 只上算关键词
-        candidates.sort(key=lambda x: x[2], reverse=True)
-        candidates = candidates[: self.PRESELECT_POOL]
+        selected = []
+        selected_codes = set()
+        sector_counts = {}
 
-        # ── 阶段B：相关性 + 市值排序 ──
-        hot_keywords = set()
-        for news in analyzed_news[:10]:
-            title = (news.get("title", "") or "") + (news.get("brief", "") or "")
-            for i in range(len(title) - 1):
-                hot_keywords.add(title[i:i+2])
-                if i + 3 <= len(title):
-                    hot_keywords.add(title[i:i+3])
+        def add(item: Dict) -> bool:
+            if item["code"] in selected_codes:
+                return False
+            selected.append(item)
+            selected_codes.add(item["code"])
+            sector = item.get("sector") or ""
+            if sector:
+                sector_counts[sector] = sector_counts.get(sector, 0) + 1
+            return True
 
-        scored = []
-        for code, info, mkt_cap_yi in candidates:
-            name = info.get("name", "") or ""
-            relevance = sum(1 for kw in hot_keywords if kw in name)
-            # 估值缺一项不直接剔除，但排序降权；两项都缺在阶段A已剔除。
-            relevance -= int(info.get("_valuation_missing_count") or 0)
-            scored.append((code, info, relevance, mkt_cap_yi))
-        scored.sort(key=lambda x: (x[2], x[3]), reverse=True)
-        return scored[: self.MAX_STOCKS_IN_PROMPT]
+        for item in ranked:
+            if item["forced"]:
+                add(item)
+
+        # 先保留公司级事件和行业映射，再用市值桶轮转补齐，避免市值或宽泛主题
+        # 在截断前挤掉直接证据标的。
+        for event_bucket, quota in (("company_event", 24), ("sector_event", 16)):
+            taken = 0
+            for item in ranked:
+                if len(selected) >= self.MAX_STOCKS_IN_PROMPT or taken >= quota:
+                    break
+                if item["event_bucket"] != event_bucket:
+                    continue
+                sector = item.get("sector") or ""
+                if sector and sector_counts.get(sector, 0) >= 8 and not item["forced"]:
+                    continue
+                if add(item):
+                    taken += 1
+
+        buckets = {
+            bucket: [item for item in ranked if item["size_bucket"] == bucket]
+            for bucket in ("small", "mid", "large")
+        }
+        offsets = {bucket: 0 for bucket in buckets}
+        while len(selected) < self.MAX_STOCKS_IN_PROMPT:
+            added_this_round = False
+            for bucket, rows in buckets.items():
+                while offsets[bucket] < len(rows):
+                    item = rows[offsets[bucket]]
+                    offsets[bucket] += 1
+                    sector = item.get("sector") or ""
+                    if sector and sector_counts.get(sector, 0) >= 8 and not item["forced"]:
+                        continue
+                    if add(item):
+                        added_this_round = True
+                        break
+                if len(selected) >= self.MAX_STOCKS_IN_PROMPT:
+                    break
+            if not added_this_round:
+                break
+
+        for item in ranked:
+            if len(selected) >= self.MAX_STOCKS_IN_PROMPT:
+                break
+            add(item)
+        selected.sort(key=lambda x: (x["score"], x["mkt_cap_yi"]), reverse=True)
+        return selected[: self.MAX_STOCKS_IN_PROMPT]
+
+    def _select_stock_candidates(
+        self,
+        snapshot: Dict,
+        analyzed_news: List[Dict],
+        *,
+        factor_map: Dict[str, Dict] = None,
+        forced_codes: List[str] = None,
+    ) -> List:
+        """
+        兼容旧调用的 tuple 视图；真实规则集中在 select_candidate_details。
+        """
+        return [
+            (item["code"], item["info"], item["score"], item["mkt_cap_yi"])
+            for item in self.select_candidate_details(
+                snapshot,
+                analyzed_news,
+                factor_map=factor_map,
+                forced_codes=forced_codes,
+            )
+        ]
 
     def _build_stock_table(
         self,
         snapshot: Dict,
         analyzed_news: List[Dict],
         factor_map: Dict[str, Dict] = None,
+        candidate_codes: List[str] = None,
     ) -> str:
         """
         构建候选池表格。相比原来"300 只 + 全量字段"，token 占用约降到 1/3；
         新增结构化因子时只放压缩分数，不把原始资金流/财报明细塞进 prompt。
         """
-        selected = self._select_stock_candidates(snapshot, analyzed_news)
+        candidate_snapshot = snapshot
+        if candidate_codes:
+            candidate_snapshot = {code: snapshot[code] for code in candidate_codes if code in snapshot}
+        selected = self._select_stock_candidates(
+            candidate_snapshot,
+            analyzed_news,
+            factor_map=factor_map,
+        )
         if not selected:
             return "行情数据暂缺" if not snapshot else "暂无行情数据"
         factor_map = factor_map or {}
@@ -825,7 +1043,10 @@ class StockRecommender:
                 f"{p['name']}({p['code']}) | 买入:{p['entry_price']:.2f} "
                 f"现价:{p.get('current_price', p['entry_price']):.2f} "
                 f"浮盈:{pnl:+.2f}% | 持{p.get('days_held',0)}天 "
-                f"目标:{p['target_price']:.2f} 止损:{p['stop_loss']:.2f} "
+                f"目标:{p['target_price']:.2f} 硬止损:{p.get('hard_stop_loss') or p['stop_loss']:.2f} "
+                f"软止损:{float(p.get('soft_stop_loss') or 0):.2f} "
+                f"| 周期:{p.get('holding_type','')} "
+                f"计划:{p.get('planned_min_trading_days',0)}-{p.get('planned_max_trading_days',0)}交易日 "
                 f"| 建仓理由:{p.get('reason','')[:40]}"
             )
         return "\n".join(lines)

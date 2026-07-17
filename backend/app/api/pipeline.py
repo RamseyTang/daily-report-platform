@@ -6,9 +6,10 @@ import logging
 from datetime import datetime, date
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import desc, func, or_
 
 from app.database import get_db, SessionLocal
+from app.config import settings
 from app.models.analysis import AnalysisRun
 from app.models.task_log import TaskLog
 from app.services.pipeline_service import (
@@ -28,6 +29,7 @@ from app.services.config_service import (
 )
 from app.schemas.common import ApiResponse
 from app.utils.auth import require_admin
+from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
@@ -73,14 +75,19 @@ def trigger_pipeline(db: Session = Depends(get_db)):
         if state.get("running"):
             raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
 
-        # 重新分析 → 清理当天所有旧数据和缓存
-        cleanup_today_analysis(db, date.today())
+        # SQLite without AUTOINCREMENT can reuse the deleted max id. Preserve the
+        # next id before cleanup so retained advice/tasks cannot join the new run.
+        today = local_today()
+        next_run_id = int(db.query(func.max(AnalysisRun.id)).scalar() or 0) + 1
+        cleanup_today_analysis(db, today)
 
         # 创建运行记录
         run = AnalysisRun(
-            run_date=date.today(),
+            id=next_run_id,
+            run_date=today,
             status="pending",
             trigger="manual",
+            strategy_version=settings.STRATEGY_VERSION,
         )
         db.add(run)
         db.commit()
@@ -124,7 +131,7 @@ def clear_pipeline_cache(
     if state.get("running"):
         raise HTTPException(status_code=409, detail="Pipeline 正在运行中，不能清理缓存")
 
-    run_date = target_date or date.today()
+    run_date = target_date or local_today()
     run_ids = [
         r.id for r in db.query(AnalysisRun)
         .filter(AnalysisRun.run_date == run_date)
@@ -339,6 +346,7 @@ def delete_run(run_id: int, db: Session = Depends(get_db)):
     from app.models.recommendation_outcome import RecommendationOutcome
     from app.models.snapshot import DailyIndex, StockSnapshot
     from app.services.pipeline_service import _stage_cache_path, _ai_cache_path
+    from app.utils.trading_dates import market_snapshot_date_for_run
     import os as _os
 
     run = db.get(AnalysisRun, run_id)
@@ -347,9 +355,16 @@ def delete_run(run_id: int, db: Session = Depends(get_db)):
     if run.status == "running":
         raise HTTPException(status_code=409, detail="正在运行中的任务不能删除")
 
-    # 如果当天只有这一次 run，顺带清理当天的行情/快照（否则其他 run 还需要用）
-    same_day_count = (
-        db.query(AnalysisRun).filter(AnalysisRun.run_date == run.run_date).count()
+    # ponytail: count actual snapshot-date users, not run_date, so weekend runs do
+    # not delete Friday quotes still needed by another run.
+    snapshot_date = market_snapshot_date_for_run(run) or run.run_date
+    snapshot_user_count = (
+        db.query(AnalysisRun)
+          .filter(or_(
+              AnalysisRun.market_snapshot_date == snapshot_date,
+              AnalysisRun.run_date == snapshot_date,
+          ))
+          .count()
     )
 
     db.query(TaskLog).filter(TaskLog.run_id == run_id).delete(synchronize_session=False)
@@ -358,9 +373,9 @@ def delete_run(run_id: int, db: Session = Depends(get_db)):
     db.query(Recommendation).filter(Recommendation.run_id == run_id).delete(synchronize_session=False)
     db.query(RecommendationOutcome).filter(RecommendationOutcome.run_id == run_id).delete(synchronize_session=False)
 
-    if same_day_count == 1:
-        db.query(DailyIndex).filter(DailyIndex.date == run.run_date).delete(synchronize_session=False)
-        db.query(StockSnapshot).filter(StockSnapshot.date == run.run_date).delete(synchronize_session=False)
+    if snapshot_user_count == 1:
+        db.query(DailyIndex).filter(DailyIndex.date == snapshot_date).delete(synchronize_session=False)
+        db.query(StockSnapshot).filter(StockSnapshot.date == snapshot_date).delete(synchronize_session=False)
 
     db.delete(run)
     db.commit()
@@ -444,7 +459,11 @@ def trigger_phase_c(
         except ValueError:
             raise HTTPException(status_code=400, detail="target_date 格式应为 YYYY-MM-DD")
     else:
-        tgt = date.today()
+        tgt = local_today()
+
+    from app.utils.trading_dates import is_trading_day_safe
+    if not is_trading_day_safe(tgt):
+        raise HTTPException(status_code=400, detail=f"{tgt} 为非交易日，不生成收盘复盘")
 
     try:
         from app.services.manual_ai_service import (
@@ -454,7 +473,7 @@ def trigger_phase_c(
             get_ai_mode,
         )
         if get_ai_mode(db, "phase_c") == "manual":
-            input_data = build_phase_c_input(db, tgt, run_date=date.today())
+            input_data = build_phase_c_input(db, tgt, run_date=local_today())
             task = create_task(
                 db,
                 TASK_PHASE_C,

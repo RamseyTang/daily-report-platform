@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
@@ -19,7 +20,10 @@ from sqlalchemy.orm import Session
 from app.models.analysis import AnalysisRun
 from app.models.manual_ai import ManualAITask
 from app.services.config_service import get_ai_mode_config_dict, get_config
+from app.services.operational_health import record_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
+from app.services.data_health import classify_candidate_data_health
+from app.utils.time_utils import local_now, local_now_iso, local_today
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +130,7 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
         "time_scope_rule": "涉及现金、仓位、成交、候选状态时，必须说明采用的是 state_audit.current_as_of、advice_snapshot_as_of 还是 run_snapshot_as_of。",
         "post_close_candidate_rule": "收盘后新建且 last_price 为空的 pending 候选，应表述为“待下个交易日开盘刷新”，不要判定为“缺价/数据缺失”。",
         "execution_rule": "先查最新 live_trades/live_holdings；如果交易已发生，不得再把同一动作写成“尚未成交/只是建议”。",
+        "pending_sell_rule": "只有价格条件可机器判定或 execute_on_next_quote=true 的待卖才可称为有效；无法解析的 trigger_condition 必须标记为执行条件异常。",
     }
     by_type = {
         TASK_PIPELINE_DECISION: {
@@ -141,11 +146,18 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
                     "target_price", "stop_loss", "trigger_condition",
                     "invalidate_condition", "max_active_days", "trigger_rule",
                 ],
+                "server_normalized_fields": [
+                    "horizon", "planned_min_trading_days", "planned_max_trading_days",
+                    "review_interval_trading_days", "hard_stop_loss", "soft_stop_loss",
+                    "thesis_invalidation", "candidate_valid_days",
+                ],
+                "period_rule": "candidate_valid_days 是候选等待期，不是持仓期；持仓期按交易日计划执行。",
                 "trigger_rule_contract": {
                     "breakout": {
                         "trigger_type": "breakout",
                         "breakout_price": "突破价",
-                        "min_volume_ratio": "可选，放量确认阈值，例如 1.5",
+                        "min_volume_ratio": "与 confirm_condition 至少填写一项，例如 1.5",
+                        "confirm_condition": "与量比至少填写一项，例如连续5/15分钟站稳突破位",
                     },
                     "pullback": {
                         "trigger_type": "pullback",
@@ -216,11 +228,14 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
     return {**common, **by_type.get(task_type, {})}
 
 
-def _latest_retrospect_summary(db: Session) -> dict:
+def _latest_retrospect_summary(db: Session, *, as_of_date: date | None = None) -> dict:
     try:
         from app.models.daily_retrospect import DailyRetrospect
 
-        row = db.query(DailyRetrospect).order_by(desc(DailyRetrospect.date)).first()
+        q = db.query(DailyRetrospect)
+        if as_of_date:
+            q = q.filter(DailyRetrospect.date < as_of_date)
+        row = q.order_by(desc(DailyRetrospect.date)).first()
         if not row:
             return {}
         metrics = _json_loads(getattr(row, "metrics_json", None), {})
@@ -240,43 +255,138 @@ def _latest_retrospect_summary(db: Session) -> dict:
 
 def _live_account_audit(db: Session) -> dict:
     try:
-        from app.models.live_trading import LiveAccount, LiveHolding
+        from app.api.live_trading import _account_payload
+        from app.models.live_trading import LiveAccount
 
         acc = db.query(LiveAccount).order_by(LiveAccount.id.asc()).first()
         if not acc:
             return {}
-        holdings = db.query(LiveHolding).filter(LiveHolding.account_id == acc.id).order_by(LiveHolding.id.asc()).all()
-        holding_rows = []
-        market_value = 0.0
-        for h in holdings:
-            mv = _safe_float(h.current_price) * _safe_int(h.quantity)
-            market_value += mv
-            holding_rows.append({
-                "code": h.code,
-                "name": h.name,
-                "quantity": h.quantity,
-                "avg_cost": h.avg_cost,
-                "current_price": h.current_price,
-                "market_value": round(mv, 2),
-                "last_updated": str(h.last_updated) if h.last_updated else "",
-            })
-        cash = _safe_float(acc.cash_balance)
-        total = cash + market_value
+        payload = _account_payload(db, acc)
+        account = payload.get("account") or {}
         return {
             "account_id": acc.id,
             "name": acc.name,
-            "current_as_of": datetime.now().isoformat(timespec="seconds"),
-            "cash_balance": round(cash, 2),
-            "holdings_market_value": round(market_value, 2),
-            "total_value": round(total, 2),
-            "cash_pct": round(cash / total * 100, 2) if total > 0 else 0,
-            "position_pct": round(market_value / total * 100, 2) if total > 0 else 0,
+            "current_as_of": local_now_iso(),
+            "cash_balance": account.get("cash_balance", 0),
+            "holdings_market_value": account.get("holdings_market_value", 0),
+            "total_value": account.get("total_value", 0),
+            "cash_pct": account.get("cash_pct", 0),
+            "position_pct": account.get("position_pct", 0),
             "updated_at": str(acc.updated_at) if acc.updated_at else "",
-            "holdings": holding_rows,
+            "holdings": payload.get("holdings") or [],
+            "snapshot": payload.get("snapshot") or {},
+            "price_sync": payload.get("price_sync") or {},
         }
     except Exception as e:
         logger.debug(f"[manual-ai] live account audit failed: {e}")
         return {}
+
+
+def _tracker_state_audit() -> dict:
+    """Snapshot the tracker JSON source of truth for self-contained manual tasks."""
+    try:
+        from app.repositories import position_repo
+
+        open_rows = []
+        for p in position_repo.list_open()[:200]:
+            if not isinstance(p, dict):
+                continue
+            open_rows.append({
+                "id": p.get("id"),
+                "code": p.get("code"),
+                "name": p.get("name"),
+                "entry_date": p.get("entry_date"),
+                "entry_price": p.get("entry_price"),
+                "current_price": p.get("current_price"),
+                "current_price_at": p.get("current_price_at") or p.get("last_updated"),
+                "current_price_source": p.get("current_price_source") or "tracker",
+                "target_price": p.get("target_price"),
+                "stop_loss": p.get("stop_loss"),
+                "position_size": p.get("position_size"),
+                "holding_type": p.get("holding_type"),
+                "horizon": p.get("horizon"),
+                "planned_min_trading_days": p.get("planned_min_trading_days"),
+                "planned_max_trading_days": p.get("planned_max_trading_days"),
+                "review_interval_trading_days": p.get("review_interval_trading_days"),
+                "hard_stop_loss": p.get("hard_stop_loss") or p.get("stop_loss"),
+                "soft_stop_loss": p.get("soft_stop_loss"),
+                "thesis_invalidation": _clip(p.get("thesis_invalidation"), 180),
+                "unrealized_pnl": p.get("unrealized_pnl"),
+                "days_held": p.get("days_held"),
+                "last_updated": p.get("last_updated"),
+                "reason": _clip(p.get("reason"), 180),
+            })
+
+        watchlist_rows = []
+        for w in position_repo.list_watchlist(only_active=True)[:100]:
+            if not isinstance(w, dict):
+                continue
+            watchlist_rows.append({
+                "id": w.get("id"),
+                "code": w.get("code"),
+                "name": w.get("name"),
+                "status": w.get("status"),
+                "ref_price": w.get("ref_price"),
+                "current_price": w.get("current_price") or w.get("last_price"),
+                "current_price_at": w.get("current_price_at") or w.get("last_trigger_check"),
+                "target_price": w.get("target_price"),
+                "stop_loss": w.get("stop_loss"),
+                "position_size": w.get("position_size"),
+                "trigger_condition": _clip(w.get("trigger_condition"), 180),
+                "invalidate_condition": _clip(w.get("invalidate_condition"), 180),
+                "max_active_days": w.get("max_active_days"),
+                "candidate_valid_days": w.get("candidate_valid_days") or w.get("max_active_days"),
+                "holding_type": w.get("holding_type"),
+                "horizon": w.get("horizon"),
+                "planned_min_trading_days": w.get("planned_min_trading_days"),
+                "planned_max_trading_days": w.get("planned_max_trading_days"),
+                "recommend_date": w.get("recommend_date"),
+                "reason": _clip(w.get("reason"), 180),
+            })
+
+        pending_rows = []
+        for s in position_repo.list_pending_sells(only_pending=True)[:100]:
+            if not isinstance(s, dict):
+                continue
+            pending_rows.append({
+                "id": s.get("id"),
+                "position_id": s.get("position_id"),
+                "code": s.get("code"),
+                "name": s.get("name"),
+                "status": s.get("status"),
+                "exit_price": s.get("exit_price"),
+                "current_price": s.get("current_price") or s.get("last_price"),
+                "current_price_at": s.get("current_price_at") or s.get("last_trigger_check"),
+                "urgency": s.get("urgency"),
+                "is_reduce": bool(s.get("is_reduce")),
+                "reduce_to": s.get("reduce_to"),
+                "trigger_condition": _clip(s.get("trigger_condition"), 180),
+                "execute_on_next_quote": bool(s.get("execute_on_next_quote")),
+                "exit_reason_category": s.get("exit_reason_category"),
+                "early_exit_guard": bool(s.get("early_exit_guard")),
+                "required_close_confirmations": s.get("required_close_confirmations"),
+                "exit_guard_confirm_dates": s.get("exit_guard_confirm_dates") or [],
+                "actual_trading_days": s.get("actual_trading_days"),
+                "planned_min_trading_days": s.get("planned_min_trading_days"),
+                "trigger_eval_note": _clip(s.get("trigger_eval_note"), 180),
+                "last_eval": s.get("last_eval") or {},
+                "exit_reason": _clip(s.get("exit_reason"), 180),
+            })
+
+        return {
+            "current_as_of": local_now_iso(),
+            "open_positions": open_rows,
+            "active_watchlist": watchlist_rows,
+            "pending_sells": pending_rows,
+            "counts": {
+                "open": len(open_rows),
+                "active_watchlist": len(watchlist_rows),
+                "pending_sells": len(pending_rows),
+            },
+        }
+    except Exception as e:
+        logger.debug(f"[manual-ai] tracker state audit failed: {e}")
+        return {"open_positions": [], "active_watchlist": [], "pending_sells": [], "counts": {}}
 
 
 def _latest_live_advice_audit(db: Session, run_id: Optional[int]) -> dict:
@@ -285,8 +395,7 @@ def _latest_live_advice_audit(db: Session, run_id: Optional[int]) -> dict:
 
         q = db.query(LiveAdvice)
         if run_id:
-            scoped = q.filter(LiveAdvice.run_id == run_id).order_by(desc(LiveAdvice.id)).first()
-            row = scoped or q.order_by(desc(LiveAdvice.id)).first()
+            row = q.filter(LiveAdvice.run_id == run_id).order_by(desc(LiveAdvice.id)).first()
         else:
             row = q.order_by(desc(LiveAdvice.id)).first()
         if not row:
@@ -346,17 +455,40 @@ def _recent_live_trades_audit(db: Session) -> list[dict]:
         return []
 
 
-def _trigger_candidates_audit(db: Session, run_id: Optional[int]) -> dict:
+def _trigger_candidates_audit(
+    db: Session,
+    run_id: Optional[int],
+    *,
+    include_active_other_runs: bool = True,
+    active_only: bool = False,
+) -> dict:
     try:
         from app.models.live_trading import LiveTriggerCandidate
 
         q = db.query(LiveTriggerCandidate)
+        if active_only:
+            q = q.filter(LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
         if run_id:
-            q = q.filter(
-                (LiveTriggerCandidate.run_id == run_id)
-                | (LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
-            )
-        rows = q.order_by(desc(LiveTriggerCandidate.id)).limit(40).all()
+            if include_active_other_runs:
+                q = q.filter(
+                    (LiveTriggerCandidate.run_id == run_id)
+                    | (LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
+                )
+            else:
+                q = q.filter(LiveTriggerCandidate.run_id == run_id)
+        rows = q.order_by(desc(LiveTriggerCandidate.id)).limit(200 if active_only else 40).all()
+        stale_count = 0
+        if active_only:
+            from app.services.trigger_monitor import is_live_candidate_active
+
+            def is_active(row) -> bool:
+                nonlocal stale_count
+                active = is_live_candidate_active(row)
+                if not active:
+                    stale_count += 1
+                return active
+
+            rows = [row for row in rows if is_active(row)][:40]
         buckets: dict[str, list[dict]] = {"pending": [], "triggered": [], "blocked": [], "archived": [], "other": []}
         warnings: list[str] = []
         for r in rows:
@@ -396,7 +528,9 @@ def _trigger_candidates_audit(db: Session, run_id: Optional[int]) -> dict:
                 )
         for key in list(buckets.keys()):
             buckets[key] = buckets[key][:8]
-        return {"buckets": buckets, "warnings": warnings[:8]}
+        if stale_count:
+            warnings.append(f"已从活跃审计中排除 {stale_count} 条已执行、已过期或已归档的历史候选。")
+        return {"buckets": buckets, "warnings": warnings[:8], "stale_excluded": stale_count}
     except Exception as e:
         logger.debug(f"[manual-ai] trigger candidates audit failed: {e}")
         return {"buckets": {}, "warnings": []}
@@ -450,10 +584,27 @@ def build_manual_state_audit(
     已成交动作、收盘后待刷新候选误读成当前问题。
     """
     run = db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first() if run_id else None
+    audit_anchor_date = run.run_date if run and run.run_date else local_today()
     live_account = _live_account_audit(db)
+    tracker_state = _tracker_state_audit()
     latest_advice = _latest_live_advice_audit(db, run_id)
-    candidates = _trigger_candidates_audit(db, run_id)
+    strict_run_scope = task_type == TASK_PHASE_C
+    candidates = _trigger_candidates_audit(
+        db,
+        run_id,
+        include_active_other_runs=not strict_run_scope,
+    )
+    current_candidates = (
+        _trigger_candidates_audit(db, None, active_only=True)
+        if strict_run_scope else {"buckets": {}, "warnings": []}
+    )
     warnings = list(candidates.get("warnings") or [])
+    if strict_run_scope and current_candidates.get("buckets"):
+        warnings.append(
+            "复盘输入 live_trigger_candidates 仅包含被复盘 run；"
+            "当前仍活跃的其它 run 候选已单独放在 current_active_live_trigger_candidates，"
+            "不要混入当日成败判断。"
+        )
     advice_snapshot = latest_advice.get("account_snapshot") or {}
     if live_account and advice_snapshot:
         advice_cash = _safe_float(advice_snapshot.get("cash_balance"))
@@ -475,7 +626,7 @@ def build_manual_state_audit(
         )
 
     return {
-        "as_of": datetime.now().isoformat(timespec="seconds"),
+        "as_of": local_now_iso(),
         "task_type": task_type,
         "run": {
             "id": run.id if run else run_id,
@@ -483,14 +634,132 @@ def build_manual_state_audit(
             "status": run.status if run else "",
             "trigger": run.trigger if run else "",
         },
-        "previous_retrospect": _latest_retrospect_summary(db),
+        "previous_retrospect": _latest_retrospect_summary(db, as_of_date=audit_anchor_date),
+        "tracker_current": tracker_state,
         "live_account_current": live_account,
         "latest_live_advice": latest_advice,
         "recent_live_trades": _recent_live_trades_audit(db),
         "live_trigger_candidates": candidates.get("buckets") or {},
+        "current_active_live_trigger_candidates": current_candidates.get("buckets") or {},
         "run_recommendation_outcomes": _run_outcomes_audit(db, run_id),
         "warnings": warnings[:12],
     }
+
+
+def _audit_fingerprint(audit: dict) -> str:
+    """Extract stable state facts; ignore volatile timestamps like audit.as_of."""
+    if not isinstance(audit, dict):
+        return ""
+    account = audit.get("live_account_current") or {}
+    tracker = audit.get("tracker_current") or {}
+    latest_advice = audit.get("latest_live_advice") or {}
+    candidate_groups = []
+    for root_key in ("live_trigger_candidates", "current_active_live_trigger_candidates"):
+        groups = audit.get(root_key) or {}
+        if not isinstance(groups, dict):
+            continue
+        for bucket, rows in groups.items():
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                candidate_groups.append((
+                    row.get("id"),
+                    row.get("run_id"),
+                    row.get("code"),
+                    bucket,
+                    row.get("status"),
+                    row.get("last_price"),
+                    row.get("live_trade_id"),
+                    row.get("triggered_at"),
+                    row.get("archived_at"),
+                ))
+    payload = {
+        "cash": account.get("cash_balance"),
+        "total": account.get("total_value"),
+        "holdings": [
+            (
+                h.get("code"),
+                h.get("quantity"),
+                h.get("avg_cost"),
+                h.get("current_price"),
+            )
+            for h in account.get("holdings") or []
+            if isinstance(h, dict)
+        ],
+        "latest_advice": {
+            "id": latest_advice.get("id"),
+            "run_id": latest_advice.get("run_id"),
+            "actions": [
+                (
+                    a.get("action"),
+                    a.get("code"),
+                    a.get("quantity"),
+                    a.get("executed"),
+                    a.get("executed_trade_id"),
+                )
+                for a in latest_advice.get("actions") or []
+                if isinstance(a, dict)
+            ],
+        },
+        "recent_trades": [
+            (t.get("id"), t.get("code"), t.get("action"), t.get("quantity"), t.get("price"))
+            for t in audit.get("recent_live_trades") or []
+            if isinstance(t, dict)
+        ][:8],
+        "tracker": {
+            "open": [
+                (
+                    p.get("id"), p.get("code"), p.get("entry_price"),
+                    p.get("current_price"), p.get("position_size"), p.get("last_updated"),
+                )
+                for p in tracker.get("open_positions") or []
+                if isinstance(p, dict)
+            ],
+            "watchlist": [
+                (w.get("id"), w.get("code"), w.get("status"), w.get("current_price"))
+                for w in tracker.get("active_watchlist") or []
+                if isinstance(w, dict)
+            ],
+            "pending_sells": [
+                (
+                    s.get("id"), s.get("position_id"), s.get("code"), s.get("exit_price"),
+                    s.get("status"), s.get("execute_on_next_quote"),
+                    (s.get("last_eval") or {}).get("action"),
+                )
+                for s in tracker.get("pending_sells") or []
+                if isinstance(s, dict)
+            ],
+        },
+        "candidates": sorted(
+            candidate_groups,
+            key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True, default=str),
+        ),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _ensure_task_audit_fresh_for_apply(db: Session, task: ManualAITask) -> None:
+    """Block applying stale manual output when account/candidate facts changed."""
+    if task.task_type not in {TASK_PIPELINE_DECISION, TASK_LIVE_ADVICE, TASK_PHASE_C}:
+        return
+    input_data = _json_loads(task.input_json, {})
+    if not isinstance(input_data, dict):
+        return
+    old_audit = input_data.get("state_audit")
+    if not isinstance(old_audit, dict) or not old_audit:
+        return
+    fresh_audit = build_manual_state_audit(db, task.run_id, task_type=task.task_type)
+    if _audit_fingerprint(old_audit) == _audit_fingerprint(fresh_audit):
+        return
+
+    input_data["state_audit"] = fresh_audit
+    input_data["state_audit_refreshed_at"] = local_now_iso()
+    task.input_json = _json_dumps(input_data)
+    db.commit()
+    raise ValueError(
+        "任务创建/提交后账户、交易或待触发候选状态已变化；"
+        "系统已刷新 state_audit，请重新核对输入后再提交/应用，避免用旧快照入库。"
+    )
 
 
 def task_to_dict(task: ManualAITask, include_payload: bool = True) -> dict:
@@ -585,7 +854,7 @@ def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     parsed = _parse_output(output)
     task.output_json = _json_dumps(parsed)
     task.status = "submitted"
-    task.submitted_at = datetime.now()
+    task.submitted_at = local_now()
     task.error_msg = None
     db.commit()
     db.refresh(task)
@@ -602,6 +871,17 @@ def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict
     output = _json_loads(task.output_json, None)
     if output is None:
         raise ValueError("output_json 为空或无法解析")
+    _ensure_task_audit_fresh_for_apply(db, task)
+    input_data = _json_loads(task.input_json, {})
+    red_lights = _manual_red_light_issues(task.task_type, output, input_data if isinstance(input_data, dict) else {})
+    if red_lights:
+        task.error_msg = _json_dumps({
+            "red_lights": red_lights,
+            "message": "手动输出触发红灯检查，请修正 JSON 后重新提交。",
+        })
+        db.commit()
+        preview = "；".join(str(x.get("message") or x.get("type")) for x in red_lights[:3])
+        raise ValueError(f"手动输出触发红灯检查：{preview}")
 
     try:
         if task.task_type == TASK_PIPELINE_SCORING:
@@ -617,7 +897,7 @@ def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict
         else:
             raise ValueError(f"未知任务类型: {task.task_type}")
         task.status = "applied"
-        task.applied_at = datetime.now()
+        task.applied_at = local_now()
         task.result_ref = _json_dumps(result)
         task.error_msg = None
         db.commit()
@@ -638,7 +918,7 @@ def _manual_waiting_meta(task: ManualAITask, phase: str, message: str) -> dict:
         "task_type": task.task_type,
         "phase": phase,
         "message": message,
-        "at": datetime.now().isoformat(timespec="seconds"),
+        "at": local_now_iso(),
     }
 
 
@@ -669,7 +949,56 @@ def mark_run_manual_waiting(
     set_current_run_id(None)
 
 
-def build_pipeline_scoring_input(run_id: int, raw_news: list) -> dict:
+def _scoring_task_config(db: Optional[Session]) -> dict:
+    """手动评分任务展示/应用共用的阈值快照，避免 UI 和落库口径漂移。"""
+
+    def _cfg_float(key: str, fallback: float) -> float:
+        if db is None:
+            return fallback
+        try:
+            return float(get_config(db, key) or fallback)
+        except (TypeError, ValueError):
+            return fallback
+
+    high_th = _cfg_float("scoring.high_value_threshold", 8.0)
+    mid_th = _cfg_float("scoring.mid_value_threshold", 6.5)
+    return {
+        "thresholds": {
+            "high_value_threshold": high_th,
+            "mid_value_threshold": mid_th,
+        },
+        "rules": {
+            "high_value": f"score >= {high_th}",
+            "mid_value": f"{mid_th} <= score < {high_th}",
+            "low_value": f"score < {mid_th}",
+        },
+        "weights": {
+            "market_impact": _cfg_float("scoring.market_impact", 0.30),
+            "certainty": _cfg_float("scoring.certainty", 0.25),
+            "timeliness": _cfg_float("scoring.timeliness", 0.20),
+            "actionability": _cfg_float("scoring.actionability", 0.15),
+            "scarcity": _cfg_float("scoring.scarcity", 0.10),
+        },
+        "note": "当前运行配置快照；应用 task 时系统按这里的阈值统计 high_value/mid_value。",
+    }
+
+
+def _scoring_thresholds_from_task(task: ManualAITask, db: Session) -> tuple[float, float]:
+    input_json = _json_loads(task.input_json, {}) or {}
+    cfg = input_json.get("scoring_config") if isinstance(input_json, dict) else {}
+    thresholds = cfg.get("thresholds") if isinstance(cfg, dict) else {}
+    try:
+        high_th = float(thresholds.get("high_value_threshold"))
+    except (AttributeError, TypeError, ValueError):
+        high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+    try:
+        mid_th = float(thresholds.get("mid_value_threshold"))
+    except (AttributeError, TypeError, ValueError):
+        mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    return high_th, mid_th
+
+
+def build_pipeline_scoring_input(run_id: int, raw_news: list, db: Optional[Session] = None) -> dict:
     """给手动新闻打分用的输入。完整 raw_news 已在 StageCache；这里给可读预览。"""
     preview = []
     for idx, item in enumerate(raw_news or []):
@@ -680,15 +1009,152 @@ def build_pipeline_scoring_input(run_id: int, raw_news: list) -> dict:
             "title": item.get("title", ""),
             "content": str(item.get("content") or item.get("brief") or "")[:600],
             "source": item.get("source", ""),
+            "source_type": item.get("source_type", ""),
+            "trust_level": item.get("trust_level", ""),
+            "merged_sources": item.get("merged_sources") or [],
+            "source_count": max(1, _safe_int(item.get("source_count") or 1)),
             "pub_time": str(item.get("pub_time", "")),
             "url": item.get("url", ""),
         })
+    cache = StageCache(_stage_cache_path(run_id))
     return {
         "run_id": run_id,
         "stage_cache_path": _stage_cache_path(run_id),
         "raw_news_count": len(raw_news or []),
+        "news_source_health": cache.get("news_source_health", {}),
+        "scoring_config": _scoring_task_config(db),
         "news": preview,
         "output_schema": get_task_schema(TASK_PIPELINE_SCORING),
+    }
+
+
+def _rebuild_analyzed_news_from_applied_scoring(db: Session, run_id: int) -> list[dict]:
+    """Best-effort recovery when StageCache was lost after manual scoring applied."""
+    scoring_task = (
+        db.query(ManualAITask)
+          .filter(ManualAITask.run_id == run_id,
+                  ManualAITask.task_type == TASK_PIPELINE_SCORING,
+                  ManualAITask.status == "applied")
+          .order_by(desc(ManualAITask.id))
+          .first()
+    )
+    if not scoring_task:
+        return []
+    input_data = _json_loads(scoring_task.input_json, {}) or {}
+    output = _json_loads(scoring_task.output_json, None)
+    items = output.get("items") if isinstance(output, dict) else output
+    if not isinstance(items, list):
+        return []
+    preview = input_data.get("news") if isinstance(input_data, dict) else []
+    if not isinstance(preview, list):
+        preview = []
+
+    rebuilt = []
+    for pos, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index", pos)
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            idx = pos
+        base = dict(preview[idx]) if 0 <= idx < len(preview) and isinstance(preview[idx], dict) else {}
+        merged = {**base, **{k: v for k, v in item.items() if k != "index"}}
+        try:
+            merged["score"] = float(merged.get("score") or 0)
+        except (TypeError, ValueError):
+            merged["score"] = 0.0
+        merged.setdefault("sentiment", "")
+        merged.setdefault("sector", "")
+        merged.setdefault("brief", str(merged.get("content") or merged.get("title") or "")[:120])
+        rebuilt.append(merged)
+    return rebuilt
+
+
+def _decision_news_row(news: dict) -> dict:
+    return {
+        "title": news.get("title", ""),
+        "score": news.get("score", 0),
+        "sentiment": news.get("sentiment", ""),
+        "sector": news.get("sector", ""),
+        "brief": news.get("brief", ""),
+        "operation": news.get("operation", ""),
+        "core_logic": news.get("core_logic", ""),
+        "evidence_level": news.get("evidence_level", ""),
+        "bottleneck_type": news.get("bottleneck_type", ""),
+        "beneficiary_path": news.get("beneficiary_path", ""),
+        "counter_evidence": news.get("counter_evidence", ""),
+        "tradability": news.get("tradability", ""),
+        "source": news.get("source", ""),
+        "source_type": news.get("source_type", ""),
+        "trust_level": news.get("trust_level", ""),
+        "merged_sources": news.get("merged_sources") or [],
+        "source_count": max(1, _safe_int(news.get("source_count") or 1)),
+    }
+
+
+def _select_decision_news(
+    analyzed_news: list[dict],
+    *,
+    high_threshold: float,
+    mid_threshold: float,
+    high_limit: int = 80,
+    mid_limit: int = 30,
+) -> tuple[list[dict], list[dict]]:
+    """分层选新闻；同标题只保留最高分，避免中价值补充变成重复噪声。"""
+    rows = sorted(
+        (n for n in (analyzed_news or []) if isinstance(n, dict)),
+        key=lambda n: _safe_float(n.get("score")),
+        reverse=True,
+    )
+    seen = set()
+    high_news, mid_news = [], []
+    for news in rows:
+        title_key = "".join(ch.lower() for ch in str(news.get("title") or "") if ch.isalnum())
+        if not title_key:
+            title_key = str(news.get("brief") or "").strip().lower()
+        if title_key and title_key in seen:
+            continue
+        score = _safe_float(news.get("score"))
+        if score >= high_threshold and len(high_news) < high_limit:
+            high_news.append(_decision_news_row(news))
+            seen.add(title_key)
+        elif mid_threshold <= score < high_threshold and len(mid_news) < mid_limit:
+            mid_news.append(_decision_news_row(news))
+            seen.add(title_key)
+        if len(high_news) >= high_limit and len(mid_news) >= mid_limit:
+            break
+    return high_news, mid_news
+
+
+def _compact_candidate_factor(factor: dict | None) -> dict:
+    if not factor:
+        return {"data_quality": "missing", "flags": ["factor_missing"]}
+    raw_flags = factor.get("flags_json")
+    if isinstance(raw_flags, str):
+        raw_flags = _json_loads(raw_flags, [])
+    return {
+        "technical_score": factor.get("technical_score"),
+        "money_flow_score": factor.get("money_flow_score"),
+        "valuation_score": factor.get("valuation_score"),
+        "quality_score": factor.get("quality_score"),
+        "composite_score": factor.get("composite_score"),
+        "data_confidence": factor.get("data_confidence"),
+        "rsi_14": factor.get("rsi_14"),
+        "macd_hist": factor.get("macd_hist"),
+        "kdj_k": factor.get("kdj_k"),
+        "kdj_d": factor.get("kdj_d"),
+        "volume_ratio": factor.get("volume_ratio"),
+        "main_net_inflow_pct": factor.get("main_net_inflow_pct"),
+        "roe": factor.get("roe"),
+        "revenue_yoy": factor.get("revenue_yoy"),
+        "net_profit_yoy": factor.get("net_profit_yoy"),
+        "debt_to_asset": factor.get("debt_to_asset"),
+        "technical_as_of": factor.get("technical_as_of"),
+        "money_flow_as_of": factor.get("money_flow_as_of"),
+        "finance_as_of": factor.get("finance_as_of"),
+        "data_quality": factor.get("data_quality") or "partial",
+        "flags": raw_flags if isinstance(raw_flags, list) else [],
     }
 
 
@@ -699,32 +1165,150 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
     macro_data = cache.get("macro_data", {})
     snapshot = cache.get("snapshot", {})
     high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
-    high_news = [
-        {
-            "title": n.get("title", ""),
-            "score": n.get("score", 0),
-            "sentiment": n.get("sentiment", ""),
-            "sector": n.get("sector", ""),
-            "brief": n.get("brief", ""),
-            "operation": n.get("operation", ""),
-            "core_logic": n.get("core_logic", ""),
-            "evidence_level": n.get("evidence_level", ""),
-            "bottleneck_type": n.get("bottleneck_type", ""),
-            "beneficiary_path": n.get("beneficiary_path", ""),
-            "counter_evidence": n.get("counter_evidence", ""),
-            "tradability": n.get("tradability", ""),
-        }
-        for n in analyzed_news
-        if isinstance(n, dict) and float(n.get("score") or 0) >= high_th
+    mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    high_news, mid_news = _select_decision_news(
+        analyzed_news,
+        high_threshold=high_th,
+        mid_threshold=mid_th,
+    )
+
+    from app.repositories import position_repo
+    from app.services.factor_service import build_factor_map, factor_brief
+    from app.utils.legacy_bridge import init_legacy_path
+    from app.utils.trading_dates import market_snapshot_date_for_run, latest_trading_day_on_or_before
+
+    init_legacy_path()
+    from tracker.stock_recommender import StockRecommender
+
+    recommender = StockRecommender()
+    forced_codes = list(dict.fromkeys(
+        [str(p.get("code") or "") for p in position_repo.list_open()]
+        + [str(w.get("code") or "") for w in position_repo.list_watchlist()]
+    ))
+    initial_codes = recommender.select_candidate_codes(
+        snapshot,
+        analyzed_news,
+        forced_codes=forced_codes,
+    )
+    if snapshot and not initial_codes:
+        raise ValueError("全市场快照非空但候选预筛结果为空，请检查排序规则或行情字段")
+
+    run = db.get(AnalysisRun, run_id)
+    cache_date = str(cache.get("market_data_date", "") or "")[:10]
+    try:
+        factor_date = datetime.strptime(cache_date, "%Y-%m-%d").date()
+    except ValueError:
+        factor_date = market_snapshot_date_for_run(run) or latest_trading_day_on_or_before(
+            run.run_date if run and run.run_date else local_today()
+        )
+
+    factor_map = {}
+    factor_error = ""
+    try:
+        factor_map = build_factor_map(
+            db,
+            initial_codes,
+            snapshot=snapshot,
+            target_date=factor_date,
+            allow_remote=False,
+        )
+        if initial_codes:
+            factor_map.update(build_factor_map(
+                db,
+                initial_codes[:25],
+                snapshot=snapshot,
+                target_date=factor_date,
+                allow_remote=True,
+            ))
+    except Exception as e:
+        factor_error = f"{type(e).__name__}: {e}"
+        factor_map = {}
+        logger.warning(f"[manual-ai] 候选因子构建失败，保留无因子候选排序: {factor_error}")
+
+    candidate_snapshot = {code: snapshot[code] for code in initial_codes if code in snapshot}
+    details = recommender.select_candidate_details(
+        candidate_snapshot,
+        analyzed_news,
+        factor_map=factor_map,
+        forced_codes=forced_codes,
+    )
+    if candidate_snapshot and not details:
+        raise ValueError("候选二次排序结果为空，停止创建手动决策任务")
+
+    candidate_pool = []
+    for rank, item in enumerate(details, 1):
+        info = item.get("info") or {}
+        code = item.get("code") or ""
+        candidate_pool.append({
+            "rank": rank,
+            "code": code,
+            "name": info.get("name", ""),
+            "industry": info.get("industry") or info.get("sector") or "",
+            "price": info.get("price"),
+            "change_pct": info.get("change_pct"),
+            "turnover": info.get("turnover"),
+            "mkt_cap_yi": round(_safe_float(item.get("mkt_cap_yi")), 2),
+            "pe": info.get("pe"),
+            "pb": info.get("pb"),
+            "high_52w": info.get("high_52w"),
+            "low_52w": info.get("low_52w"),
+            "candidate_score": round(_safe_float(item.get("score")), 3),
+            "candidate_reasons": item.get("reasons") or [],
+            "valuation_flags": item.get("valuation_flags") or [],
+            "size_bucket": item.get("size_bucket"),
+            "event_bucket": item.get("event_bucket"),
+            "forced": bool(item.get("forced")),
+            "factor_brief": factor_brief(factor_map.get(code)),
+            "factor": _compact_candidate_factor(factor_map.get(code)),
+        })
+
+    pool_size = len(candidate_pool)
+    candidate_pool_health = classify_candidate_data_health({
+        "snapshot_count": len(snapshot or {}),
+        "initial_count": len(initial_codes),
+        "selected_count": pool_size,
+        "industry_covered": sum(1 for row in candidate_pool if row.get("industry")),
+        "valuation_covered": sum(
+            1 for row in candidate_pool if _safe_float(row.get("pe")) != 0 and _safe_float(row.get("pb")) != 0
+        ),
+        "factor_covered": sum(1 for row in candidate_pool if row.get("factor")),
+        "factor_full": sum(
+            1 for row in candidate_pool if (row.get("factor") or {}).get("data_quality") == "full"
+        ),
+    }, error=factor_error)
+    cache.set("candidate_data_health", candidate_pool_health)
+    record_operational_health("candidate_factors", candidate_pool_health, run_id=run_id)
+
+    snapshot_sample = [
+        [item["code"], {
+            "name": item["name"],
+            "price": item["price"],
+            "change_pct": item["change_pct"],
+            "turnover": item["turnover"],
+            "pe": item["pe"],
+            "pb": item["pb"],
+        }]
+        for item in candidate_pool
     ]
     return {
         "run_id": run_id,
         "stage_cache_path": _stage_cache_path(run_id),
         "analyzed_news_count": len(analyzed_news or []),
-        "high_news": high_news[:80],
+        "high_news": high_news,
+        "mid_news": mid_news,
+        "news_selection": {
+            "high_threshold": high_th,
+            "mid_threshold": mid_th,
+            "high_selected": len(high_news),
+            "mid_selected": len(mid_news),
+            "dedupe_rule": "normalized_title_keep_highest_score",
+        },
         "market_data": market_data,
         "macro_data": macro_data,
-        "snapshot_sample": list((snapshot or {}).items())[:80],
+        "candidate_pool": candidate_pool,
+        "candidate_pool_health": candidate_pool_health,
+        "candidate_pool_rule": "全市场轻量排序 -> 入围池本地因子 -> 前25只远端补源 -> 因子二次排序；持仓/待触发强制纳入",
+        "snapshot_sample": snapshot_sample,
         "workflow_guardrails": get_manual_workflow_guardrails(TASK_PIPELINE_DECISION),
         "state_audit": build_manual_state_audit(
             db,
@@ -739,10 +1323,12 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
     """构建手动收盘复盘输入，不调用 AI。"""
     from app.models.analysis import AnalyzedNews
     from app.models.live_trading import LiveAdvice
-    from app.models.position import Position
     from app.models.stock_analysis import Recommendation
 
-    run_date = run_date or date.today()
+    run_date = run_date or local_today()
+    from app.utils.trading_dates import is_trading_day_safe
+    if not is_trading_day_safe(review_date):
+        raise ValueError(f"{review_date} 为非交易日，不创建收盘复盘任务")
     requested_review_date = review_date
     try:
         from app.utils.legacy_bridge import init_legacy_path
@@ -757,16 +1343,12 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
             if _is_td(cand):
                 review_date = cand
                 break
+    is_trigger_non_trading = bool(_is_td is not None and not _is_td(run_date))
 
-    run = (
-        db.query(AnalysisRun)
-          .filter(AnalysisRun.run_date == review_date,
-                  AnalysisRun.status == "completed")
-          .order_by(desc(AnalysisRun.id))
-          .first()
-    )
+    from app.services.phase_c_service import check_review_data_quality, find_review_run, _position_review_items
+
+    run = find_review_run(db, review_date)
     run_id = run.id if run else None
-    from app.services.phase_c_service import check_review_data_quality
 
     data_quality = check_review_data_quality(db, review_date, run_id)
     if not data_quality.get("valid"):
@@ -796,6 +1378,11 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
                 "operation": r.operation,
                 "core_logic": r.core_logic,
                 "risk": r.risk,
+                "source": r.source,
+                "source_type": r.source_type,
+                "trust_level": r.trust_level,
+                "merged_sources": _json_loads(r.merged_sources, []),
+                "source_count": r.source_count or 1,
             }
             for r in rows
         ]
@@ -834,27 +1421,28 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
         for a in advice_rows
     ]
 
-    positions = [
-        {
-            "code": p.code,
-            "name": p.name,
-            "status": p.status,
-            "entry_price": p.entry_price,
-            "current_price": p.current_price,
-            "unrealized_pnl": p.unrealized_pnl,
-            "realized_pnl": p.realized_pnl,
-            "position_size": p.position_size,
-            "sector": p.sector,
-        }
-        for p in db.query(Position).filter(Position.status.in_(["open", "closed"])).limit(200).all()
-    ]
+    positions = []
+    for p in _position_review_items(db, review_date)[:200]:
+        positions.append({
+            "code": p["code"],
+            "name": p["name"],
+            "status_on_review_date": p["status_on_review_date"],
+            "entry_date": p["entry_date"],
+            "exit_date": p["exit_date"],
+            "entry_price": p["entry_price"],
+            "current_price": p["price"],
+            "unrealized_pnl": p["unrealized_pnl"],
+            "position_size": p["position_size"],
+            "sector": p["sector"],
+            "snapshot_missing": p["snapshot_missing"],
+        })
 
     return {
         "run_id": run_id,
         "run_date": str(run_date),
         "review_date": str(review_date),
         "requested_review_date": str(requested_review_date),
-        "mode": "trading_day" if run_date == review_date else "weekend_or_holiday",
+        "mode": "weekend_or_holiday" if is_trigger_non_trading and run_date != review_date else "trading_day",
         "high_news": high_news,
         "recommendations": recommendations,
         "live_advices": live_advices,
@@ -883,6 +1471,34 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
     if not isinstance(items, list):
         raise ValueError("pipeline_scoring 输出必须是 list，或包含 items 的对象")
 
+    indices = []
+    seen_indices = set()
+    duplicate_indices = set()
+    for pos, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"pipeline_scoring 第 {pos + 1} 项不是 object")
+        try:
+            idx = int(item.get("index", pos))
+        except (TypeError, ValueError):
+            raise ValueError(f"pipeline_scoring 第 {pos + 1} 项 index 非法")
+        if idx < 0 or idx >= len(raw_news):
+            raise ValueError(f"pipeline_scoring index 越界: {idx}")
+        if idx in seen_indices:
+            duplicate_indices.add(idx)
+        seen_indices.add(idx)
+        indices.append(idx)
+    duplicates = sorted(duplicate_indices)
+    missing = sorted(set(range(len(raw_news))) - seen_indices)
+    if duplicates or missing or len(items) != len(raw_news):
+        details = []
+        if missing:
+            details.append(f"缺少 {len(missing)} 条（前5个索引: {missing[:5]}）")
+        if duplicates:
+            details.append(f"重复索引: {duplicates[:5]}")
+        raise ValueError(
+            f"pipeline_scoring 必须完整覆盖 {len(raw_news)} 条原始新闻；" + "；".join(details)
+        )
+
     analyzed = []
     for pos, item in enumerate(items):
         if not isinstance(item, dict):
@@ -906,8 +1522,7 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
     if not analyzed:
         raise ValueError("手动评分结果为空")
 
-    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
-    mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    high_th, mid_th = _scoring_thresholds_from_task(task, db)
     high_value = [n for n in analyzed if float(n.get("score") or 0) >= high_th]
     mid_value = [n for n in analyzed if mid_th <= float(n.get("score") or 0) < high_th]
 
@@ -922,7 +1537,7 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
         "high_value": len(high_value),
         "mid_value": len(mid_value),
         "total_news": len(analyzed),
-        "at": datetime.now().isoformat(timespec="seconds"),
+                "at": local_now_iso(),
     })
     db.commit()
     return {
@@ -948,6 +1563,15 @@ def _apply_pipeline_decision(
 
     input_data = _json_loads(task.input_json, {})
     consistency_warnings = _manual_consistency_warnings(db, task, output, input_data)
+    cache = StageCache(_stage_cache_path(task.run_id))
+    if not cache.get("analyzed_news", []):
+        rebuilt = _rebuild_analyzed_news_from_applied_scoring(db, task.run_id)
+        if rebuilt:
+            cache.set("analyzed_news", rebuilt)
+            logger.warning(
+                f"[manual-ai] stage_cache 缺少 analyzed_news，"
+                f"已从已应用评分 task 恢复 {len(rebuilt)} 条"
+            )
     result = apply_manual_pipeline_decision(
         db,
         run_id=task.run_id,
@@ -1093,6 +1717,7 @@ def _manual_consistency_warnings(
         if (code and code in text) or (name and name in text):
             if any(w in text for w in not_done_words):
                 warnings.append({
+                    "severity": "yellow",
                     "type": "executed_action_described_as_pending",
                     "message": (
                         f"{name or code} 的最新实盘动作已标记 executed/trade_id="
@@ -1103,14 +1728,26 @@ def _manual_consistency_warnings(
                 })
 
     missing_price_words = ("缺价", "缺少当前价", "无当前价", "没有当前价", "数据缺失")
+    negated_missing_price = (
+        "不是缺价", "并非缺价", "不因缺价", "不存在缺价",
+        "不是数据缺失", "并非数据缺失", "不属于数据缺失",
+    )
+    text_segments = re.split(r"[。！？；\n]", text)
     pending_candidates = (audit.get("live_trigger_candidates") or {}).get("pending") or []
     for item in pending_candidates:
         if not isinstance(item, dict) or item.get("last_price") is not None:
             continue
         code = str(item.get("code") or "")
         name = str(item.get("name") or "")
-        if ((code and code in text) or (name and name in text)) and any(w in text for w in missing_price_words):
+        relevant_text = " ".join(
+            segment for segment in text_segments
+            if (code and code in segment) or (name and name in segment)
+        )
+        for phrase in negated_missing_price:
+            relevant_text = relevant_text.replace(phrase, "")
+        if relevant_text and any(w in relevant_text for w in missing_price_words):
             warnings.append({
+                "severity": "yellow",
                 "type": "post_close_candidate_marked_missing_price",
                 "message": (
                     f"{name or code} 是 pending 候选且 last_price 为空；如果它是收盘后创建，"
@@ -1126,6 +1763,7 @@ def _manual_consistency_warnings(
     advice_cash = _safe_float(advice_snapshot.get("cash_balance"))
     if current_cash > 0 and advice_cash > 0 and abs(current_cash - advice_cash) > 1:
         warnings.append({
+            "severity": "yellow",
             "type": "account_snapshot_time_mismatch",
             "message": (
                 f"latest live_advice 快照现金 {advice_cash:.2f} 与当前账户现金 "
@@ -1143,6 +1781,161 @@ def _manual_consistency_warnings(
         seen.add(key)
         deduped.append(w)
     return deduped[:12]
+
+
+def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> list[dict]:
+    """Hard guards before applying manual output.
+
+    These checks only block cases that would break execution semantics. Softer
+    consistency issues still go through `_manual_consistency_warnings`.
+    """
+    if not isinstance(output, dict):
+        return []
+
+    issues: list[dict] = []
+    if task_type == TASK_PIPELINE_DECISION:
+        rec_result = output.get("rec_result") or {}
+        buys = rec_result.get("buy_recommendations") or []
+        if not isinstance(buys, list):
+            issues.append({
+                "severity": "red",
+                "type": "buy_recommendations_not_list",
+                "message": "rec_result.buy_recommendations 必须是数组。",
+            })
+            return issues
+
+        required = [
+            "code", "name", "reason", "position_size", "holding_type",
+            "target_price", "stop_loss", "trigger_condition",
+            "invalidate_condition", "max_active_days", "trigger_rule",
+        ]
+        for i, rec in enumerate(buys):
+            if not isinstance(rec, dict):
+                continue
+            candidate_status = str(rec.get("candidate_status") or "accepted").strip()
+            if candidate_status and candidate_status != "accepted":
+                continue
+            code = str(rec.get("code") or "").strip()
+            name = str(rec.get("name") or "").strip()
+            missing = [k for k in required if _is_missing_manual_field(rec.get(k))]
+            if missing:
+                issues.append({
+                    "severity": "red",
+                    "type": "buy_candidate_missing_contract_fields",
+                    "message": f"{name or code or f'第{i + 1}条buy候选'} 缺少关键字段：{', '.join(missing)}。",
+                    "code": code,
+                    "name": name,
+                    "missing": missing,
+                })
+
+            rule = rec.get("trigger_rule")
+            rule_dict = rule if isinstance(rule, dict) else {}
+            rule_type = str(rule_dict.get("trigger_type") or rule_dict.get("type") or "").strip().lower()
+            condition_text = " ".join([
+                str(rec.get("trigger_condition") or ""),
+                rule_type,
+            ])
+            is_pullback = _looks_like_pullback(condition_text)
+            if is_pullback:
+                if str(rule_dict.get("trigger_type") or "").strip().lower() != "pullback":
+                    issues.append({
+                        "severity": "red",
+                        "type": "pullback_candidate_missing_pullback_rule",
+                        "message": f"{name or code} 是回踩/低吸候选，但 trigger_rule.trigger_type 不是 pullback。",
+                        "code": code,
+                        "name": name,
+                    })
+                confirm = (
+                    rule_dict.get("confirm_condition")
+                    or rec.get("confirm_condition")
+                    or rec.get("volume_condition")
+                )
+                if _is_missing_manual_field(confirm):
+                    issues.append({
+                        "severity": "red",
+                        "type": "pullback_candidate_missing_confirmation",
+                        "message": f"{name or code} 是回踩/低吸候选，但缺少确认条件，不能自动触发买入。",
+                        "code": code,
+                        "name": name,
+                    })
+            elif rule_type == "breakout":
+                if _safe_float(rule_dict.get("breakout_price") or rule_dict.get("price")) <= 0:
+                    issues.append({
+                        "severity": "red",
+                        "type": "breakout_candidate_missing_price",
+                        "message": f"{name or code} 是突破候选，但缺少可执行 breakout_price。",
+                        "code": code,
+                        "name": name,
+                    })
+                confirmation = (
+                    _safe_float(rule_dict.get("min_volume_ratio")) > 0
+                    or not _is_missing_manual_field(rule_dict.get("confirm_condition"))
+                    or not _is_missing_manual_field(rec.get("confirm_condition"))
+                    or not _is_missing_manual_field(rec.get("volume_condition"))
+                )
+                if not confirmation:
+                    issues.append({
+                        "severity": "red",
+                        "type": "breakout_candidate_missing_confirmation",
+                        "message": f"{name or code} 是突破候选，但缺少量比或持续站稳确认，不能自动触发买入。",
+                        "code": code,
+                        "name": name,
+                    })
+            elif rule_dict and rule_type not in ("pullback", "breakout"):
+                issues.append({
+                    "severity": "red",
+                    "type": "buy_candidate_unknown_trigger_rule",
+                    "message": f"{name or code} 的 trigger_rule 无法识别，不能自动触发买入。",
+                    "code": code,
+                    "name": name,
+                })
+
+    elif task_type == TASK_LIVE_ADVICE:
+        actions = output.get("actions") or []
+        if not isinstance(actions, list):
+            issues.append({
+                "severity": "red",
+                "type": "live_actions_not_list",
+                "message": "live_advice.actions 必须是数组。",
+            })
+            return issues
+        forbidden_price_fields = ("price", "entry_price", "exit_price", "executed_price")
+        for i, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            bad_fields = [k for k in forbidden_price_fields if k in action and not _is_missing_manual_field(action.get(k))]
+            if bad_fields:
+                code = str(action.get("code") or "").strip()
+                name = str(action.get("name") or "").strip()
+                issues.append({
+                    "severity": "red",
+                    "type": "live_action_contains_price",
+                    "message": (
+                        f"{name or code or f'第{i + 1}条实盘动作'} 输出了价格字段 {', '.join(bad_fields)}；"
+                        "实盘成交价必须由系统 snapshot 校验并填充。"
+                    ),
+                    "code": code,
+                    "name": name,
+                    "fields": bad_fields,
+                })
+    return issues[:12]
+
+
+def _is_missing_manual_field(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple, dict)):
+        return len(value) == 0
+    if isinstance(value, (int, float)):
+        return float(value) == 0.0
+    return False
+
+
+def _looks_like_pullback(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(word in lowered for word in ("回踩", "低吸", "均线附近", "支撑位", "pullback"))
 
 
 def _apply_phase_c(
@@ -1164,8 +1957,8 @@ def _apply_phase_c(
     )
 
     input_data = _json_loads(task.input_json, {})
-    review_date = input_data.get("review_date") or output.get("review_date") or str(date.today())
-    run_date = input_data.get("run_date") or output.get("run_date") or str(date.today())
+    review_date = input_data.get("review_date") or output.get("review_date") or str(local_today())
+    run_date = input_data.get("run_date") or output.get("run_date") or str(local_today())
     review_dt = datetime.strptime(str(review_date), "%Y-%m-%d").date()
     run_dt = datetime.strptime(str(run_date), "%Y-%m-%d").date()
     mode = output.get("mode") or input_data.get("mode") or "trading_day"
@@ -1311,6 +2104,7 @@ def get_task_schema(task_type: str) -> dict:
                     "operation": "关注回踩机会",
                     "evidence_level": "S2",
                     "bottleneck_type": "订单验证",
+                    "beneficiary_path": "订单增长 -> 产能利用率提升 -> 利润改善",
                     "counter_evidence": "成交额萎缩或核心标的跌破触发位",
                 }],
                 "review_result": {
@@ -1324,10 +2118,19 @@ def get_task_schema(task_type: str) -> dict:
                     "reduce_recommendations": [{
                         "code": "000003",
                         "name": "示例减仓",
-                        "reduce_to": "剩余3%",
+                        "reduce_to": "剩余0.5%",
                         "reduce_reason": "thesis 削弱或价格触发风控",
+                        "trigger_condition": "现价低于或跌破10.80元",
+                        "execute_on_next_quote": False,
                     }],
-                    "sell_recommendations": [],
+                    "sell_recommendations": [{
+                        "code": "000002",
+                        "name": "示例清仓",
+                        "urgency": "high",
+                        "exit_reason": "thesis 已证伪，下一有效行情退出",
+                        "trigger_condition": "下一有效行情立即退出",
+                        "execute_on_next_quote": True,
+                    }],
                 },
                 "rec_result": {
                     "candidate_reviews": [

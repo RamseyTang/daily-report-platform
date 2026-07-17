@@ -14,8 +14,11 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlalchemy.orm import Session
 
 from app.models.factor import StockFactor
+from app.models.kline import StockKline
 from app.models.snapshot import StockSnapshot
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.time_utils import local_today
+from app.utils.trading_dates import latest_trading_day_on_or_before
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,7 @@ def build_factor_map(
     allow_remote=True 时允许尝试 AData/AkShare 补个股资金流、财务和历史 K 线，
     适合持仓/实盘/个股分析这类少量标的。
     """
-    target_date = target_date or date.today()
+    target_date = target_date or local_today()
     snapshot = snapshot or {}
 
     unique_codes = []
@@ -73,7 +76,9 @@ def factor_brief(factor: Optional[dict]) -> str:
     flags = _factor_flags(factor)
     bits = []
     if factor.get("technical_score") is not None:
-        prefix = "技近" if "technical_close_only" in flags else "技"
+        prefix = "技旧" if "technical_stale" in flags else (
+            "技近" if flags & {"technical_close_only", "technical_close_tail"} else "技"
+        )
         bits.append(f"{prefix}{factor['technical_score']:.0f}")
     if factor.get("rsi_14") is not None:
         bits.append(f"RSI{factor['rsi_14']:.0f}")
@@ -89,6 +94,9 @@ def factor_brief(factor: Optional[dict]) -> str:
         bits.append(f"质{factor['quality_score']:.0f}")
     if factor.get("composite_score") is not None:
         bits.append(f"综{factor['composite_score']:.0f}")
+    confidence = factor.get("data_confidence")
+    if confidence is not None and confidence < 80:
+        bits.append(f"信{confidence:.0f}")
     return "/".join(bits) if bits else "因子缺"
 
 
@@ -122,30 +130,58 @@ def _get_or_build_factor(
     )
     snap = snapshot.get(code, {}) if snapshot else {}
     should_enrich_sparse = allow_remote and existing and existing.data_quality != "full"
-    if existing and not force and not should_enrich_sparse and not _snapshot_newer_than_factor(snap, existing):
+    local_history_stale = bool(
+        existing
+        and "ohlc_local" in str(existing.source or "")
+        and "ohlc_local_close_tail" not in str(existing.source or "")
+        and "ohlc_local_stale" not in str(existing.source or "")
+        and _latest_local_kline_date(db, code, target_date) != target_date
+    )
+    if (
+        existing
+        and not force
+        and not should_enrich_sparse
+        and not local_history_stale
+        and not _snapshot_newer_than_factor(snap, existing)
+    ):
         return _row_to_dict(existing)
 
     base = _base_from_snapshot_or_db(db, code, snap, target_date)
     if not base:
         return _row_to_dict(existing) if existing else None
 
-    history = _history_from_db(db, code, limit=90)
-    history_source = "close_only"
-    if len(history) < 35 and allow_remote:
+    history, history_source = _history_from_db(db, code, target_date=target_date, limit=90)
+    history_needs_refresh = (
+        len(history) < 35
+        or history_source in {"ohlc_local_stale", "ohlc_local_close_tail"}
+    )
+    if history_needs_refresh and allow_remote:
         remote_hist = _history_from_legacy(code, days=120)
-        if len(remote_hist) > len(history):
+        remote_latest = _history_latest_date(remote_hist)
+        local_latest = _history_latest_date(history)
+        if (
+            len(remote_hist) >= 35
+            and remote_latest
+            and (remote_latest >= target_date or not local_latest or remote_latest > local_latest)
+        ):
             history = remote_hist
-            history_source = "ohlc_remote"
+            history_source = "ohlc_remote" if remote_latest >= target_date else "ohlc_remote_stale"
 
     technical = _compute_technical(history, source=history_source)
-    money = _fetch_money_flow(code) if allow_remote else {}
-    finance = _fetch_finance_quality(code) if allow_remote else {}
+    latest_market_date = latest_trading_day_on_or_before(local_today())
+    allow_current_remote = allow_remote and target_date >= latest_market_date
+    money = _fetch_money_flow(code) if allow_current_remote else {}
+    finance = _fetch_finance_quality(code) if allow_current_remote else {}
 
     flags = []
     if len(history) < 35:
         flags.append("history_short")
     if technical.get("technical_source") == "close_only":
         flags.append("technical_close_only")
+    if technical.get("technical_source") == "ohlc_local_close_tail":
+        flags.append("technical_close_tail")
+    if str(technical.get("technical_source") or "").endswith("_stale"):
+        flags.append("technical_stale")
     if not money:
         flags.append("money_flow_missing")
     if not finance:
@@ -153,13 +189,16 @@ def _get_or_build_factor(
     if base.get("pe") in (None, 0) or base.get("pb") in (None, 0):
         flags.append("valuation_partial")
 
-    scores = _score_all(base, technical, money, finance)
+    scores = _score_all(base, technical, money, finance, flags)
     payload = {
         **base,
         **technical,
         **money,
         **finance,
         **scores,
+        "technical_as_of": _history_latest_date(history),
+        "money_flow_as_of": money.get("money_flow_as_of"),
+        "finance_as_of": finance.get("finance_as_of"),
         "source": _join_sources(base, technical, money, finance),
         "data_quality": _quality_label(flags),
         "flags_json": json.dumps(flags, ensure_ascii=False),
@@ -216,10 +255,68 @@ def _base_from_snapshot_or_db(db: Session, code: str, snap: dict, target_date: d
     }
 
 
-def _history_from_db(db: Session, code: str, limit: int = 90) -> List[dict]:
+def _history_from_db(
+    db: Session,
+    code: str,
+    *,
+    target_date: date,
+    limit: int = 90,
+) -> tuple[List[dict], str]:
+    kline_rows = (
+        db.query(StockKline)
+          .filter(StockKline.code == code, StockKline.date <= target_date)
+          .order_by(StockKline.date.desc())
+          .limit(limit)
+          .all()
+    )
+    kline_out = []
+    for row in reversed(kline_rows):
+        close = _f(row.close)
+        if close <= 0:
+            continue
+        kline_out.append({
+            "date": str(row.date),
+            "open": _f(row.open, close),
+            "high": _f(row.high, close),
+            "low": _f(row.low, close),
+            "close": close,
+            "volume": _f(row.volume),
+            "change_pct": _f(row.change_pct),
+        })
+    if len(kline_out) >= 5:
+        latest_kline = _history_latest_date(kline_out)
+        if latest_kline and latest_kline < target_date:
+            tail_rows = (
+                db.query(StockSnapshot)
+                  .filter(
+                      StockSnapshot.code == code,
+                      StockSnapshot.date > latest_kline,
+                      StockSnapshot.date <= target_date,
+                  )
+                  .order_by(StockSnapshot.date.asc())
+                  .all()
+            )
+            for row in tail_rows:
+                price = _f(row.price)
+                if price <= 0:
+                    continue
+                kline_out.append({
+                    "date": str(row.date),
+                    "open": price,
+                    "close": price,
+                    "high": price,
+                    "low": price,
+                    "volume": _f(row.volume),
+                    "change_pct": _f(row.change_pct),
+                })
+            merged_latest = _history_latest_date(kline_out)
+            source = "ohlc_local_close_tail" if merged_latest == target_date else "ohlc_local_stale"
+            return kline_out[-limit:], source
+        return kline_out, "ohlc_local"
+
     rows = (
         db.query(StockSnapshot)
-          .filter(StockSnapshot.code == code)
+          .filter(StockSnapshot.code == code, StockSnapshot.date <= target_date)
           .order_by(StockSnapshot.date.desc())
           .limit(limit)
           .all()
@@ -231,13 +328,37 @@ def _history_from_db(db: Session, code: str, limit: int = 90) -> List[dict]:
             continue
         out.append({
             "date": str(row.date),
+            "open": price,
             "close": price,
             "high": price,
             "low": price,
             "volume": _f(row.volume),
             "change_pct": _f(row.change_pct),
         })
-    return out
+    return out, "close_only"
+
+
+def _latest_local_kline_date(db: Session, code: str, target_date: date) -> Optional[date]:
+    row = (
+        db.query(StockKline.date)
+          .filter(StockKline.code == code, StockKline.date <= target_date)
+          .order_by(StockKline.date.desc())
+          .first()
+    )
+    return row[0] if row else None
+
+
+def _history_latest_date(history: List[dict]) -> Optional[date]:
+    latest = None
+    for row in history or []:
+        raw = row.get("date")
+        try:
+            parsed = raw if isinstance(raw, date) else date.fromisoformat(str(raw)[:10])
+        except (TypeError, ValueError):
+            continue
+        if latest is None or parsed > latest:
+            latest = parsed
+    return latest
 
 
 def _history_from_legacy(code: str, days: int = 120) -> List[dict]:
@@ -263,9 +384,10 @@ def _compute_technical(history: List[dict], source: str = "history") -> dict:
     ma20 = _mean(closes[-20:]) if len(closes) >= 20 else None
     macd, macd_signal, macd_hist = _macd(closes) if len(closes) >= 35 else (None, None, None)
     rsi_14 = _rsi(closes, 14) if len(closes) >= 15 else None
+    kdj_eligible = source not in {"close_only", "ohlc_local_close_tail"}
     k, d, j = (
         _kdj(highs, lows, closes)
-        if source != "close_only" and len(closes) >= 9 and max(highs[-9:]) > min(lows[-9:])
+        if kdj_eligible and len(closes) >= 9 and max(highs[-9:]) > min(lows[-9:])
         else (None, None, None)
     )
     volume_ratio = None
@@ -348,7 +470,7 @@ def _adata_enabled() -> bool:
 def _parse_money_flow_df(df: Any) -> dict:
     if df is None or getattr(df, "empty", True):
         return {}
-    row = df.iloc[-1]
+    row = _latest_row(df, ["日期", "date", "trade_date", "交易日期"])
     amount = _pick(row, [
         "主力净流入", "主力净流入-净额", "主力净额", "main_net_inflow",
         "主力净流入净额", "主力净流入额",
@@ -360,41 +482,49 @@ def _parse_money_flow_df(df: Any) -> dict:
     parsed = {
         "main_net_inflow": _round(amount),
         "main_net_inflow_pct": _round(pct),
+        "money_flow_as_of": _row_date(row, ["日期", "date", "trade_date", "交易日期"]) or local_today(),
     }
-    return parsed if any(v is not None for v in parsed.values()) else {}
+    return parsed if any(parsed.get(k) is not None for k in ("main_net_inflow", "main_net_inflow_pct")) else {}
 
 
 def _parse_finance_df(df: Any) -> dict:
     if df is None or getattr(df, "empty", True):
         return {}
-    row = df.iloc[-1]
+    row = _latest_row(df, ["日期", "报告期", "report_date", "date"])
     parsed = {
         "roe": _round(_pick(row, ["净资产收益率", "ROE", "roe", "加权净资产收益率"])),
         "gross_margin": _round(_pick(row, ["销售毛利率", "毛利率", "gross_margin"])),
         "revenue_yoy": _round(_pick(row, ["营业收入同比增长率", "营收同比", "revenue_yoy"])),
         "net_profit_yoy": _round(_pick(row, ["净利润同比增长率", "净利同比", "net_profit_yoy"])),
         "debt_to_asset": _round(_pick(row, ["资产负债率", "debt_to_asset"])),
+        "finance_as_of": _row_date(row, ["日期", "报告期", "report_date", "date"]) or local_today(),
     }
-    return parsed if any(v is not None for v in parsed.values()) else {}
+    metric_keys = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset")
+    return parsed if any(parsed.get(k) is not None for k in metric_keys) else {}
 
 
-def _score_all(base: dict, tech: dict, money: dict, finance: dict) -> dict:
+def _score_all(base: dict, tech: dict, money: dict, finance: dict, flags: List[str]) -> dict:
     technical_score = _score_technical(base, tech)
     money_score = _score_money(money)
     valuation_score = _score_valuation(base)
     quality_score = _score_quality(finance)
-    composite = (
+    raw_composite = (
         technical_score * 0.35
         + valuation_score * 0.25
         + money_score * 0.20
         + quality_score * 0.20
     )
+    confidence = _data_confidence(flags)
+    # 缺资金流/财务/真实 OHLC 时，不能让“缺数据的中性50分”看起来和完整数据等价。
+    # 折扣温和处理：不因外源失败阻断流程，但会降低候选优先级和 AI 信任度。
+    composite = raw_composite - (100.0 - confidence) * 0.18
     return {
         "technical_score": round(technical_score, 1),
         "money_flow_score": round(money_score, 1),
         "valuation_score": round(valuation_score, 1),
         "quality_score": round(quality_score, 1),
-        "composite_score": round(composite, 1),
+        "composite_score": round(_clamp(composite), 1),
+        "data_confidence": round(confidence, 1),
     }
 
 
@@ -542,10 +672,19 @@ def _row_to_dict(row: StockFactor) -> dict:
         "main_net_inflow", "main_net_inflow_pct", "roe", "gross_margin",
         "revenue_yoy", "net_profit_yoy", "debt_to_asset", "technical_score",
         "money_flow_score", "valuation_score", "quality_score", "composite_score",
-        "source", "data_quality", "flags_json",
+        "data_confidence", "source", "technical_as_of", "money_flow_as_of",
+        "finance_as_of", "data_quality", "flags_json",
     ]
     out = {k: getattr(row, k, None) for k in keys}
     out["date"] = str(out["date"]) if out.get("date") else ""
+    for key in ("technical_as_of", "money_flow_as_of", "finance_as_of"):
+        out[key] = str(out[key]) if out.get(key) else ""
+    flags = _factor_flags(out)
+    expected_confidence = _data_confidence(list(flags))
+    if flags and (out.get("data_confidence") is None or float(out.get("data_confidence") or 0) >= 99.999):
+        # v10 旧行默认 100，但 flags_json 已经记录缺失原因；读取时也要纠偏，
+        # 防止迁移未跑或历史库未回填时把 sparse 因子当作高可信数据。
+        out["data_confidence"] = round(expected_confidence, 1)
     return out
 
 
@@ -559,6 +698,37 @@ def _pick(row: Any, names: List[str]) -> Optional[float]:
     return None
 
 
+def _row_date(row: Any, names: List[str]) -> Optional[date]:
+    for name in names:
+        try:
+            value = row.get(name) if name in row else None
+        except Exception:
+            value = None
+        if value in (None, "", "--", "-"):
+            continue
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            continue
+    return None
+
+
+def _latest_row(df: Any, date_columns: List[str]):
+    """Pick the newest dated row; providers disagree on ascending/descending order."""
+    best_row = df.iloc[-1]
+    best_date = _row_date(best_row, date_columns)
+    for i in range(len(df)):
+        row = df.iloc[i]
+        row_date = _row_date(row, date_columns)
+        if row_date and (best_date is None or row_date > best_date):
+            best_row, best_date = row, row_date
+    return best_row
+
+
 def _join_sources(*parts: dict) -> str:
     sources = []
     for p in parts:
@@ -569,11 +739,28 @@ def _join_sources(*parts: dict) -> str:
 
 
 def _quality_label(flags: List[str]) -> str:
-    if not flags:
+    confidence = _data_confidence(flags)
+    if confidence >= 90:
         return "full"
-    if len(flags) <= 2:
+    if confidence >= 70:
         return "partial"
     return "sparse"
+
+
+def _data_confidence(flags: List[str]) -> float:
+    penalties = {
+        "history_short": 18.0,
+        "technical_close_only": 16.0,
+        "technical_close_tail": 10.0,
+        "technical_stale": 24.0,
+        "money_flow_missing": 14.0,
+        "finance_missing": 16.0,
+        "valuation_partial": 10.0,
+    }
+    score = 100.0
+    for flag in flags or []:
+        score -= penalties.get(str(flag), 6.0)
+    return _clamp(score, lo=35.0, hi=100.0)
 
 
 def _f(v: Any, default: float = 0.0) -> float:

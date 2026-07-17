@@ -22,19 +22,91 @@ from datetime import date, datetime, timedelta
 from typing import Optional, Dict, List
 
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, or_
 
 from app.database import SessionLocal
 from app.models.daily_retrospect import DailyRetrospect
 from app.models.recommendation_outcome import RecommendationOutcome
+from app.models.post_exit_outcome import PostExitOutcome
 from app.models.stock_analysis import Recommendation
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.analysis import AnalyzedNews, AnalysisRun
 from app.models.position import Position
-from app.models.live_trading import LiveAdvice, LiveHolding
+from app.models.live_trading import LiveAdvice
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.time_utils import local_now, local_today
+from app.utils.trading_dates import market_snapshot_date_for_run
 
 logger = logging.getLogger(__name__)
+
+
+def positions_as_of(db: Session, target_date: date) -> list[Position]:
+    """Return tracker positions that existed on *target_date*.
+
+    Current `positions.status` is useful for the live board, but Phase C reviews
+    historical trading days. A position opened after target_date or closed before
+    target_date must not affect that day's retrospective.
+    """
+    rows = (
+        db.query(Position)
+          .filter(Position.entry_date.isnot(None))
+          .filter(Position.entry_date <= target_date)
+          .filter((Position.exit_date.is_(None)) | (Position.exit_date >= target_date))
+          .all()
+    )
+    return rows
+
+
+def find_review_run(db: Session, review_date: date) -> Optional[AnalysisRun]:
+    """Pick the latest completed run whose market data belongs to *review_date*.
+
+    ponytail: keep one selector here so phase_c/manual paths stop re-implementing
+    weekend/holiday lookup differently.
+    """
+    return (
+        db.query(AnalysisRun)
+          .filter(AnalysisRun.status == "completed")
+          .filter(or_(
+              AnalysisRun.market_snapshot_date == review_date,
+              AnalysisRun.run_date == review_date,
+          ))
+          .order_by(desc(AnalysisRun.id))
+          .first()
+    )
+
+
+def _position_review_items(db: Session, target_date: date) -> list[dict]:
+    snap_today = {
+        s.code: (
+            float(s.price) if s.price is not None else None,
+            float(s.change_pct) if s.change_pct is not None else None,
+        )
+        for s in db.query(StockSnapshot).filter(StockSnapshot.date == target_date).all()
+    }
+    items = []
+    for p in positions_as_of(db, target_date):
+        price, chg = snap_today.get(p.code, (None, None))
+        pnl = None
+        if price is not None and p.entry_price:
+            try:
+                pnl = round((float(price) - float(p.entry_price)) / float(p.entry_price) * 100.0, 2)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pnl = None
+        items.append({
+            "code": p.code,
+            "name": p.name,
+            "price": price,
+            "today_chg": chg,
+            "unrealized_pnl": pnl,
+            "sector": p.sector or "",
+            "entry_date": str(p.entry_date) if p.entry_date else "",
+            "exit_date": str(p.exit_date) if p.exit_date else "",
+            "entry_price": p.entry_price,
+            "position_size": p.position_size,
+            "status_on_review_date": "closed_on_review_date" if p.exit_date == target_date else "open_on_review_date",
+            "snapshot_missing": chg is None,
+        })
+    return items
 
 # ──────────────────────────────────────────────────────────
 # Prompt 模板（拆分为 SYSTEM 静态 + USER 动态，命中 prompt cache）
@@ -187,6 +259,9 @@ USER_RETROSPECT_TRACKING = """【时间信号】
 【{review_date} 持仓追踪 / 每日推荐复盘材料】（tracker 的 hold/reduce/sell/buy 结论与收盘验证）
 {rec_text}
 
+【{review_date} 卖后复盘材料】（仅 tracker closed；用于复核止损线/卖点，不代表实盘账户）
+{post_exit_text}
+
 【当前持仓在 {review_date} 的表现】
 {position_text}
 """
@@ -225,6 +300,9 @@ USER_RETROSPECT_LIVE = """【时间信号】
 
 【{review_date} 实盘运营复盘材料】（仅 LiveAdvice.actions / strategy_notes / 连续性）
 {advice_text}
+
+【{review_date} 卖后复盘材料】（仅 live_trade；用于复核实盘卖出时点）
+{post_exit_text}
 """
 
 SYSTEM_RETROSPECT_INTEGRATION = """你是 A 股复盘协调员。只输出「持仓追踪 → 实盘运营」的联动思考。
@@ -497,7 +575,7 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
             issues.append(f"{review_date} 关联的 pipeline run_id={run_id} 不存在")
         elif run.status != "completed":
             issues.append(f"{review_date} 关联的 pipeline run_id={run_id} 状态不是 completed")
-        elif run.run_date and run.run_date != review_date:
+        elif market_snapshot_date_for_run(run) != review_date:
             issues.append(f"{review_date} 关联的 pipeline run 日期为 {run.run_date}，与复盘日期不一致")
     else:
         issues.append(f"{review_date} 没有已完成的 pipeline run，无法复盘持仓追踪/实盘运营")
@@ -510,10 +588,7 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
     if snapshot_count <= 0:
         issues.append(f"{review_date} 没有个股行情快照，持仓当日涨跌会被误判为 0.00%")
 
-    open_codes = [
-        p.code for p in db.query(Position.code).filter(Position.status == "open").all()
-        if p.code
-    ]
+    open_codes = [p.code for p in positions_as_of(db, review_date) if p.code]
     covered_positions = 0
     missing_position_codes: list[str] = []
     if snapshot_count > 0 and open_codes:
@@ -817,7 +892,7 @@ def _build_sector_text(db: Session, today: date, run_id: int, high_threshold: fl
         if s.change_pct is not None
     }
     sector_actual: Dict[str, List[float]] = {}
-    for p in db.query(Position).filter(Position.status == "open").all():
+    for p in positions_as_of(db, today):
         sec = (p.sector or "").strip()
         chg = snap_today.get(p.code)
         if sec and chg is not None:
@@ -982,25 +1057,10 @@ def _build_advice_text(db: Session, today: date, run_id: int) -> tuple[str, dict
     except Exception:
         actions = []
 
-    live_holdings = (
-        db.query(LiveHolding)
-          .filter(LiveHolding.account_id == advice.account_id,
-                  LiveHolding.quantity > 0)
-          .order_by(LiveHolding.code.asc())
-          .all()
-    )
-
     lines = [
         f"建议 id={advice.id} source={advice.source or 'unknown'} run_id={advice.run_id or '—'}",
         f"早盘结论: {advice.summary or ''}",
     ]
-    if live_holdings:
-        lines.append("实盘当前持仓（唯一允许评价的持仓范围）:")
-        for h in live_holdings:
-            lines.append(
-                f"- {h.name}({h.code}) 持{h.quantity}股 成本{h.avg_cost:.2f} "
-                f"现价{(h.current_price or 0):.2f}"
-            )
     filtered_notes = _filter_live_strategy_notes(advice.strategy_notes or "")
     if filtered_notes:
         lines.append(f"实盘策略思路（已过滤 tracker/候选池引用）: {filtered_notes}")
@@ -1031,36 +1091,84 @@ def _build_advice_text(db: Session, today: date, run_id: int) -> tuple[str, dict
     }
 
 
-def _build_position_text(db: Session, today: date) -> tuple[str, list]:
-    """当前持仓今日表现"""
-    positions = db.query(Position).filter(Position.status == "open").all()
-    if not positions:
-        return "（无持仓）", []
+def _build_post_exit_text(db: Session, today: date, *, source: str, days: int = 30) -> tuple[str, dict]:
+    """卖后复盘摘要，按来源隔离，避免 tracker/live 账户口径串区。"""
+    cutoff = today - timedelta(days=days)
+    source_filter = (
+        PostExitOutcome.source.in_(["tracker_closed", "tracker_reduce"])
+        if source == "tracker_closed" else PostExitOutcome.source == source
+    )
+    rows = (
+        db.query(PostExitOutcome)
+          .filter(source_filter)
+          .filter(PostExitOutcome.exit_date >= cutoff)
+          .filter(PostExitOutcome.exit_date <= today)
+          .order_by(desc(PostExitOutcome.exit_date), desc(PostExitOutcome.id))
+          .limit(12)
+          .all()
+    )
+    if not rows:
+        label = "持仓追踪" if source == "tracker_closed" else "实盘运营"
+        return f"（近 {days} 天暂无{label}卖后复盘记录）", {
+            "source": source,
+            "total": 0,
+            "by_verdict": {},
+        }
 
-    snap_today = {
-        s.code: (
-            float(s.price) if s.price is not None else None,
-            float(s.change_pct) if s.change_pct is not None else None,
+    by_verdict: dict[str, int] = {}
+    lines = [f"- source={source}，近 {days} 天展示最近 {len(rows)} 条卖后复盘"]
+    items = []
+    for r in rows:
+        verdict = r.verdict or "pending_data"
+        by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
+        gain_s = f"{r.post_exit_max_gain_pct:+.2f}%" if r.post_exit_max_gain_pct is not None else "待回填"
+        loss_s = f"{r.post_exit_max_loss_pct:+.2f}%" if r.post_exit_max_loss_pct is not None else "待回填"
+        target_s = f"{r.target_price:.2f}" if r.target_price else "—"
+        stop_s = f"{r.stop_loss:.2f}" if r.stop_loss else "—"
+        lines.append(
+            f"  - {r.name}({r.code}) {r.exit_date} {r.exit_type or 'sell'} "
+            f"@{r.exit_price:.2f}：卖后最高 {gain_s} / 最低 {loss_s}；"
+            f"目标 {target_s} 止损 {stop_s}；结论 {verdict}；{(r.verdict_reason or r.exit_reason or '')[:70]}"
         )
-        for s in db.query(StockSnapshot).filter(StockSnapshot.date == today).all()
+        items.append({
+            "code": r.code,
+            "name": r.name,
+            "exit_date": str(r.exit_date) if r.exit_date else "",
+            "exit_price": r.exit_price,
+            "exit_type": r.exit_type,
+            "target_price": r.target_price,
+            "stop_loss": r.stop_loss,
+            "max_gain": r.post_exit_max_gain_pct,
+            "max_loss": r.post_exit_max_loss_pct,
+            "verdict": verdict,
+            "verdict_reason": r.verdict_reason or "",
+        })
+    return "\n".join(lines), {
+        "source": source,
+        "total": len(rows),
+        "by_verdict": by_verdict,
+        "items": items,
     }
 
-    items = []
+
+def _build_position_text(db: Session, today: date) -> tuple[str, list]:
+    """当前持仓今日表现"""
+    items = _position_review_items(db, today)
+    if not items:
+        return "（无持仓）", []
     lines = []
-    for p in sorted(positions, key=lambda x: -(x.unrealized_pnl or 0)):
-        cur, chg = snap_today.get(p.code, (None, None))
-        items.append({
-            "code":   p.code,
-            "name":   p.name,
-            "today_chg": chg,
-            "unrealized_pnl": p.unrealized_pnl,
-            "sector": p.sector or "",
-            "snapshot_missing": chg is None,
-        })
+    for p in sorted(
+        items,
+        key=lambda x: x.get("unrealized_pnl") if x.get("unrealized_pnl") is not None else -999999,
+        reverse=True,
+    ):
+        chg = p.get("today_chg")
+        pnl = p.get("unrealized_pnl")
         chg_s = f"{chg:+.2f}%" if chg is not None else "行情缺失"
+        pnl_s = f"{pnl:+.2f}%" if pnl is not None else "累计浮动缺失"
         lines.append(
-            f"- {p.name}({p.code}) [{p.sector or '未分类'}]: "
-            f"今日 {chg_s} | 累计浮动 {p.unrealized_pnl or 0:+.2f}%"
+            f"- {p['name']}({p['code']}) [{p.get('sector') or '未分类'}]: "
+            f"今日 {chg_s} | 累计浮动 {pnl_s}"
         )
     return "\n".join(lines), items
 
@@ -1129,9 +1237,12 @@ def run_for_date(
         db = SessionLocal()
         own_db = True
 
-    run_date = target_date or date.today()
+    run_date = target_date or local_today()
 
     try:
+        from app.utils.trading_dates import is_trading_day_safe
+        if not is_trading_day_safe(run_date):
+            raise ValueError(f"{run_date} 为非交易日，不生成收盘复盘")
         # ── 交易日判断 + 自动回退 ──
         # 非交易日（周末/节假日）跑复盘时，市场没开盘 → 没有当日 StockSnapshot/收盘数据。
         # 此时把 review_date 自动回退到最近一个交易日（日历上往前找，最多 10 天保护）。
@@ -1164,13 +1275,7 @@ def run_for_date(
             )
 
         # 找复盘日期对应的 pipeline run（用 review_date，不是 run_date）
-        run = (
-            db.query(AnalysisRun)
-              .filter(AnalysisRun.run_date == review_date,
-                      AnalysisRun.status == "completed")
-              .order_by(desc(AnalysisRun.id))
-              .first()
-        )
+        run = find_review_run(db, review_date)
         run_id = run.id if run else None
 
         # 数据完整性闸门：Phase C 只能复盘已经跑完 pipeline 且有当日行情快照的交易日。
@@ -1183,6 +1288,11 @@ def run_for_date(
             outcome_backfill.run_for_today(db)
         except Exception as e:
             logger.warning(f"[phase-c] outcome 回填失败（不影响主流程）: {e}")
+        try:
+            from app.services import post_exit_review
+            post_exit_review.run_for_today(db)
+        except Exception as e:
+            logger.warning(f"[phase-c] 卖后复盘回填失败（不影响主流程）: {e}")
 
         # ── Step 2: 拼装客观指标（全部基于 review_date）──
         try:
@@ -1198,6 +1308,12 @@ def run_for_date(
         rec_text,    rec_metrics    = _build_rec_text(db, review_date, run_id)
         advice_text, advice_metrics = _build_advice_text(db, review_date, run_id)
         pos_text,    pos_metrics    = _build_position_text(db, review_date)
+        tracking_post_exit_text, tracking_post_exit_metrics = _build_post_exit_text(
+            db, review_date, source="tracker_closed"
+        )
+        live_post_exit_text, live_post_exit_metrics = _build_post_exit_text(
+            db, review_date, source="live_trade"
+        )
 
         # 链式自学习：按分区拉前置复盘。tracking/live 不能共享旧混合文本，否则会继续串区。
         _, prev_summary = _build_previous_retrospect_text(db, review_date)
@@ -1223,6 +1339,7 @@ def run_for_date(
             news_text=news_text,
             sector_text=sector_text,
             rec_text=rec_text,
+            post_exit_text=tracking_post_exit_text,
             position_text=pos_text,
         )
         live_msg = USER_RETROSPECT_LIVE.format(
@@ -1234,6 +1351,7 @@ def run_for_date(
             previous_retrospect=prev_live_text,
             indices_text=indices_text,
             advice_text=advice_text,
+            post_exit_text=live_post_exit_text,
         )
 
         # ── Step 3: AI 调用 ──
@@ -1342,6 +1460,10 @@ def run_for_date(
             "tracker":      rec_metrics,
             "advice":       advice_metrics,
             "position":     pos_metrics,
+            "post_exit": {
+                "tracking": tracking_post_exit_metrics,
+                "live": live_post_exit_metrics,
+            },
             "retrospect_sections": retrospect_sections,
             "data_quality": data_quality,
             "retrospect_schema_version": 2,

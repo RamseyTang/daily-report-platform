@@ -6,24 +6,27 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models.kline import StockKline
 from app.models.snapshot import StockSnapshot
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
 
 DEFAULT_PERIODS = [20, 50, 100, 200]
 DEFAULT_MA_TYPES = ["ema", "sma"]
+_KLINE_UPDATE_LOCK = threading.Lock()
 
 
 def _f(v: Any, default: float = 0.0) -> float:
@@ -261,22 +264,18 @@ def find_ma_retest_matches(
 
 
 def _append_snapshot_close_if_needed(history: list[dict], snap: dict, latest_date: date | None) -> tuple[list[dict], str]:
+    """Never invent OHLC bars from a single snapshot close.
+
+    MA retest rules depend on daily high/low and contiguous sessions. Returning
+    the stale series lets callers skip the symbol with an explicit reason.
+    """
     if not latest_date or not snap.get("price"):
         return history, "ohlc_remote"
     latest_str = str(latest_date)
     rows = _normalize_history(history)
     if rows and rows[-1].get("date") >= latest_str:
         return rows, "ohlc_remote"
-    rows.append({
-        "date": latest_str,
-        "open": _f(snap.get("price")),
-        "high": _f(snap.get("price")),
-        "low": _f(snap.get("price")),
-        "close": _f(snap.get("price")),
-        "volume": _f(snap.get("volume")),
-        "change_pct": _f(snap.get("change_pct")),
-    })
-    return rows, "snapshot_close_fallback"
+    return rows, "ohlc_stale"
 
 
 def _load_snapshot_stocks(
@@ -287,14 +286,22 @@ def _load_snapshot_stocks(
     min_price: float = 0,
     min_volume: float = 0,
     min_turnover: float = 0,
+    include_st: bool = False,
+    require_traded: bool = False,
 ) -> tuple[date | None, list[dict]]:
-    latest = db.query(StockSnapshot.date).order_by(desc(StockSnapshot.date)).first()
+    latest = (
+        db.query(StockSnapshot.date)
+        .filter(StockSnapshot.is_final.is_(True))
+        .order_by(desc(StockSnapshot.date))
+        .first()
+    )
     if not latest:
         return None, []
     latest_date = latest[0]
 
     q = db.query(StockSnapshot).filter(
         StockSnapshot.date == latest_date,
+        StockSnapshot.is_final.is_(True),
         StockSnapshot.price.isnot(None),
         StockSnapshot.price > 0,
     )
@@ -304,6 +311,8 @@ def _load_snapshot_stocks(
         q = q.filter(StockSnapshot.volume >= min_volume)
     if min_turnover > 0:
         q = q.filter(StockSnapshot.turnover >= min_turnover)
+    if require_traded:
+        q = q.filter(StockSnapshot.volume.isnot(None), StockSnapshot.volume > 0)
 
     if order_by == "mkt_cap":
         q = q.order_by(desc(StockSnapshot.mkt_cap))
@@ -316,7 +325,7 @@ def _load_snapshot_stocks(
 
     stocks = []
     for r in q.all():
-        if "ST" in str(r.name or "").upper():
+        if not include_st and "ST" in str(r.name or "").upper():
             continue
         stocks.append({
             "code": r.code,
@@ -339,11 +348,16 @@ def _fetch_history_for_stock(stock: dict, history_days: int) -> tuple[dict, list
 
         history = StockUniverse().get_price_history(
             stock["code"],
-            days=int(history_days),
+            days=int(stock.get("_history_days") or history_days),
             use_cache=True,
         ) or []
         if not history:
             return stock, [], f"{stock.get('code')}: 远端未返回历史K线"
+        required = _date_from_value(stock.get("_required_date"))
+        history_dates = [_date_from_value(row.get("date")) for row in history]
+        latest = max((day for day in history_dates if day), default=None)
+        if required and (latest is None or latest < required):
+            return stock, [], f"{stock.get('code')}: 远端日K仅到 {latest or '未知'}，目标 {required}"
         return stock, history, ""
     except Exception as e:
         return stock, [], f"{stock.get('code')}: {type(e).__name__} {e}"
@@ -388,18 +402,123 @@ def _store_stock_klines(db: Session, stock: dict, history: list[dict]) -> tuple[
         item.close = _f(row.get("close"))
         item.volume = int(_f(row.get("volume")))
         item.change_pct = _f(row.get("change_pct"))
-        item.source = "legacy_stock_universe"
+        item.source = str(row.get("_source") or "legacy_stock_universe")
     return inserted, updated
 
 
-def _codes_with_local_year_klines(db: Session, codes: list[str], target_year: int) -> set[str]:
+def _codes_with_local_year_klines(
+    db: Session,
+    codes: list[str],
+    target_year: int,
+    *,
+    latest_date: date | None = None,
+    min_rows: int = 1,
+) -> set[str]:
     if not codes:
         return set()
-    rows = db.query(StockKline.code).filter(
-        StockKline.year == target_year,
-        StockKline.code.in_(codes),
-    ).group_by(StockKline.code).all()
-    return {str(x[0]) for x in rows}
+    rows = (
+        db.query(
+            StockKline.code,
+            func.max(StockKline.date).label("max_date"),
+            func.count(StockKline.id).label("n"),
+        )
+        .filter(StockKline.year == target_year, StockKline.code.in_(codes))
+        .group_by(StockKline.code)
+        .all()
+    )
+    complete = set()
+    for code, max_date, count in rows:
+        if not code or not count:
+            continue
+        if latest_date and max_date and max_date < latest_date:
+            continue
+        if int(count or 0) < max(1, int(min_rows or 1)):
+            continue
+        complete.add(str(code))
+    return complete
+
+
+def _codes_with_local_klines_since(
+    db: Session,
+    codes: list[str],
+    start_date: date,
+    latest_date: date | None,
+    *,
+    min_rows: int,
+) -> set[str]:
+    if not codes:
+        return set()
+    rows = (
+        db.query(
+            StockKline.code,
+            func.max(StockKline.date).label("max_date"),
+            func.count(StockKline.id).label("n"),
+        )
+        .filter(
+            StockKline.date >= start_date,
+            StockKline.code.in_(codes),
+        )
+        .group_by(StockKline.code)
+        .all()
+    )
+    complete = set()
+    for code, max_date, count in rows:
+        if not code or int(count or 0) < max(1, int(min_rows or 1)):
+            continue
+        if latest_date and max_date and max_date < latest_date:
+            continue
+        complete.add(str(code))
+    return complete
+
+
+def _local_kline_freshness(
+    db: Session,
+    codes: list[str],
+    latest_date: date | None,
+    *,
+    target_year: int,
+) -> dict:
+    """Summarize whether local K lines cover the latest snapshot date."""
+    total = len(codes)
+    base = {
+        "local_kline_target_date": str(latest_date) if latest_date else "",
+        "local_kline_latest_date": "",
+        "local_kline_total": total,
+        "local_kline_up_to_date": 0,
+        "local_kline_stale_count": total,
+        "local_kline_coverage_pct": 0.0,
+        "kline_warning": "",
+    }
+    if not codes or not latest_date:
+        return base
+
+    rows = (
+        db.query(
+            StockKline.code,
+            func.max(StockKline.date).label("max_date"),
+        )
+        .filter(StockKline.year == target_year, StockKline.code.in_(codes))
+        .group_by(StockKline.code)
+        .all()
+    )
+    max_dates = [x[1] for x in rows if x[1]]
+    up_to_date = sum(1 for _, max_date in rows if max_date and max_date >= latest_date)
+    latest_local = max(max_dates) if max_dates else None
+    stale_count = max(0, total - up_to_date)
+    coverage_pct = round(up_to_date / total * 100, 1) if total else 0.0
+
+    base.update({
+        "local_kline_latest_date": str(latest_local) if latest_local else "",
+        "local_kline_up_to_date": up_to_date,
+        "local_kline_stale_count": stale_count,
+        "local_kline_coverage_pct": coverage_pct,
+    })
+    if stale_count:
+        base["kline_warning"] = (
+            f"本地K线仅 {up_to_date}/{total} 只覆盖到快照日 {latest_date}，"
+            "未覆盖股票将跳过，避免用单一快照伪造日K。"
+        )
+    return base
 
 
 def _history_from_local_klines(db: Session, code: str, latest_date: date | None, history_days: int) -> list[dict]:
@@ -424,28 +543,62 @@ def _history_from_local_klines(db: Session, code: str, latest_date: date | None,
     } for x in rows]
 
 
+def _history_from_local_range(db: Session, code: str, start_date: date, end_date: date) -> list[dict]:
+    rows = (
+        db.query(StockKline)
+        .filter(
+            StockKline.code == code,
+            StockKline.date >= start_date,
+            StockKline.date <= end_date,
+        )
+        .order_by(StockKline.date.asc())
+        .all()
+    )
+    return [{
+        "date": str(x.date),
+        "open": x.open,
+        "high": x.high,
+        "low": x.low,
+        "close": x.close,
+        "volume": x.volume,
+        "change_pct": x.change_pct,
+    } for x in rows]
+
+
 def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=None, **kwargs) -> dict:
     """为形态扫描预先补齐本地 K 线缓存，完成一只股票就立即入库。"""
+    with _KLINE_UPDATE_LOCK:
+        return _ensure_local_klines_for_scan(
+            db, progress_cb=progress_cb, stock_done_cb=stock_done_cb, **kwargs,
+        )
+
+
+def _ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=None, **kwargs) -> dict:
     started = time.time()
     max_stocks = int(kwargs.get("max_stocks") or 0)
     order_by = str(kwargs.get("order_by") or "volume")
     min_price = _f(kwargs.get("min_price"), 0)
     min_volume = _f(kwargs.get("min_volume"), 0)
     min_turnover = _f(kwargs.get("min_turnover"), 0)
-    target_year = int(kwargs.get("kline_year") or date.today().year)
+    target_year = int(kwargs.get("kline_year") or local_today().year)
     history_days = int(kwargs.get("history_days") or 420)
     workers = max(1, min(int(kwargs.get("workers") or 6), 16))
     checkpoint_codes = {str(x) for x in (kwargs.get("kline_done_codes") or [])}
+    required_start_date = kwargs.get("required_start_date")
+    if isinstance(required_start_date, str):
+        required_start_date = _date_from_value(required_start_date)
 
-    latest_date, stocks = _load_snapshot_stocks(
+    latest_snapshot_date, stocks = _load_snapshot_stocks(
         db,
         max_stocks=max_stocks,
         order_by=order_by,
         min_price=min_price,
         min_volume=min_volume,
         min_turnover=min_turnover,
+        include_st=bool(kwargs.get("include_st", False)),
+        require_traded=bool(kwargs.get("require_traded", False)),
     )
-    if not latest_date:
+    if not latest_snapshot_date:
         return {
             "total": 0,
             "done": 0,
@@ -459,10 +612,47 @@ def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=No
             "message": "暂无 StockSnapshot 数据，请先运行主流程或刷新快照。",
         }
 
+    required_date = kwargs.get("required_date") or latest_snapshot_date
+    if isinstance(required_date, str):
+        required_date = _date_from_value(required_date)
+    latest_date = required_date or latest_snapshot_date
+
     codes = [s["code"] for s in stocks]
-    local_codes = _codes_with_local_year_klines(db, codes, target_year)
+    min_local_rows = 1
+    if latest_date:
+        # 粗略按自然日折算交易日，避免只有一两根 K 线也被当作“本地已完整”。
+        elapsed_days = max(0, (latest_date - date(target_year, 1, 1)).days)
+        min_local_rows = min(35, max(1, elapsed_days // 2))
+    if required_start_date:
+        min_rows = max(120, int(history_days * 0.45))
+        local_codes = _codes_with_local_klines_since(
+            db,
+            codes,
+            required_start_date,
+            latest_date,
+            min_rows=min_rows,
+        )
+    else:
+        local_codes = _codes_with_local_year_klines(
+            db,
+            codes,
+            target_year,
+            latest_date=latest_date,
+            min_rows=min_local_rows,
+        )
     done_codes = local_codes | {c for c in checkpoint_codes if c in codes}
     pending_stocks = [s for s in stocks if s["code"] not in done_codes]
+    local_counts = dict(
+        db.query(StockKline.code, func.count(StockKline.id))
+        .filter(StockKline.code.in_([s["code"] for s in pending_stocks]))
+        .group_by(StockKline.code)
+        .all()
+    ) if pending_stocks else {}
+    for stock in pending_stocks:
+        stock["_required_date"] = latest_date
+        # 已有足够长历史时只补近端缺口；历史不足仍拉完整窗口以支持 MA200。
+        if int(local_counts.get(stock["code"]) or 0) >= 220:
+            stock["_history_days"] = min(history_days, 45)
     base_done = len(done_codes)
     inserted_rows = 0
     updated_rows = 0
@@ -494,6 +684,8 @@ def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=No
         for idx, s in enumerate(pending_stocks, 1):
             stock, history, err = _fetch_history_for_stock(s, history_days)
             handle_result(idx, stock, history, err)
+            if idx >= 100 and fetched / idx < 0.1:
+                raise RuntimeError("历史K线上游成功率低于10%，已停止任务并保留断点")
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -503,8 +695,13 @@ def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=No
             for idx, fut in enumerate(as_completed(futures), 1):
                 stock, history, err = fut.result()
                 handle_result(idx, stock, history, err)
+                if idx >= 100 and fetched / idx < 0.1:
+                    for pending in futures:
+                        pending.cancel()
+                    raise RuntimeError("历史K线上游成功率低于10%，已停止任务并保留断点")
 
     elapsed = round(time.time() - started, 2)
+    freshness = _local_kline_freshness(db, codes, latest_date, target_year=target_year)
     return {
         "total": len(stocks),
         "done": len(stocks),
@@ -515,8 +712,9 @@ def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=No
         "errors": len(errors),
         "error_samples": errors[:10],
         "target_year": target_year,
-        "latest_snapshot_date": str(latest_date),
+        "latest_snapshot_date": str(latest_snapshot_date),
         "elapsed_seconds": elapsed,
+        **freshness,
         "message": (
             f"K线本地化完成：股票 {len(stocks)} 只，已有 {base_done} 只，"
             f"本次拉取 {fetched} 只，新增 {inserted_rows} 行，更新 {updated_rows} 行"
@@ -535,6 +733,8 @@ def _scan_one_stock(stock: dict, params: dict) -> tuple[list[dict], str]:
             use_cache=True,
         ) or []
         history, source = _append_snapshot_close_if_needed(history, stock, params.get("latest_date"))
+        if source == "ohlc_stale":
+            return [], f"{stock.get('code')}: 日K未覆盖快照日 {params.get('latest_date')}"
         matches = find_ma_retest_matches(
             history,
             ma_types=params["ma_types"],
@@ -579,6 +779,8 @@ def _scan_one_stock_local(stock: dict, params: dict) -> tuple[list[dict], str]:
         if not history:
             return [], f"{stock.get('code')}: 本地K线缺失"
         history, source = _append_snapshot_close_if_needed(history, stock, params.get("latest_date"))
+        if source == "ohlc_stale":
+            return [], f"{stock.get('code')}: 本地日K未覆盖快照日 {params.get('latest_date')}"
         if source == "ohlc_remote":
             source = "local_stock_klines"
         matches = find_ma_retest_matches(
@@ -656,6 +858,7 @@ def scan_ma_retest(db: Session, progress_cb=None, **kwargs) -> dict:
         "latest_date": latest_date,
     }
     workers = max(1, min(int(kwargs.get("workers") or 6), 16))
+    target_year = int(kwargs.get("kline_year") or local_today().year)
     skip_codes = {str(x) for x in (kwargs.get("skip_codes") or [])}
     stock_done_cb = kwargs.get("stock_done_cb")
     use_local_klines = bool(kwargs.get("use_local_klines", False))
@@ -709,6 +912,12 @@ def scan_ma_retest(db: Session, progress_cb=None, **kwargs) -> dict:
         items = items[:min(limit, 1000)]
 
     elapsed = round(time.time() - started, 2)
+    freshness = _local_kline_freshness(
+        db,
+        [s["code"] for s in stocks],
+        latest_date,
+        target_year=target_year,
+    )
     return {
         "items": items,
         "total": len(items),
@@ -717,6 +926,246 @@ def scan_ma_retest(db: Session, progress_cb=None, **kwargs) -> dict:
         "error_samples": errors[:10],
         "latest_snapshot_date": str(latest_date),
         "elapsed_seconds": elapsed,
+        **freshness,
         "params": {k: v for k, v in params.items() if k != "latest_date"},
         "message": f"扫描 {len(stocks)} 只，命中 {len(items)} 条，用时 {elapsed}s",
+    }
+
+
+def _ma_cache(rows: list[dict], ma_types: list[str], periods: list[int]) -> dict[tuple[str, int], list[float | None]]:
+    closes = [x["close"] for x in rows]
+    return {
+        (ma_type, period): (_ema_series(closes, period) if ma_type == "ema" else _sma_series(closes, period))
+        for ma_type in ma_types
+        for period in periods
+    }
+
+
+def _matches_at(
+    rows: list[dict],
+    idx: int,
+    params: dict,
+    cache: dict[tuple[str, int], list[float | None]],
+    closes: list[float],
+    highs: list[float],
+    lows: list[float],
+) -> list[dict]:
+    out = []
+    for ma_type in params["ma_types"]:
+        for period in params["periods"]:
+            if idx < period + 2:
+                continue
+            ma = cache[(ma_type, period)]
+            ma_today = ma[idx]
+            if not ma_today or ma_today <= 0:
+                continue
+            close = closes[idx]
+            low = lows[idx]
+            close_distance_pct = (close - ma_today) / ma_today * 100
+            low_distance_pct = (low - ma_today) / ma_today * 100
+            touched = low <= ma_today * (1 + params["tolerance_pct"] / 100)
+            near_close = close <= ma_today * (1 + params["close_max_distance_pct"] / 100)
+            held = close >= ma_today if params["mode"] == "strict" else close >= ma_today * (1 - params["close_hold_pct"] / 100)
+            if not (touched and near_close and held):
+                continue
+            breakout_idx = None
+            max_rise_pct = 0.0
+            for i in range(max(period, idx - params["breakout_window_days"]), idx):
+                if not ma[i - 1] or not ma[i]:
+                    continue
+                if not (closes[i - 1] <= ma[i - 1] and closes[i] >= ma[i] * (1 + params["breakout_pct"] / 100)):
+                    continue
+                rise = [
+                    (highs[j] - ma[j]) / ma[j] * 100
+                    for j in range(i + 1, idx)
+                    if ma[j] and ma[j] > 0
+                ]
+                if not rise or max(rise) < params["min_rise_pct"]:
+                    continue
+                failed = any(
+                    ma[j] and closes[j] < ma[j] * (1 - params["close_hold_pct"] / 100)
+                    for j in range(i + 1, idx)
+                )
+                if failed and params["mode"] == "strict":
+                    continue
+                breakout_idx = i
+                max_rise_pct = max(rise)
+            if breakout_idx is None:
+                continue
+            slope_days = min(10, idx - period)
+            ma_slope_pct = 0.0
+            if slope_days > 0 and ma[idx - slope_days]:
+                ma_slope_pct = (ma_today - ma[idx - slope_days]) / ma[idx - slope_days] * 100
+            if params["require_ma_rising"] and ma_slope_pct < 0:
+                continue
+            out.append({
+                "ma_type": ma_type.upper(),
+                "period": period,
+                "ma_name": f"{ma_type.upper()}{period}",
+                "signal_date": rows[idx]["date"],
+                "signal_close": round(close, 3),
+                "ma_value": round(ma_today, 3),
+                "score": round(55 + max(0, 1 - min(abs(close_distance_pct), params["close_max_distance_pct"]) / params["close_max_distance_pct"]) * 18 + min(max_rise_pct, 12.0), 1),
+            })
+    return sorted(out, key=lambda x: x["score"], reverse=True)
+
+
+def _backtest_one_stock(stock: dict, history: list[dict], params: dict) -> list[dict]:
+    rows = _normalize_history(history)
+    if len(rows) < max(params["periods"]) + 5:
+        return []
+    cache = _ma_cache(rows, params["ma_types"], params["periods"])
+    closes = [x["close"] for x in rows]
+    highs = [x["high"] for x in rows]
+    lows = [x["low"] for x in rows]
+    trades = []
+    i = 0
+    while i < len(rows) - 1:
+        row_date = _date_from_value(rows[i]["date"])
+        if not row_date or row_date < params["signal_start_date"]:
+            i += 1
+            continue
+        matches = _matches_at(rows, i, params, cache, closes, highs, lows)
+        if not matches:
+            i += 1
+            continue
+        signal = matches[0]
+        entry_idx = i + 1 if params["entry_timing"] == "next_open" else i
+        entry_price = rows[entry_idx]["open"] if params["entry_timing"] == "next_open" else rows[i]["close"]
+        if entry_price <= 0:
+            i += 1
+            continue
+        stop_price = entry_price * (1 - params["stop_loss_pct"] / 100)
+        target_price = entry_price * (1 + params["take_profit_pct"] / 100)
+        exit_idx = min(len(rows) - 1, entry_idx + params["max_hold_days"])
+        exit_price = rows[exit_idx]["close"]
+        exit_reason = "max_hold"
+        ma = cache[(signal["ma_type"].lower(), signal["period"])]
+        for j in range(entry_idx, exit_idx + 1):
+            if rows[j]["low"] <= stop_price:
+                exit_idx, exit_price, exit_reason = j, stop_price, "stop_loss"
+                break
+            if rows[j]["high"] >= target_price:
+                exit_idx, exit_price, exit_reason = j, target_price, "take_profit"
+                break
+            if params["exit_on_ma_break"] and ma[j] and rows[j]["close"] < ma[j] * (1 - params["close_hold_pct"] / 100):
+                exit_idx, exit_price, exit_reason = j, rows[j]["close"], "ma_break"
+                break
+        pnl_pct = (exit_price - entry_price) / entry_price * 100 - params["round_trip_fee_pct"]
+        trades.append({
+            "code": stock["code"],
+            "name": stock["name"],
+            **signal,
+            "entry_date": rows[entry_idx]["date"],
+            "entry_price": round(entry_price, 3),
+            "exit_date": rows[exit_idx]["date"],
+            "exit_price": round(exit_price, 3),
+            "exit_reason": exit_reason,
+            "hold_days": exit_idx - entry_idx + 1,
+            "pnl_pct": round(pnl_pct, 2),
+        })
+        i = exit_idx + 1
+    return trades
+
+
+def _summarize_backtest(trades: list[dict]) -> dict:
+    if not trades:
+        return {
+            "total_trades": 0,
+            "win_rate_pct": 0,
+            "avg_return_pct": 0,
+            "total_return_pct": 0,
+            "max_drawdown_pct": 0,
+            "profit_factor": 0,
+            "avg_hold_days": 0,
+        }
+    pnls = [float(x["pnl_pct"]) for x in trades]
+    wins = [x for x in pnls if x > 0]
+    losses = [x for x in pnls if x <= 0]
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    for t in sorted(trades, key=lambda x: x["exit_date"]):
+        equity *= 1 + float(t["pnl_pct"]) / 100
+        peak = max(peak, equity)
+        max_dd = min(max_dd, (equity - peak) / peak * 100)
+    return {
+        "total_trades": len(trades),
+        "win_rate_pct": round(len(wins) / len(trades) * 100, 1),
+        "avg_return_pct": round(sum(pnls) / len(pnls), 2),
+        "total_return_pct": round((equity - 1) * 100, 2),
+        "max_drawdown_pct": round(max_dd, 2),
+        "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) else 0,
+        "avg_hold_days": round(sum(int(x["hold_days"]) for x in trades) / len(trades), 1),
+        "best_trade_pct": round(max(pnls), 2),
+        "worst_trade_pct": round(min(pnls), 2),
+    }
+
+
+def backtest_ma_retest(db: Session, progress_cb=None, stock_done_cb=None, **kwargs) -> dict:
+    started = time.time()
+    latest_date, stocks = _load_snapshot_stocks(
+        db,
+        max_stocks=int(kwargs.get("max_stocks") or 0),
+        order_by=str(kwargs.get("order_by") or "code"),
+        min_price=_f(kwargs.get("min_price"), 0),
+        min_volume=_f(kwargs.get("min_volume"), 0),
+        min_turnover=_f(kwargs.get("min_turnover"), 0),
+    )
+    if not latest_date:
+        return {"items": [], "summary": _summarize_backtest([]), "message": "暂无 StockSnapshot 数据，请先刷新快照。"}
+
+    years = max(1, min(int(kwargs.get("years") or 5), 10))
+    signal_start_date = latest_date - timedelta(days=365 * years)
+    warmup_start_date = signal_start_date - timedelta(days=320)
+    params = {
+        "ma_types": _norm_ma_types(kwargs.get("ma_types")),
+        "periods": _norm_periods(kwargs.get("periods")),
+        "mode": "loose" if str(kwargs.get("mode") or "").lower() == "loose" else "strict",
+        "tolerance_pct": _f(kwargs.get("tolerance_pct"), 1.5),
+        "close_hold_pct": _f(kwargs.get("close_hold_pct"), 0.5),
+        "close_max_distance_pct": _f(kwargs.get("close_max_distance_pct"), 3.0),
+        "breakout_pct": _f(kwargs.get("breakout_pct"), 1.0),
+        "min_rise_pct": _f(kwargs.get("min_rise_pct"), 3.0),
+        "breakout_window_days": int(kwargs.get("breakout_window_days") or 45),
+        "require_ma_rising": bool(kwargs.get("require_ma_rising", False)),
+        "entry_timing": str(kwargs.get("entry_timing") or "next_open"),
+        "take_profit_pct": _f(kwargs.get("take_profit_pct"), 12.0),
+        "stop_loss_pct": _f(kwargs.get("stop_loss_pct"), 6.0),
+        "max_hold_days": int(kwargs.get("max_hold_days") or 20),
+        "exit_on_ma_break": bool(kwargs.get("exit_on_ma_break", True)),
+        "round_trip_fee_pct": _f(kwargs.get("round_trip_fee_pct"), 0.13),
+        "signal_start_date": signal_start_date,
+    }
+    trades: list[dict] = []
+    errors: list[str] = []
+    for idx, stock in enumerate(stocks, 1):
+        history = _history_from_local_range(db, stock["code"], warmup_start_date, latest_date)
+        if not history:
+            errors.append(f"{stock['code']}: 本地K线缺失")
+            stock_trades = []
+        else:
+            stock_trades = _backtest_one_stock(stock, history, params)
+            trades.extend(stock_trades)
+        if progress_cb:
+            progress_cb(idx, len(stocks), stock)
+        if stock_done_cb:
+            stock_done_cb(stock, stock_trades, "", idx, len(stocks))
+
+    trades.sort(key=lambda x: (x["exit_date"], x["pnl_pct"]), reverse=True)
+    limit = max(1, min(int(kwargs.get("trade_limit") or 500), 5000))
+    elapsed = round(time.time() - started, 2)
+    summary = _summarize_backtest(trades)
+    return {
+        "items": trades[:limit],
+        "summary": summary,
+        "total": len(trades),
+        "scanned": len(stocks),
+        "errors": len(errors),
+        "error_samples": errors[:10],
+        "latest_snapshot_date": str(latest_date),
+        "start_date": str(signal_start_date),
+        "elapsed_seconds": elapsed,
+        "params": {k: (str(v) if isinstance(v, date) else v) for k, v in params.items()},
+        "message": f"回测 {len(stocks)} 只，产生 {len(trades)} 笔交易，用时 {elapsed}s",
     }

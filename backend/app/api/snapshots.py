@@ -13,6 +13,9 @@ from app.schemas.common import ApiResponse
 from app.services.pipeline.persistence import _save_indices, _save_snapshots
 from app.utils.legacy_bridge import init_legacy_path
 from app.utils.auth import require_admin
+from app.utils.trading_dates import latest_trading_day_on_or_before
+from app.services.market_data import quote_metadata
+from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/snapshots", tags=["Snapshots"])
@@ -79,6 +82,11 @@ def get_snapshot(
             "mkt_cap": s.mkt_cap,
             "pe": s.pe,
             "pb": s.pb,
+            "quote_at": str(s.quote_at) if s.quote_at else "",
+            "captured_at": str(s.captured_at) if s.captured_at else "",
+            "source": s.source or "",
+            "market_phase": s.market_phase or "unknown",
+            "is_final": bool(s.is_final),
         } for s in items],
         "total": total,
     })
@@ -96,6 +104,10 @@ def get_stock_history(code: str, limit: int = 30, db: Session = Depends(get_db))
         "price": s.price,
         "change_pct": s.change_pct,
         "volume": s.volume,
+        "quote_at": str(s.quote_at) if s.quote_at else "",
+        "source": s.source or "",
+        "market_phase": s.market_phase or "unknown",
+        "is_final": bool(s.is_final),
         "mkt_cap": s.mkt_cap,
     } for s in items])
 
@@ -213,6 +225,7 @@ def _run_import(start_date: str, end_date: str, code_list: list, overwrite: bool
                         change_pct=_fv(row.get("涨跌幅")),
                         volume=int(row.get("成交量") or 0),
                         turnover=_fv(row.get("换手率")),
+                        **quote_metadata(d, source="akshare_history"),
                     ))
 
                 # 逐条保存：默认跳过已有；overwrite=true 时覆盖历史修正值。
@@ -227,6 +240,11 @@ def _run_import(start_date: str, end_date: str, code_list: list, overwrite: bool
                         exists.change_pct = item.change_pct
                         exists.volume = item.volume
                         exists.turnover = item.turnover
+                        exists.quote_at = item.quote_at
+                        exists.captured_at = item.captured_at
+                        exists.source = item.source
+                        exists.market_phase = item.market_phase
+                        exists.is_final = item.is_final
                         count += 1
                     elif not exists:
                         db.add(item)
@@ -280,7 +298,7 @@ def refresh_snapshot(
 
     - code 为空：全量 A 股快照（StockUniverse 实时拉取，跳过缓存）
     - code 非空：仅刷新该股票的当日 K 线（akshare）
-    - target_date 默认今天；非交易日仍可拉，akshare 会返回最近一根 K 线
+    - target_date 默认今天；非交易日自动回退到最近交易日落库
     - include_indices=True：同时刷新上证/深证/创业板/科创等指数（AkshareCollector）
 
     沿用 pipeline 同源数据：
@@ -291,7 +309,8 @@ def refresh_snapshot(
     if _refresh_state["running"]:
         raise HTTPException(status_code=409, detail="刷新任务正在运行中")
 
-    tgt = _parse_target_date(target_date)
+    requested_tgt = _parse_target_date(target_date)
+    tgt = latest_trading_day_on_or_before(requested_tgt)
     scope = f"code:{code}" if code else "full"
 
     _refresh_state.update(
@@ -299,6 +318,8 @@ def refresh_snapshot(
         snapshot_count=0, indices_count=0, error="",
         started_at=datetime.now().isoformat(timespec="seconds"), finished_at="",
     )
+    if tgt != requested_tgt:
+        _refresh_state["progress"] = f"非交易日 {requested_tgt}，改按最近交易日 {tgt} 刷新..."
 
     thread = threading.Thread(
         target=_run_refresh, args=(code.strip(), tgt, include_indices), daemon=True,
@@ -308,6 +329,7 @@ def refresh_snapshot(
     return ApiResponse(data={
         "status": "started",
         "scope":  scope,
+        "requested_date": str(requested_tgt),
         "target_date": str(tgt),
         "include_indices": include_indices,
     })
@@ -320,7 +342,7 @@ def refresh_status():
 
 def _parse_target_date(s: str) -> date:
     if not s:
-        return date.today()
+        return local_today()
     try:
         return datetime.strptime(s, "%Y-%m-%d").date()
     except ValueError:
@@ -363,7 +385,7 @@ def _run_refresh(code: str, target_date: date, include_indices: bool):
             # ── 单股 ──
             _refresh_state["progress"] = f"拉取 {code} 当日K线..."
             try:
-                if target_date == date.today():
+                if target_date == local_today():
                     try:
                         from collectors.stock_universe import StockUniverse
                         snap = StockUniverse().get_market_snapshot(use_cache=False) or {}
@@ -406,6 +428,8 @@ def _run_refresh(code: str, target_date: date, include_indices: bool):
                     exists.turnover = _fv(row.get("换手率"))
                     if hasattr(exists, "name") and not exists.name:
                         exists.name = row.get("股票名称") or ""
+                    for key, value in quote_metadata(d, source="akshare_history").items():
+                        setattr(exists, key, value)
                 else:
                     db.add(StockSnapshot(
                         date=d, code=code, name=row.get("股票名称") or "",
@@ -413,6 +437,7 @@ def _run_refresh(code: str, target_date: date, include_indices: bool):
                         change_pct=_fv(row.get("涨跌幅")),
                         volume=int(row.get("成交量") or 0),
                         turnover=_fv(row.get("换手率")),
+                        **quote_metadata(d, source="akshare_history"),
                     ))
                 db.commit()
                 _refresh_state["snapshot_count"] = 1

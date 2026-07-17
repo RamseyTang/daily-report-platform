@@ -2,6 +2,15 @@ import json
 import time
 from datetime import date, datetime
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _assume_trading_day(monkeypatch):
+    from app.services import trigger_monitor
+
+    monkeypatch.setattr(trigger_monitor, "is_trading_day_safe", lambda day=None: True)
+
 
 def _watch_item(**overrides):
     today = datetime.now().strftime("%Y-%m-%d")
@@ -28,7 +37,7 @@ def _watch_item(**overrides):
     return item
 
 
-def test_evaluate_breakout_trigger_and_overheat_archive(app_module):
+def test_evaluate_breakout_trigger_and_overheat_cooldown(app_module):
     from app.services.trigger_monitor import evaluate_trigger_candidate
 
     item = _watch_item()
@@ -45,8 +54,51 @@ def test_evaluate_breakout_trigger_and_overheat_archive(app_module):
         {"price": 11.0, "change_pct": 9.5},
         volume_ratio=0,
     )
-    assert overheated["action"] == "archive"
+    assert overheated["action"] == "pending"
+    assert overheated["lifecycle_status"] == "price_deviated"
     assert "追价上限" in overheated["reason"]
+
+    recovered = evaluate_trigger_candidate(
+        item,
+        {"price": 10.4, "change_pct": 1.0},
+        volume_ratio=0,
+    )
+    assert recovered["action"] == "pending"
+    assert recovered["lifecycle_status"] == "watching"
+
+
+def test_candidate_expiry_uses_trading_days(app_module, monkeypatch):
+    from app.services import trigger_monitor
+
+    monkeypatch.setattr(trigger_monitor, "trading_days_between_safe", lambda start, end=None: 5)
+    decision = trigger_monitor.evaluate_trigger_candidate(
+        _watch_item(candidate_valid_days=5),
+        {"price": 10.0, "change_pct": 0.0},
+    )
+
+    assert decision["action"] == "archive"
+    assert "5 个交易日" in decision["reason"]
+
+
+def test_evidence_tagged_candidate_blocks_when_volume_baseline_is_missing(app_module):
+    from app.services.trigger_monitor import evaluate_trigger_candidate
+
+    item = _watch_item(evidence_level="S2")
+    blocked = evaluate_trigger_candidate(
+        item,
+        {"price": 10.6, "change_pct": 2.0},
+        volume_ratio=0,
+    )
+    triggered = evaluate_trigger_candidate(
+        item,
+        {"price": 10.6, "change_pct": 2.0},
+        volume_ratio=1.1,
+    )
+
+    assert blocked["action"] == "pending"
+    assert blocked["lifecycle_status"] == "blocked"
+    assert "缺少成交量基准" in blocked["reason"]
+    assert triggered["action"] == "trigger"
 
 
 def test_pullback_without_confirmation_does_not_auto_trigger(app_module):
@@ -146,6 +198,47 @@ def test_pullback_minute_hold_confirmation_uses_local_quote_history(app_module, 
     )
     assert pending["action"] == "pending"
     assert "不破线" in pending["reason"]
+
+
+def test_pullback_minute_hold_confirmation_uses_persisted_quote_samples(app_module, db, monkeypatch):
+    from app.models.live_trading import LiveQuoteSample
+    from app.services import trigger_monitor
+
+    now = 100000.0
+    monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
+    trigger_monitor._QUOTE_HISTORY.clear()
+    db.query(LiveQuoteSample).delete()
+    db.add_all([
+        LiveQuoteSample(code="000001", name="平安银行", price=10.10, sampled_at=datetime.fromtimestamp(now - 300)),
+        LiveQuoteSample(code="000001", name="平安银行", price=10.12, sampled_at=datetime.fromtimestamp(now - 240)),
+        LiveQuoteSample(code="000001", name="平安银行", price=10.20, sampled_at=datetime.fromtimestamp(now - 180)),
+        LiveQuoteSample(code="000001", name="平安银行", price=10.18, sampled_at=datetime.fromtimestamp(now - 120)),
+        LiveQuoteSample(code="000001", name="平安银行", price=10.25, sampled_at=datetime.fromtimestamp(now - 60)),
+    ])
+    db.commit()
+    item = _watch_item(
+        trigger_condition="回踩 10.0-10.5 区间低吸",
+        trigger_rule={
+            "trigger_type": "pullback",
+            "price_min": 10.0,
+            "price_max": 10.5,
+            "confirm_required": True,
+            "confirm_condition": "5分钟不破",
+        },
+        ref_price=10.0,
+        target_price=14.0,
+        stop_loss=9.0,
+    )
+
+    decision = trigger_monitor.evaluate_trigger_candidate(
+        item,
+        {"price": 10.3, "change_pct": -0.5},
+        db=db,
+        volume_ratio=0,
+    )
+
+    assert decision["action"] == "trigger"
+    assert "5分钟最低价" in decision["reason"]
 
 
 def test_text_pullback_minute_hold_confirmation_is_inferred(app_module, monkeypatch):
@@ -295,6 +388,31 @@ def test_auto_stop_loss_pending_sell_requires_confirmation(app_module, monkeypat
     assert "连续 2/2 次" in second["reason"]
 
 
+def test_pending_sell_executes_on_next_valid_quote(app_module):
+    from app.services import trigger_monitor
+
+    decision = trigger_monitor.evaluate_pending_sell_candidate(
+        {"execute_on_next_quote": True, "trigger_condition": "下一有效行情立即退出"},
+        {"price": 15.73, "change_pct": 2.28},
+    )
+
+    assert decision["action"] == "trigger"
+    assert "15.73" in decision["reason"]
+
+
+def test_unparseable_pending_sell_warns_once(app_module):
+    from app.services import trigger_monitor
+
+    item = {"trigger_condition": "仓位仍大于0则退出"}
+    first = trigger_monitor.evaluate_pending_sell_candidate(item, {"price": 10.0})
+    item.update(first["pending_update"])
+    second = trigger_monitor.evaluate_pending_sell_candidate(item, {"price": 10.0})
+
+    assert first["action"] == "pending"
+    assert first["notify_warning"] is True
+    assert second["notify_warning"] is False
+
+
 def test_auto_stop_loss_can_trigger_on_strong_volume(app_module, monkeypatch):
     from app.services import trigger_monitor
 
@@ -403,6 +521,59 @@ def test_notify_trigger_uses_db_multi_webhooks_and_stock_title(app_module, db, m
     assert sent[1]["title"] == "盘中待触发候选已执行：平安银行"
 
 
+def test_signal_title_contains_stock_prices_action_and_urgency(app_module):
+    from app.services.trigger_monitor import _signal_title
+
+    buy_title = _signal_title(
+        scope="追踪",
+        action="买入",
+        name="平安银行",
+        code="000001",
+        signal_price=10.6,
+        target_price=14.0,
+        urgency="medium",
+    )
+    sell_title = _signal_title(
+        scope="追踪",
+        action="止损卖出",
+        name="万科A",
+        code="000002",
+        signal_price=9.4,
+        target_price=9.5,
+        urgency="high",
+    )
+
+    assert buy_title == "【较急·追踪买入】平安银行(000001) 买入价10.60 目标价14.00"
+    assert sell_title == "【紧急·追踪止损卖出】万科A(000002) 卖出价9.40 目标卖出价9.50"
+
+
+def test_signal_lines_include_reference_position_target_and_quantity(app_module, monkeypatch):
+    from app.services import trigger_monitor
+
+    monkeypatch.setattr(trigger_monitor, "local_now", lambda: datetime(2026, 6, 25, 10, 30, 0))
+    lines = trigger_monitor._signal_lines(
+        scope="实盘模拟",
+        action="买入",
+        name="平安银行",
+        code="000001",
+        signal_price=10.6,
+        target_price=14.0,
+        reference_price=10.0,
+        position_target_price=15.0,
+        quantity=900,
+        urgency="high",
+        reason="放量突破",
+    )
+    content = "\n".join(lines)
+
+    assert "买入价：**10.60**" in content
+    assert "目标价：**14.00**" in content
+    assert "紧迫度：**紧急**" in content
+    assert "原参考价：10.00" in content
+    assert "持仓收益目标价：15.00" in content
+    assert "数量：900 股" in content
+
+
 def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, monkeypatch):
     from app.models.live_trading import LiveAccount, LiveHolding, LiveTrade, LiveTriggerCandidate
     from app.models.position import Position
@@ -426,7 +597,15 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
 
     monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
     monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
-    monkeypatch.setattr(trigger_monitor, "_notify_trigger", lambda *args, **kwargs: None)
+    notices = []
+    monkeypatch.setattr(
+        trigger_monitor,
+        "_notify_trigger",
+        lambda _db, title, lines, **kwargs: notices.append({
+            "title": title,
+            "content": "\n".join(lines),
+        }),
+    )
 
     db.query(LiveTrade).delete()
     db.query(LiveHolding).delete()
@@ -483,6 +662,32 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     assert outcome.position_id == pos.id
     assert outcome.execution_price == 10.6
     assert outcome.live_trade_id == trade.id
+    assert {notice["title"] for notice in notices} == {
+        "【较急·追踪买入】平安银行(000001) 买入价10.60 目标价14.00",
+        "【较急·实盘模拟买入】平安银行(000001) 买入价10.60 目标价14.00",
+    }
+    assert all("紧迫度：**较急**" in notice["content"] for notice in notices)
+
+
+def test_run_once_skips_non_trading_day_even_when_hours_forced(app_module, db, monkeypatch):
+    from app.services import trigger_monitor
+
+    monkeypatch.setattr(trigger_monitor, "is_trading_day_safe", lambda day=None: False)
+    monkeypatch.setattr(trigger_monitor, "next_trading_day_safe", lambda day=None: date(2026, 6, 15))
+
+    result = trigger_monitor.run_trigger_monitor_once(
+        db,
+        require_trading_hours=False,
+        quotes={"000001": {"price": 10.6, "change_pct": 2.0, "volume": 100000}},
+    )
+
+    assert result["skipped"] is True
+    assert "非交易日" in result["reason"]
+    assert "2026-06-15" in result["reason"]
+    assert result["checked"] == 0
+    assert result["tracker_triggered"] == 0
+    assert result["live_triggered"] == 0
+    assert result["quote_count"] == 0
 
 
 def test_run_once_triggers_add_position_and_syncs_db(app_module, db, tmp_path, monkeypatch):
@@ -569,13 +774,17 @@ def test_run_once_triggers_add_position_and_syncs_db(app_module, db, tmp_path, m
 
     assert result["tracker_triggered"] == 1
     data = json.loads(positions_file.read_text(encoding="utf-8"))
-    assert data["open"][0]["position_size"] == "累计10%"
+    assert data["open"][0]["position_size"] == "累计8%"
+    assert round(data["open"][0]["entry_price"], 4) == 10.225
+    assert round(data["open"][0]["unrealized_pnl"], 4) == round((10.6 - 10.225) / 10.225 * 100, 4)
     assert data["open"][0]["add_position_notes"][0]["action"] == "add"
 
     row = db.query(Position).filter_by(id="pos_add_000001").first()
-    assert row.position_size == "累计10%"
+    assert row.position_size == "累计8%"
+    assert round(row.entry_price, 4) == 10.225
     notes = json.loads(row.add_position_notes)
     assert notes[0]["action"] == "add"
+    assert round(notes[0]["new_entry_price"], 4) == 10.225
 
 
 def test_run_once_archives_invalid_candidate_without_live_trade(app_module, db, tmp_path, monkeypatch):
@@ -842,6 +1051,111 @@ def test_watchlist_id_uses_run_id_to_avoid_same_day_reuse(app_module, tmp_path, 
     assert second["id"].endswith("_run12")
 
 
+def test_reduce_position_preserves_fractional_tail_and_zero_closes(
+    app_module, tmp_path, monkeypatch
+):
+    from app.utils.legacy_bridge import init_legacy_path
+
+    positions_file = tmp_path / "positions.json"
+    positions_file.write_text(json.dumps({
+        "open": [{
+            "id": "pos_fractional_tail",
+            "code": "000001",
+            "name": "平安银行",
+            "entry_price": 10.0,
+            "entry_date": "2026-06-01",
+            "position_size": "轻仓5%",
+            "current_price": 11.0,
+            "status": "open",
+            "add_position_notes": [],
+        }],
+        "watchlist": [],
+        "pending_sells": [],
+        "closed": [],
+        "history_stats": {},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    init_legacy_path()
+    import tracker.position_tracker as pt
+    from tracker.position_tracker import PositionTracker
+
+    monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
+    tracker = PositionTracker()
+
+    immediate = tracker.add_to_pending_sells(
+        position_id="pos_fractional_tail",
+        code="000001",
+        name="平安银行",
+        exit_price=11.0,
+        exit_reason="退出尾仓",
+        trigger_condition="若仓位仍大于0，按最新snapshot退出",
+    )
+    assert immediate["execute_on_next_quote"] is True
+
+    note = tracker.apply_reduce_position(
+        "pos_fractional_tail",
+        reason="保留趋势尾仓",
+        reduce_to="0.5%",
+        ref_price=11.0,
+    )
+    assert note["new_position_pct"] == 0.5
+    assert tracker.get_open_positions()[0]["position_size"] == "剩余0.5%"
+
+    ranged = tracker.apply_reduce_position(
+        "pos_fractional_tail",
+        reason="保守保留尾仓",
+        reduce_to="剩余0%-0.5%观察仓",
+        ref_price=10.9,
+    )
+    assert ranged["execution_status"] == "noop"
+    assert ranged["reduced_position_pct"] == 0
+    assert tracker.get_open_positions()[0]["position_size"] == "剩余0.5%"
+    assert len(tracker.get_open_positions()[0]["add_position_notes"]) == 1
+
+    above_current = tracker.apply_reduce_position(
+        "pos_fractional_tail",
+        reason="目标仓位高于当前仓位",
+        reduce_to="剩余1%",
+        ref_price=10.9,
+    )
+    assert above_current["execution_status"] == "noop"
+    assert tracker.get_open_positions()[0]["position_size"] == "剩余0.5%"
+
+    closed = tracker.apply_reduce_position(
+        "pos_fractional_tail",
+        reason="尾仓退出",
+        reduce_to="剩余0%",
+        ref_price=10.8,
+    )
+    assert closed["status"] == "closed"
+    assert tracker.get_open_positions() == []
+    assert tracker.get_closed_positions()[0]["exit_price"] == 10.8
+
+
+def test_ambiguous_reduce_instruction_does_not_trade(tmp_path, monkeypatch, app_module):
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import tracker.position_tracker as pt
+    from tracker.position_tracker import PositionTracker
+
+    positions_file = tmp_path / "positions.json"
+    monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
+    tracker = PositionTracker()
+    pos = tracker.open_position(
+        code="000009", name="歧义减仓", entry_price=10, reason="测试",
+        target_price=12, stop_loss=9, position_size="5%", holding_type="短线",
+    )
+
+    result = tracker.apply_reduce_position(
+        pos["id"], reason="歧义", reduce_to="清尾或剩余1%", ref_price=10.5,
+    )
+
+    assert result["execution_status"] == "invalid"
+    assert tracker.get_open_positions()[0]["position_size"] == "5%"
+    assert tracker.get_open_positions()[0].get("add_position_notes", []) == []
+
+
 def test_live_trigger_candidates_expose_reference_and_current_price(client, db, auth_headers):
     from app.models.live_trading import LiveAccount, LiveTriggerCandidate
     from app.models.snapshot import StockSnapshot
@@ -877,7 +1191,7 @@ def test_live_trigger_candidates_expose_reference_and_current_price(client, db, 
     assert row["ref_price"] == 10.0
     assert row["reference_price"] == 10.0
     assert row["current_price"] == 10.35
-    assert row["current_price_source"] == "snapshot"
+    assert row["current_price_source"] == "stock_snapshot"
 
 
 def test_upsert_live_trigger_candidate_persists_rule_and_lifecycle(app_module, db):

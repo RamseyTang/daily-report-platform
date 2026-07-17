@@ -8,16 +8,48 @@ from datetime import date, datetime
 
 from sqlalchemy.orm import Session
 
-from app.models.analysis import AnalyzedNews, AISummary
+from app.config import settings
+from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.stock_analysis import Recommendation
 from app.models.recommendation_outcome import RecommendationOutcome
 
 from app.services.pipeline.parsers import _parse_pub_time
+from app.services.market_data import quote_metadata
+from app.utils.trading_dates import (
+    is_trading_day_safe,
+    market_snapshot_date_for_run,
+    next_trading_day_safe,
+)
+from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
 MANUAL_OUTCOME_MODEL_NAME = "manual/codex"
+
+
+def _quote_datetime(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def compose_strategy_version(
+    base_version: str,
+    model_name: str,
+    high_threshold: float,
+    mid_threshold: float,
+) -> str:
+    """Freeze the rule baseline plus model/threshold inputs into one cohort key."""
+    base = str(base_version or settings.STRATEGY_VERSION or "tracker-v2").strip()
+    model = str(model_name or "unknown-model").strip().replace("|", "/")
+    return f"{base}|{model}|h{high_threshold:g}|m{mid_threshold:g}"[:120]
 
 
 def _save_indices(db: Session, market_data: dict, target_date: date = None):
@@ -28,7 +60,8 @@ def _save_indices(db: Session, market_data: dict, target_date: date = None):
         {"上证指数": {"price":3280.0,"change":0.32,"volume":0,"amount":0}, ...}
     字段名用的是 `change`（百分比），不是 `change_pct`；兼容两者。
     """
-    today = target_date or date.today()
+    today = target_date or local_today()
+    meta = quote_metadata(today, source="market_index")
     raw = market_data.get("indices", {}) or {}
 
     items: list = []
@@ -50,6 +83,8 @@ def _save_indices(db: Session, market_data: dict, target_date: date = None):
             existing.change_pct = float(data.get("change_pct", data.get("change", 0)) or 0)
             existing.volume = float(data.get("volume", 0) or 0)
             existing.amount = float(data.get("amount", 0) or 0)
+            for key, value in meta.items():
+                setattr(existing, key, value)
         else:
             db.add(DailyIndex(
                 date=today,
@@ -58,15 +93,31 @@ def _save_indices(db: Session, market_data: dict, target_date: date = None):
                 change_pct=float(data.get("change_pct", data.get("change", 0)) or 0),
                 volume=float(data.get("volume", 0) or 0),
                 amount=float(data.get("amount", 0) or 0),
+                **meta,
             ))
     db.commit()
 
 
 def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
     """保存股票快照到数据库。"""
-    today = target_date or date.today()
+    today = target_date or local_today()
+    default_meta = quote_metadata(today, source="market_snapshot")
     batch = []
     for code, data in snapshot.items():
+        quote_at = _quote_datetime(data.get("quote_at"))
+        captured_at = _quote_datetime(data.get("captured_at"))
+        # 周末运行会把最近交易日作为 target_date；此时行情语义仍是该交易日收盘。
+        if quote_at and quote_at.date() != today:
+            quote_at = default_meta["quote_at"]
+        has_final = "is_final" in data
+        item_meta = {
+            **default_meta,
+            "quote_at": quote_at or default_meta["quote_at"],
+            "captured_at": captured_at or default_meta["captured_at"],
+            "source": str(data.get("quote_source") or data.get("source") or default_meta["source"]),
+            "market_phase": str(data.get("market_phase") or default_meta["market_phase"]),
+            "is_final": bool(data.get("is_final")) if has_final else default_meta["is_final"],
+        }
         batch.append(StockSnapshot(
             date=today, code=code, name=data.get("name", ""),
             price=data.get("price", 0), change_pct=data.get("change_pct", 0),
@@ -74,6 +125,7 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
             mkt_cap=data.get("mkt_cap", 0), pe=data.get("pe", 0),
             pb=data.get("pb", 0), high_52w=data.get("high_52w", 0),
             low_52w=data.get("low_52w", 0),
+            **item_meta,
         ))
     for item in batch:
         existing = db.query(StockSnapshot).filter_by(date=today, code=item.code).first()
@@ -88,6 +140,11 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
             existing.pb = item.pb
             existing.high_52w = item.high_52w
             existing.low_52w = item.low_52w
+            existing.quote_at = item.quote_at
+            existing.captured_at = item.captured_at
+            existing.source = item.source
+            existing.market_phase = item.market_phase
+            existing.is_final = item.is_final
         else:
             db.add(item)
     db.commit()
@@ -95,10 +152,22 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
 
 def _save_analysis(db: Session, run_id: int, analyzed_news: list, summary, risks, operations):
     """保存分析结果到数据库。"""
+    db.query(AnalyzedNews).filter(AnalyzedNews.run_id == run_id).delete(synchronize_session=False)
+    db.query(AISummary).filter(AISummary.run_id == run_id).delete(synchronize_session=False)
+    db.flush()
+
     for news in analyzed_news:
+        try:
+            source_count = max(1, int(news.get("source_count") or 1))
+        except (TypeError, ValueError):
+            source_count = 1
         db.add(AnalyzedNews(
             run_id=run_id, title=news.get("title", ""),
             content=news.get("content", ""), source=news.get("source", ""),
+            source_type=news.get("source_type", ""),
+            trust_level=news.get("trust_level", ""),
+            merged_sources=json.dumps(news.get("merged_sources") or [], ensure_ascii=False),
+            source_count=source_count,
             pub_time=_parse_pub_time(news.get("pub_time")), url=news.get("url", ""),
             score=news.get("score", 0), sector=news.get("sector", ""),
             sentiment=news.get("sentiment", ""), brief=news.get("brief", ""),
@@ -118,6 +187,43 @@ def _save_analysis(db: Session, run_id: int, analyzed_news: list, summary, risks
     db.commit()
 
 
+def _canonical_review_records(review_result: dict) -> list[tuple[dict, str]]:
+    """Return one effective review action per stock.
+
+    ``hold_reviews`` contains the narrative assessment for every holding, even
+    when the same stock also has a reduce/sell action. Persisting all three as
+    independent outcomes double-counts one decision and can let a later hold row
+    hide a sell signal. Keep the assessment inside the effective action payload,
+    while enforcing sell > reduce > hold for outcome/statistics semantics.
+    """
+    groups = (
+        ("sell_recommendations", "sell"),
+        ("reduce_recommendations", "reduce"),
+        ("hold_reviews", "hold"),
+    )
+    hold_by_code = {
+        str(item.get("code") or "").strip(): item
+        for item in (review_result.get("hold_reviews") or [])
+        if isinstance(item, dict) and str(item.get("code") or "").strip()
+    }
+    selected: list[tuple[dict, str]] = []
+    seen_codes: set[str] = set()
+    for key, rec_type in groups:
+        for raw in review_result.get(key, []) or []:
+            if not isinstance(raw, dict):
+                continue
+            payload = dict(raw)
+            code = str(payload.get("code") or "").strip()
+            if code and code in seen_codes:
+                continue
+            if code:
+                seen_codes.add(code)
+                if rec_type != "hold" and code in hold_by_code:
+                    payload.setdefault("holding_assessment", hold_by_code[code])
+            selected.append((payload, rec_type))
+    return selected
+
+
 def _save_recommendations(
     db: Session,
     run_id: int,
@@ -131,15 +237,24 @@ def _save_recommendations(
 ):
     """保存推荐到数据库，并同步写入 RecommendationOutcome 流水。
 
-    新增（复盘闭环）：每条 buy / sell / reduce / hold 推荐保存后立即追加
-    一行 outcome（pnl 列暂空，由 outcome_backfill 异步回填）。
+    新增（复盘闭环）：每条 buy 以及每只持仓的唯一有效动作保存后立即追加
+    一行 outcome（pnl 列暂空，由 outcome_backfill 异步回填）。同一标的若同时
+    有 hold 评估和 sell/reduce 动作，按 sell > reduce > hold 只保存一条动作；
+    hold 评估嵌入动作 payload 的 holding_assessment，避免丢失分析上下文。
     传入 snapshot 用于补全 entry_price（推荐时价快照）；
     sector_lookup 是个 callable(code, name)→str，用于补全板块字段。
 
     向后兼容：snapshot 和 sector_lookup 均可省略，省略时 outcome 仅记录基础字段。
     """
-    rec_date = rec_date or date.today()
+    rec_date = rec_date or local_today()
     snapshot = snapshot or {}
+    db.query(RecommendationOutcome).filter(
+        RecommendationOutcome.run_id == run_id
+    ).delete(synchronize_session=False)
+    db.query(Recommendation).filter(
+        Recommendation.run_id == run_id
+    ).delete(synchronize_session=False)
+    db.flush()
 
     # 一次性 flush 所有 Recommendation 拿到自增主键，再批量写 outcome
     pending_outcomes = []  # (rec_obj, payload, rec_type, reduce_target)
@@ -152,30 +267,14 @@ def _save_recommendations(
         )
         db.add(obj)
         pending_outcomes.append((obj, rec, "buy"))
-    for rec in review_result.get("sell_recommendations", []):
+    for rec, rec_type in _canonical_review_records(review_result):
         obj = Recommendation(
-            run_id=run_id, rec_type="sell",
+            run_id=run_id, rec_type=rec_type,
             code=rec.get("code", ""), name=rec.get("name", ""),
             rec_json=json.dumps(rec, ensure_ascii=False),
         )
         db.add(obj)
-        pending_outcomes.append((obj, rec, "sell"))
-    for rec in review_result.get("reduce_recommendations", []):
-        obj = Recommendation(
-            run_id=run_id, rec_type="reduce",
-            code=rec.get("code", ""), name=rec.get("name", ""),
-            rec_json=json.dumps(rec, ensure_ascii=False),
-        )
-        db.add(obj)
-        pending_outcomes.append((obj, rec, "reduce"))
-    for rec in review_result.get("hold_reviews", []):
-        obj = Recommendation(
-            run_id=run_id, rec_type="hold",
-            code=rec.get("code", ""), name=rec.get("name", ""),
-            rec_json=json.dumps(rec, ensure_ascii=False),
-        )
-        db.add(obj)
-        pending_outcomes.append((obj, rec, "hold"))
+        pending_outcomes.append((obj, rec, rec_type))
 
     # 先 flush 拿主键
     db.flush()
@@ -216,6 +315,22 @@ def _save_outcomes(
         mid_th     = float(getattr(legacy_config, "MID_VALUE_THRESHOLD", 0) or 0)
     except Exception:
         pass
+
+    run = db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first()
+    market_data_date = market_snapshot_date_for_run(run) or rec_date
+    effective_date = rec_date if is_trading_day_safe(rec_date) else next_trading_day_safe(rec_date)
+    base_strategy_version = (
+        str(getattr(run, "strategy_version", "") or "").strip()
+        or settings.STRATEGY_VERSION
+    )
+    if run and not run.strategy_version:
+        run.strategy_version = base_strategy_version
+    strategy_version = compose_strategy_version(
+        base_strategy_version,
+        model_name,
+        high_th,
+        mid_th,
+    )
 
     for rec_obj, payload, rec_type in pending:
         code = rec_obj.code or ""
@@ -272,6 +387,11 @@ def _save_outcomes(
             name=rec_obj.name or "",
             rec_type=rec_type,
             rec_date=rec_date,
+            market_data_date=market_data_date,
+            effective_date=effective_date,
+            evaluation_price_source=(
+                "signal_snapshot" if effective_date == rec_date else "next_session_pending"
+            ),
             entry_price=entry_price,
             target_price=float(payload.get("target_price") or 0) or None,
             stop_loss=float(payload.get("stop_loss") or 0) or None,
@@ -288,5 +408,7 @@ def _save_outcomes(
             model_name=model_name,
             high_threshold=high_th or None,
             mid_threshold=mid_th or None,
+            strategy_version=strategy_version,
             source_keywords=source_keywords,
+            envelope_source="snapshot_close",
         ))

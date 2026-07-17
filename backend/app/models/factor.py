@@ -4,9 +4,9 @@
 """
 
 from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, Text, UniqueConstraint
-from sqlalchemy.sql import func
 
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class StockFactor(Base):
@@ -52,11 +52,15 @@ class StockFactor(Base):
     valuation_score = Column(Float)
     quality_score = Column(Float)
     composite_score = Column(Float)
+    data_confidence = Column(Float, default=100.0)
 
     source = Column(String(50), default="")
+    technical_as_of = Column(Date)
+    money_flow_as_of = Column(Date)
+    finance_as_of = Column(Date)
     data_quality = Column(String(20), default="partial")
     flags_json = Column(Text, default="[]")
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at = Column(DateTime, default=local_now)
+    updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
     __table_args__ = (UniqueConstraint("date", "code", name="uix_factor_date_code"),)

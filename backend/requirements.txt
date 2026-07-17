@@ -7,7 +7,7 @@ alembic>=1.13.0
 
 # Legacy dependencies
 openai>=1.30.0
-akshare>=1.18.64
+akshare==1.18.64
 adata>=2.9.5
 requests>=2.31.0
 feedparser>=6.0.0

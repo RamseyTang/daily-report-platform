@@ -44,7 +44,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 8   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 23   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -88,7 +88,7 @@ def init_db():
     from app.models import (  # noqa
         snapshot, analysis, position, config, task_log,
         stock_analysis, live_trading, recommendation_outcome,
-        daily_retrospect, factor, manual_ai, kline,
+        daily_retrospect, factor, manual_ai, kline, post_exit_outcome,
     )
     Base.metadata.create_all(bind=engine)
     _migrate_runtime_columns()
@@ -106,13 +106,29 @@ def _migrate_runtime_columns():
 
     def _ensure_column(table: str, column: str, ddl: str):
         """幂等加列：表不存在 → noop；列已存在 → noop。"""
-        if not insp.has_table(table):
+        local_insp = inspect(engine)
+        if not local_insp.has_table(table):
             return
-        cols = {c["name"] for c in insp.get_columns(table)}
+        cols = {c["name"] for c in local_insp.get_columns(table)}
         if column in cols:
             return
         with engine.begin() as conn:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+
+    def _shift_datetime_column(table: str, column: str, hours: int = 8):
+        """One-shot correction for old SQLite CURRENT_TIMESTAMP UTC values."""
+        if not insp.has_table(table):
+            return
+        cols = {c["name"] for c in insp.get_columns(table)}
+        if column not in cols:
+            return
+        modifier = f"+{hours} hours" if hours >= 0 else f"{hours} hours"
+        with engine.begin() as conn:
+            conn.execute(text(
+                f"UPDATE {table} "
+                f"SET {column} = datetime({column}, :modifier) "
+                f"WHERE {column} IS NOT NULL"
+            ), {"modifier": modifier})
 
     v = _get_schema_version()
     if v >= SCHEMA_HEAD:
@@ -202,6 +218,572 @@ def _migrate_runtime_columns():
         _ensure_column("live_trigger_candidates", "last_eval_json", "TEXT")
         _set_schema_version(8)
         log.info("[schema] 升级到 v8（LiveTriggerCandidate 结构化触发规则/生命周期）")
+
+    if v < 9:
+        # v9：统一时间口径到 Asia/Shanghai naive datetime。
+        # 旧模型大量使用 SQLite CURRENT_TIMESTAMP（UTC），同时服务代码用
+        # datetime.now()（本地时间）写 submitted/applied/started/completed，导致
+        # 同一流程内固定差 8 小时。模型层已改成 Python local_now()；这里仅把
+        # 历史上由 server_default 写出的审计时间一次性平移到本地口径。
+        for table, columns in {
+            "manual_ai_tasks": ("created_at",),
+            "live_accounts": ("created_at", "updated_at"),
+            "live_holdings": ("last_updated",),
+            "live_advices": ("created_at",),
+            "live_trades": ("traded_at",),
+            "live_trigger_candidates": ("created_at",),
+            "daily_retrospects": ("created_at", "updated_at"),
+            "analyzed_news": ("created_at",),
+            "ai_summaries": ("created_at",),
+            "recommendation_outcomes": ("created_at",),
+            "stock_analyses": ("created_at",),
+            "recommendations": ("created_at",),
+            "stock_factors": ("created_at", "updated_at"),
+            "stock_klines": ("created_at", "updated_at"),
+            "system_config": ("updated_at",),
+            "stock_snapshots": ("created_at",),
+            "task_logs": ("timestamp",),
+            "positions": ("created_at",),
+        }.items():
+            for column in columns:
+                _shift_datetime_column(table, column, hours=8)
+        _set_schema_version(9)
+        log.info("[schema] 升级到 v9（历史 UTC 审计时间平移到 Asia/Shanghai）")
+
+    if v < 10:
+        # v10：StockFactor 增加 data_confidence。
+        # 因子层现在会把资金流/财务/K线/估值缺失转成置信度，避免“缺数据但中性50分”
+        # 和“数据完整但一般”在 AI prompt 里看起来等价。
+        _ensure_column("stock_factors", "data_confidence", "FLOAT DEFAULT 100")
+        _set_schema_version(10)
+        log.info("[schema] 升级到 v10（StockFactor 数据置信度）")
+
+    if v < 11:
+        # v11：固化每个 AnalysisRun 实际使用的行情快照日期，并回填旧因子置信度。
+        # 非交易日运行时 run_date 是触发日，market_snapshot_date 是最近交易日；
+        # 后续 live/tracker/复盘统一读这个字段，避免各自推断。
+        _ensure_column("analysis_runs", "market_snapshot_date", "DATE")
+        if insp.has_table("analysis_runs") and insp.has_table("stock_snapshots"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE analysis_runs
+                    SET market_snapshot_date = (
+                        SELECT MAX(date)
+                        FROM stock_snapshots
+                        WHERE stock_snapshots.date <= analysis_runs.run_date
+                    )
+                    WHERE market_snapshot_date IS NULL
+                """))
+        _ensure_column("stock_factors", "data_confidence", "FLOAT DEFAULT 100")
+        if insp.has_table("stock_factors"):
+            # 与 factor_service._data_confidence 保持同一套缺失惩罚；旧行原来
+            # data_confidence=100，但 flags_json 已记录 sparse 原因，会误导 AI。
+            score_expr = """
+                100
+                - CASE WHEN flags_json LIKE '%history_short%' THEN 18 ELSE 0 END
+                - CASE WHEN flags_json LIKE '%technical_close_only%' THEN 16 ELSE 0 END
+                - CASE WHEN flags_json LIKE '%money_flow_missing%' THEN 14 ELSE 0 END
+                - CASE WHEN flags_json LIKE '%finance_missing%' THEN 16 ELSE 0 END
+                - CASE WHEN flags_json LIKE '%valuation_partial%' THEN 10 ELSE 0 END
+            """
+            with engine.begin() as conn:
+                result = conn.execute(text(f"""
+                    UPDATE stock_factors
+                    SET data_confidence = CASE
+                        WHEN ({score_expr}) < 35 THEN 35
+                        WHEN ({score_expr}) > 100 THEN 100
+                        ELSE ({score_expr})
+                    END
+                    WHERE flags_json IS NOT NULL
+                      AND flags_json NOT IN ('', '[]')
+                      AND (data_confidence IS NULL OR data_confidence >= 99.999)
+                """))
+            log.info("[schema] 旧 StockFactor 置信度回填 %s 行", result.rowcount)
+        _set_schema_version(11)
+        log.info("[schema] 升级到 v11（Run 行情日期 + 旧因子置信度回填）")
+
+    if v < 12:
+        # v12：新增 live_quote_samples 表。表由 Base.metadata.create_all 幂等创建；
+        # 用来持久化待触发池候选的分钟轮询价格，跨重启延续确认条件。
+        _set_schema_version(12)
+        log.info("[schema] 升级到 v12（LiveQuoteSample 分钟监控采样）")
+
+    if v < 13:
+        # v13：新增 post_exit_outcomes 表。表由 Base.metadata.create_all 幂等创建；
+        # 用于卖出/止损后的反事实复盘，判断卖出是否有效、止损是否过紧。
+        _set_schema_version(13)
+        log.info("[schema] 升级到 v13（PostExitOutcome 卖后复盘）")
+
+    if v < 14:
+        # v14：新闻来源证据链、卖后高低价口径，并清理同轮互相冲突的
+        # hold/reduce/sell 历史记录。hold_reviews 是持仓评估说明；同标的已有
+        # sell/reduce 时不能再作为独立 outcome 计入胜率。
+        _ensure_column("analyzed_news", "source_type", "TEXT")
+        _ensure_column("analyzed_news", "trust_level", "TEXT")
+        _ensure_column("analyzed_news", "merged_sources", "TEXT")
+        _ensure_column("analyzed_news", "source_count", "INTEGER DEFAULT 1")
+        _ensure_column("post_exit_outcomes", "envelope_source", "TEXT")
+        if insp.has_table("recommendation_outcomes"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    DELETE FROM recommendation_outcomes
+                    WHERE rec_type = 'hold'
+                      AND EXISTS (
+                          SELECT 1 FROM recommendation_outcomes AS stronger
+                          WHERE stronger.run_id = recommendation_outcomes.run_id
+                            AND stronger.code = recommendation_outcomes.code
+                            AND stronger.rec_type IN ('sell', 'reduce')
+                      )
+                """))
+                conn.execute(text("""
+                    DELETE FROM recommendation_outcomes
+                    WHERE rec_type = 'reduce'
+                      AND EXISTS (
+                          SELECT 1 FROM recommendation_outcomes AS stronger
+                          WHERE stronger.run_id = recommendation_outcomes.run_id
+                            AND stronger.code = recommendation_outcomes.code
+                            AND stronger.rec_type = 'sell'
+                      )
+                """))
+        if insp.has_table("recommendations"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    DELETE FROM recommendations
+                    WHERE rec_type = 'hold'
+                      AND EXISTS (
+                          SELECT 1 FROM recommendations AS stronger
+                          WHERE stronger.run_id = recommendations.run_id
+                            AND stronger.code = recommendations.code
+                            AND stronger.rec_type IN ('sell', 'reduce')
+                      )
+                """))
+                conn.execute(text("""
+                    DELETE FROM recommendations
+                    WHERE rec_type = 'reduce'
+                      AND EXISTS (
+                          SELECT 1 FROM recommendations AS stronger
+                          WHERE stronger.run_id = recommendations.run_id
+                            AND stronger.code = recommendations.code
+                            AND stronger.rec_type = 'sell'
+                      )
+                """))
+        _set_schema_version(14)
+        log.info("[schema] 升级到 v14（来源证据链/卖后高低价/推荐动作唯一性）")
+
+    if v < 15:
+        # 老新闻只能按原始 source 保守判断来源类型；历史多源列表无法还原，
+        # 不做虚假的 merged_sources 回填。
+        if insp.has_table("analyzed_news"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE analyzed_news
+                    SET source_type = CASE
+                        WHEN source IN ('上交所', '深交所', '巨潮公告')
+                            THEN 'official_filing'
+                        WHEN source LIKE '%研报%' OR source LIKE 'TradingEasy%'
+                            THEN 'third_party_research'
+                        ELSE 'market_news'
+                    END
+                    WHERE COALESCE(source_type, '') = ''
+                """))
+                conn.execute(text("""
+                    UPDATE analyzed_news
+                    SET trust_level = CASE
+                        WHEN source IN ('上交所', '深交所', '巨潮公告')
+                            THEN 'primary'
+                        ELSE 'secondary'
+                    END
+                    WHERE COALESCE(trust_level, '') = ''
+                """))
+                conn.execute(text("""
+                    UPDATE analyzed_news
+                    SET source_count = 1
+                    WHERE source_count IS NULL OR source_count < 1
+                """))
+        _set_schema_version(15)
+        log.info("[schema] 升级到 v15（历史新闻来源可信度保守回填）")
+
+    if v < 16:
+        # v16：冻结策略版本，并为 outcome 增加市场基准/超额收益字段。
+        # 历史记录只能标成 legacy cohort，不能冒充当前冻结策略。
+        _ensure_column("analysis_runs", "strategy_version", "TEXT")
+        _ensure_column("recommendation_outcomes", "strategy_version", "TEXT")
+        _ensure_column("recommendation_outcomes", "benchmark_name", "TEXT")
+        _ensure_column("recommendation_outcomes", "benchmark_quality", "TEXT")
+        for window in (1, 3, 5, 10):
+            _ensure_column("recommendation_outcomes", f"benchmark_{window}d", "FLOAT")
+            _ensure_column("recommendation_outcomes", f"excess_{window}d", "FLOAT")
+        if insp.has_table("analysis_runs"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE analysis_runs
+                    SET strategy_version = CASE
+                        WHEN id IN (
+                            SELECT DISTINCT run_id FROM manual_ai_tasks
+                            WHERE task_type = 'pipeline_decision'
+                              AND status = 'applied'
+                              AND run_id IS NOT NULL
+                        ) THEN 'legacy-manual-v0'
+                        ELSE 'legacy-api-v0'
+                    END
+                    WHERE COALESCE(strategy_version, '') = ''
+                """))
+        if insp.has_table("recommendation_outcomes"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET strategy_version = CASE
+                        WHEN model_name = 'manual/codex' THEN 'legacy-manual-v0'
+                        ELSE 'legacy-api-v0'
+                    END
+                    WHERE COALESCE(strategy_version, '') = ''
+                """))
+                conn.execute(text("""
+                    CREATE INDEX IF NOT EXISTS ix_recommendation_outcomes_strategy_version
+                    ON recommendation_outcomes(strategy_version)
+                """))
+        _set_schema_version(16)
+        log.info("[schema] 升级到 v16（策略版本冻结 + 基准超额收益）")
+
+    if v < 17:
+        # v17：持仓追踪分批减仓按完整生命周期加权，保留末次尾仓收益和
+        # 估算账户贡献，避免把“前面盈利减仓、最后尾仓亏损”整笔判成亏损。
+        _ensure_column("positions", "simple_exit_pnl", "FLOAT")
+        _ensure_column("positions", "initial_position_pct", "FLOAT")
+        _ensure_column("positions", "closed_position_weight_pct", "FLOAT")
+        _ensure_column("positions", "realized_account_contribution_pct", "FLOAT")
+        _ensure_column("positions", "performance_confidence", "TEXT")
+        _ensure_column("positions", "performance_basis", "TEXT")
+        _set_schema_version(17)
+        log.info("[schema] 升级到 v17（tracker 分批成交加权收益）")
+
+    if v < 18:
+        # v18：冻结建仓时证据等级、触发类型和策略版本，后续归因不再从理由文本猜测。
+        _ensure_column("positions", "evidence_level", "TEXT")
+        _ensure_column("positions", "entry_trigger_type", "TEXT")
+        _ensure_column("positions", "strategy_version", "TEXT")
+        _set_schema_version(18)
+        log.info("[schema] 升级到 v18（tracker 建仓证据与策略版本）")
+
+    if v < 19:
+        # v19：卖后复盘增加 5/10 日基准与超额收益，避免把大盘同步
+        # 上涨误判为“止损过紧”。
+        for column, ddl in {
+            "benchmark_name": "TEXT",
+            "benchmark_quality": "TEXT",
+            "benchmark_5d": "FLOAT",
+            "benchmark_10d": "FLOAT",
+            "excess_5d": "FLOAT",
+            "excess_10d": "FLOAT",
+        }.items():
+            _ensure_column("post_exit_outcomes", column, ddl)
+        _set_schema_version(19)
+        log.info("[schema] 升级到 v19（卖后复盘 5/10 日基准超额）")
+
+    if v < 20:
+        # v20：统一行情时点/来源契约，并隔离历史上错误落在周末的行情。
+        for table in ("stock_snapshots", "daily_indices"):
+            _ensure_column(table, "quote_at", "DATETIME")
+            _ensure_column(table, "captured_at", "DATETIME")
+            _ensure_column(table, "source", "TEXT")
+            _ensure_column(table, "market_phase", "TEXT DEFAULT 'unknown'")
+            _ensure_column(table, "is_final", "BOOLEAN DEFAULT 0")
+        _ensure_column("live_holdings", "current_price_at", "DATETIME")
+        _ensure_column("live_holdings", "current_price_source", "TEXT")
+        _ensure_column("positions", "current_price_at", "DATETIME")
+        _ensure_column("positions", "current_price_source", "TEXT")
+        for column, ddl in {
+            "market_snapshot_date": "DATE",
+            "quote_at": "DATETIME",
+            "price_source": "TEXT",
+            "factor_date": "DATE",
+            "news_window_end": "DATETIME",
+        }.items():
+            _ensure_column("stock_analyses", column, ddl)
+        for column, ddl in {
+            "market_data_date": "DATE",
+            "effective_date": "DATE",
+            "evaluation_price_source": "TEXT",
+            "envelope_source": "TEXT DEFAULT 'snapshot_close'",
+        }.items():
+            _ensure_column("recommendation_outcomes", column, ddl)
+        for column in ("technical_as_of", "money_flow_as_of", "finance_as_of"):
+            _ensure_column("stock_factors", column, "DATE")
+
+        if engine.dialect.name == "sqlite":
+            with engine.begin() as conn:
+                # 先归档再删除，避免修正交易日历时丢失旧数据审计证据。
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS _invalid_weekend_snapshots_v20 AS
+                    SELECT * FROM stock_snapshots WHERE 0
+                """))
+                conn.execute(text("""
+                    INSERT INTO _invalid_weekend_snapshots_v20
+                    SELECT * FROM stock_snapshots
+                    WHERE CAST(strftime('%w', date) AS INTEGER) IN (0, 6)
+                """))
+                removed = conn.execute(text("""
+                    DELETE FROM stock_snapshots
+                    WHERE CAST(strftime('%w', date) AS INTEGER) IN (0, 6)
+                """))
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS _invalid_weekend_indices_v20 AS
+                    SELECT * FROM daily_indices WHERE 0
+                """))
+                conn.execute(text("""
+                    INSERT INTO _invalid_weekend_indices_v20
+                    SELECT * FROM daily_indices
+                    WHERE CAST(strftime('%w', date) AS INTEGER) IN (0, 6)
+                """))
+                conn.execute(text("""
+                    DELETE FROM daily_indices
+                    WHERE CAST(strftime('%w', date) AS INTEGER) IN (0, 6)
+                """))
+
+                conn.execute(text("""
+                    UPDATE stock_snapshots
+                    SET quote_at = COALESCE(quote_at, datetime(date || ' 15:00:00')),
+                        captured_at = COALESCE(captured_at, created_at, datetime(date || ' 15:00:00')),
+                        source = COALESCE(NULLIF(source, ''), 'legacy_snapshot'),
+                        market_phase = CASE
+                            WHEN date(created_at) = date AND time(created_at) < '15:00:00'
+                                THEN 'intraday'
+                            ELSE 'close'
+                        END,
+                        is_final = CASE
+                            WHEN date(created_at) = date AND time(created_at) < '15:00:00'
+                                THEN 0
+                            ELSE 1
+                        END
+                """))
+                conn.execute(text("""
+                    UPDATE daily_indices
+                    SET quote_at = COALESCE(quote_at, datetime(date || ' 15:00:00')),
+                        captured_at = COALESCE(captured_at, datetime(date || ' 15:00:00')),
+                        source = COALESCE(NULLIF(source, ''), 'legacy_index'),
+                        market_phase = COALESCE(NULLIF(market_phase, ''), 'close'),
+                        is_final = 1
+                """))
+                conn.execute(text("""
+                    UPDATE live_holdings
+                    SET current_price_at = COALESCE(current_price_at, last_updated),
+                        current_price_source = COALESCE(NULLIF(current_price_source, ''), 'legacy_holding')
+                    WHERE current_price IS NOT NULL
+                """))
+                conn.execute(text("""
+                    UPDATE positions
+                    SET current_price_at = COALESCE(
+                            current_price_at,
+                            datetime(last_updated || ' 15:00:00')
+                        ),
+                        current_price_source = COALESCE(NULLIF(current_price_source, ''), 'legacy_tracker')
+                    WHERE current_price IS NOT NULL
+                """))
+                conn.execute(text("""
+                    UPDATE stock_analyses
+                    SET market_snapshot_date = COALESCE(
+                            market_snapshot_date,
+                            (SELECT MAX(s.date) FROM stock_snapshots s
+                             WHERE s.code = stock_analyses.code
+                               AND s.date <= stock_analyses.analysis_date)
+                        ),
+                        price_source = COALESCE(NULLIF(price_source, ''), 'legacy_snapshot'),
+                        news_window_end = COALESCE(news_window_end, created_at)
+                """))
+                conn.execute(text("""
+                    UPDATE stock_analyses
+                    SET quote_at = COALESCE(quote_at, datetime(market_snapshot_date || ' 15:00:00')),
+                        factor_date = COALESCE(factor_date, market_snapshot_date)
+                    WHERE market_snapshot_date IS NOT NULL
+                """))
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET market_data_date = COALESCE(
+                            market_data_date,
+                            (SELECT market_snapshot_date FROM analysis_runs r
+                             WHERE r.id = recommendation_outcomes.run_id),
+                            rec_date
+                        ),
+                        effective_date = COALESCE(effective_date, execution_date, rec_date),
+                        evaluation_price_source = COALESCE(
+                            NULLIF(evaluation_price_source, ''),
+                            CASE WHEN execution_date IS NOT NULL THEN 'execution' ELSE 'signal_snapshot' END
+                        )
+                """))
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET effective_date = NULL,
+                        execution_date = CASE WHEN rec_type = 'buy' THEN execution_date ELSE NULL END,
+                        execution_price = CASE WHEN rec_type = 'buy' THEN execution_price ELSE NULL END,
+                        evaluation_price_source = 'next_session_pending',
+                        pnl_1d = NULL, pnl_3d = NULL, pnl_5d = NULL, pnl_10d = NULL,
+                        price_1d = NULL, price_3d = NULL, price_5d = NULL, price_10d = NULL,
+                        benchmark_1d = NULL, benchmark_3d = NULL,
+                        benchmark_5d = NULL, benchmark_10d = NULL,
+                        excess_1d = NULL, excess_3d = NULL,
+                        excess_5d = NULL, excess_10d = NULL,
+                        max_gain_pct = NULL, max_loss_pct = NULL,
+                        hit_target = 0, hit_stop = 0
+                    WHERE CAST(strftime('%w', rec_date) AS INTEGER) IN (0, 6)
+                      AND rec_type != 'buy'
+                """))
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET envelope_source = COALESCE(NULLIF(envelope_source, ''), 'snapshot_close')
+                """))
+                conn.execute(text("""
+                    UPDATE stock_factors
+                    SET technical_as_of = COALESCE(technical_as_of, date)
+                """))
+                # 旧版周末复盘会覆盖最近交易日行。无法恢复被覆盖正文，只能归档
+                # 错误行并移出正式看板，避免继续反哺后续分析。
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS _invalid_weekend_retrospects_v20 AS
+                    SELECT * FROM daily_retrospects WHERE 0
+                """))
+                conn.execute(text("""
+                    INSERT INTO _invalid_weekend_retrospects_v20
+                    SELECT * FROM daily_retrospects
+                    WHERE json_valid(metrics_json)
+                      AND json_extract(metrics_json, '$.mode') = 'weekend_or_holiday'
+                """))
+                conn.execute(text("""
+                    DELETE FROM daily_retrospects
+                    WHERE json_valid(metrics_json)
+                      AND json_extract(metrics_json, '$.mode') = 'weekend_or_holiday'
+                """))
+            log.info("[schema] 归档并移除周末 StockSnapshot %s 行", removed.rowcount)
+
+        _set_schema_version(20)
+        log.info("[schema] 升级到 v20（行情时点契约/周末数据隔离）")
+
+    if v < 21:
+        # 对已执行初版 v20 的库做最终对账；周末复盘不再进入学习闭环，
+        # 周末信号清空旧指标后由 backfill 按下一交易日重新起算。
+        _ensure_column("recommendation_outcomes", "envelope_source", "TEXT DEFAULT 'snapshot_close'")
+        if engine.dialect.name == "sqlite":
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS _invalid_weekend_retrospects_v20 AS
+                    SELECT * FROM daily_retrospects WHERE 0
+                """))
+                conn.execute(text("""
+                    INSERT INTO _invalid_weekend_retrospects_v20
+                    SELECT * FROM daily_retrospects
+                    WHERE json_valid(metrics_json)
+                      AND json_extract(metrics_json, '$.mode') = 'weekend_or_holiday'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM _invalid_weekend_retrospects_v20 archived
+                          WHERE archived.id = daily_retrospects.id
+                      )
+                """))
+                conn.execute(text("""
+                    DELETE FROM daily_retrospects
+                    WHERE json_valid(metrics_json)
+                      AND json_extract(metrics_json, '$.mode') = 'weekend_or_holiday'
+                """))
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET effective_date = NULL,
+                        execution_date = NULL,
+                        execution_price = NULL,
+                        evaluation_price_source = 'next_session_pending',
+                        pnl_1d = NULL, pnl_3d = NULL, pnl_5d = NULL, pnl_10d = NULL,
+                        price_1d = NULL, price_3d = NULL, price_5d = NULL, price_10d = NULL,
+                        benchmark_1d = NULL, benchmark_3d = NULL,
+                        benchmark_5d = NULL, benchmark_10d = NULL,
+                        excess_1d = NULL, excess_3d = NULL,
+                        excess_5d = NULL, excess_10d = NULL,
+                        max_gain_pct = NULL, max_loss_pct = NULL,
+                        hit_target = 0, hit_stop = 0
+                    WHERE CAST(strftime('%w', rec_date) AS INTEGER) IN (0, 6)
+                      AND rec_type != 'buy'
+                """))
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET envelope_source = COALESCE(NULLIF(envelope_source, ''), 'snapshot_close')
+                """))
+        _set_schema_version(21)
+        log.info("[schema] 升级到 v21（周末复盘/outcome 对账）")
+
+    if v < 22:
+        # v22：把持有周期从展示标签升级为可执行计划，并把候选有效期与持仓期拆开。
+        for column, ddl in {
+            "horizon": "TEXT",
+            "planned_min_trading_days": "INTEGER",
+            "planned_max_trading_days": "INTEGER",
+            "review_interval_trading_days": "INTEGER",
+            "hard_stop_loss": "FLOAT",
+            "soft_stop_loss": "FLOAT",
+            "thesis_invalidation": "TEXT",
+            "max_total_position_pct": "FLOAT",
+            "exit_reason_category": "TEXT",
+            "actual_trading_days": "INTEGER",
+            "premature_exit": "BOOLEAN DEFAULT 0",
+        }.items():
+            _ensure_column("positions", column, ddl)
+        _ensure_column("live_trigger_candidates", "candidate_valid_days", "INTEGER DEFAULT 21")
+        if insp.has_table("positions"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE positions
+                    SET horizon = CASE
+                            WHEN holding_type LIKE '%短%' OR holding_type LIKE '%周%' THEN 'short'
+                            WHEN holding_type LIKE '%3-6%' OR holding_type LIKE '%长%' OR holding_type LIKE '%6月%' THEN 'long'
+                            ELSE 'medium'
+                        END,
+                        planned_min_trading_days = CASE
+                            WHEN holding_type LIKE '%短%' OR holding_type LIKE '%周%' THEN 5
+                            WHEN holding_type LIKE '%3-6%' OR holding_type LIKE '%长%' OR holding_type LIKE '%6月%' THEN 60
+                            ELSE 20
+                        END,
+                        planned_max_trading_days = CASE
+                            WHEN holding_type LIKE '%短%' OR holding_type LIKE '%周%' THEN 15
+                            WHEN holding_type LIKE '%3-6%' OR holding_type LIKE '%长%' OR holding_type LIKE '%6月%' THEN 180
+                            ELSE 60
+                        END,
+                        review_interval_trading_days = CASE
+                            WHEN holding_type LIKE '%短%' OR holding_type LIKE '%周%' THEN 1
+                            WHEN holding_type LIKE '%3-6%' OR holding_type LIKE '%长%' OR holding_type LIKE '%6月%' THEN 5
+                            ELSE 3
+                        END,
+                        hard_stop_loss = COALESCE(hard_stop_loss, stop_loss),
+                        max_total_position_pct = CASE
+                            WHEN holding_type LIKE '%短%' OR holding_type LIKE '%周%' THEN 5
+                            WHEN holding_type LIKE '%3-6%' OR holding_type LIKE '%长%' OR holding_type LIKE '%6月%' THEN 12
+                            ELSE 8
+                        END
+                    WHERE horizon IS NULL OR horizon = ''
+                """))
+        if insp.has_table("live_trigger_candidates"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE live_trigger_candidates
+                    SET candidate_valid_days = COALESCE(candidate_valid_days, max_active_days, 21)
+                """))
+        _set_schema_version(22)
+        log.info("[schema] 升级到 v22（结构化持有周期/候选有效期/提前退出审计）")
+
+    if v < 23:
+        # 旧记录先按已有 days_held 建审计基线；tracker 加载后会按交易日精确重算。
+        if insp.has_table("positions"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE positions
+                    SET actual_trading_days = COALESCE(actual_trading_days, days_held, 0),
+                        exit_reason_category = COALESCE(NULLIF(exit_reason_category, ''), CASE
+                            WHEN exit_reason LIKE '%证伪%' OR exit_reason LIKE '%逻辑失效%' THEN 'thesis_invalidated'
+                            WHEN exit_reason LIKE '%止盈%' OR exit_reason LIKE '%目标价%' THEN 'take_profit'
+                            WHEN exit_reason LIKE '%止损%' OR exit_reason LIKE '%跌破%' OR exit_reason LIKE '%破位%' THEN 'soft_stop'
+                            ELSE 'tactical_exit'
+                        END),
+                        premature_exit = CASE
+                            WHEN COALESCE(actual_trading_days, days_held, 0) < COALESCE(planned_min_trading_days, 20)
+                            THEN 1 ELSE 0 END
+                    WHERE status = 'closed'
+                """))
+        _set_schema_version(23)
+        log.info("[schema] 升级到 v23（历史持有周期审计基线）")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

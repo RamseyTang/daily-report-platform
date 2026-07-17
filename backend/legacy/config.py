@@ -72,6 +72,7 @@ NEWS_SOURCES = {
     "cls_telegraph":         True,   # 财联社电报
     "announcement":          True,   # 上市公司公告
     "research_report":       True,   # 研报摘要
+    "tradingeasy_report":    True,   # TradingEasy 登录后短线挖掘研报
     "sina_rss":              True,   # 新浪财经RSS
     "sina_global_news":      True,   # 新浪7x24全局快讯
     "futu_news":             True,   # 富途快讯
@@ -103,7 +104,8 @@ SINA_RSS_FEEDS = [
 
 # 每次采集最大新闻条数（0=不限制，只做时效性过滤）
 MAX_NEWS_COUNT = 0        # 不强制截断，由时效性过滤控制
-NEWS_MAX_AGE_HOURS = 24   # 严格 24 小时内（之前 48h 会带入大量旧公告）
+# 仅保留旧配置兼容；主流程现按“上次启动时间 → 本次采集时间”的增量窗口过滤。
+NEWS_MAX_AGE_HOURS = 24
 try:
     # 新闻源文件缓存：默认 -1 表示当天缓存不过期（文件名按日期隔日自然换新），
     # 避免一次 AI 分析耗时超过 900s 后，继续流程又触发整批新闻重采。

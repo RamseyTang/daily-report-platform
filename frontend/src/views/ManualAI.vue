@@ -69,6 +69,17 @@
             </div>
           </div>
 
+          <div v-if="hasScoringThresholds" class="scoring-threshold-panel">
+            <div>
+              <span>新闻打分阈值</span>
+              <strong>
+                高价值 ≥ {{ scoringThresholds.high_value_threshold }}
+                · 中价值 ≥ {{ scoringThresholds.mid_value_threshold }}
+              </strong>
+            </div>
+            <p>{{ scoringConfig.note || '按当前 task 记录的运行配置统计，不使用代码默认值。' }}</p>
+          </div>
+
           <div v-if="hasAuditPanel" class="audit-panel">
             <div class="audit-card warning-card">
               <div class="audit-title">分析前检查</div>
@@ -255,6 +266,13 @@ const refreshingAudit = ref(false)
 
 const canApply = computed(() => selected.value && ['submitted', 'failed'].includes(selected.value.status))
 const inputPayload = computed(() => selected.value?.input_json || {})
+const scoringConfig = computed(() => inputPayload.value?.scoring_config || {})
+const scoringThresholds = computed(() => scoringConfig.value?.thresholds || {})
+const hasScoringThresholds = computed(() => Boolean(
+  selected.value?.task_type === 'pipeline_scoring' &&
+  scoringThresholds.value?.high_value_threshold !== undefined &&
+  scoringThresholds.value?.mid_value_threshold !== undefined,
+))
 const guardrails = computed(() => inputPayload.value?.workflow_guardrails || selected.value?.schema?.workflow_guardrails || {})
 const stateAudit = computed(() => inputPayload.value?.state_audit || {})
 const auditWarnings = computed(() => [
@@ -435,6 +453,35 @@ onMounted(async () => {
   margin: 6px 0 0;
   color: #6b7280;
   font-size: 13px;
+}
+.scoring-threshold-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  margin: 14px 0 10px;
+  border: 1px solid #f59e0b;
+  border-radius: 14px;
+  padding: 12px 14px;
+  background: linear-gradient(135deg, #fff7ed, #ffffff);
+}
+.scoring-threshold-panel span {
+  display: block;
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 800;
+  margin-bottom: 4px;
+}
+.scoring-threshold-panel strong {
+  color: #111827;
+  font-size: 15px;
+}
+.scoring-threshold-panel p {
+  margin: 0;
+  max-width: 430px;
+  color: #78350f;
+  font-size: 12px;
+  line-height: 1.55;
 }
 .mode-grid {
   display: grid;
@@ -625,6 +672,7 @@ onMounted(async () => {
 @media (max-width: 900px) {
   .mode-grid, .workspace { grid-template-columns: 1fr; }
   .mode-head, .detail-head { flex-direction: column; }
+  .scoring-threshold-panel { flex-direction: column; }
   .detail-actions { width: 100%; justify-content: space-between; }
   .audit-panel { grid-template-columns: 1fr; }
   .wide-card { grid-column: span 1; }

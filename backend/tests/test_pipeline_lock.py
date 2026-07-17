@@ -57,3 +57,30 @@ def test_lock_released_on_setup_failure(app_module, auth_headers):
     got = pipeline_mod._pipeline_lock.acquire(blocking=False)
     assert got, "异常分支必须释放锁，否则下次 trigger 永久 409"
     pipeline_mod._pipeline_lock.release()
+
+
+def test_rerun_does_not_reuse_deleted_run_id(client, db, auth_headers):
+    from app.api import pipeline as pipeline_mod
+    from app.models.analysis import AnalysisRun
+    from app.models.manual_ai import ManualAITask
+    from app.utils.time_utils import local_today
+
+    old = AnalysisRun(run_date=local_today(), status="completed", trigger="test")
+    db.add(old)
+    db.flush()
+    old_id = old.id
+    db.add(ManualAITask(task_type="phase_c", run_id=old_id, status="applied"))
+    db.commit()
+
+    try:
+        with patch.object(pipeline_mod.threading, "Thread") as thread_cls:
+            response = client.post("/api/pipeline/run", headers=auth_headers)
+            thread_cls.return_value.start.assert_called_once()
+        assert response.status_code == 200
+        new_id = response.json()["data"]["run_id"]
+        assert new_id > old_id
+        assert db.query(ManualAITask).filter_by(run_id=old_id).count() == 1
+        assert db.query(AnalysisRun).filter_by(id=new_id).count() == 1
+    finally:
+        if pipeline_mod._pipeline_lock.locked():
+            pipeline_mod._pipeline_lock.release()

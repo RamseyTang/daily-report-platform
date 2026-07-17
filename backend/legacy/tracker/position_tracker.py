@@ -11,8 +11,30 @@ tracker/position_tracker.py
 import json
 import logging
 import os
+from copy import deepcopy
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+
+try:
+    from .holding_horizon import (
+        approve_initial_position,
+        classify_exit_reason,
+        early_exit_policy,
+        PROTECTED_EARLY_EXIT_CATEGORIES,
+        normalize_holding_plan,
+        position_pct,
+        trading_days_between,
+    )
+except ImportError:
+    from tracker.holding_horizon import (
+        approve_initial_position,
+        classify_exit_reason,
+        early_exit_policy,
+        PROTECTED_EARLY_EXIT_CATEGORIES,
+        normalize_holding_plan,
+        position_pct,
+        trading_days_between,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +53,56 @@ def _nf(v, default: float = 0.0) -> float:
         return float(m.group()) if m else default
 
 
+def _is_next_quote_exit_condition(value: str) -> bool:
+    """兼容旧文本，把无条件退出归一为可执行标志。"""
+    text = str(value or "").replace(" ", "").lower()
+    return "退出" in text and any(marker in text for marker in (
+        "按最新snapshot", "按最新快照", "下个交易日刷新后", "下一有效行情", "下一次有效行情",
+    ))
+
+
 class PositionTracker:
     """买卖推荐追踪 & 收益率计算"""
 
     def __init__(self):
         self._data = self._load()
+        if self._normalize_horizon_data():
+            self._save()
+
+    def _normalize_horizon_data(self) -> bool:
+        """Backfill old tracker JSON without changing historical position sizes."""
+        changed = False
+        for bucket in ("open", "closed", "watchlist", "watchlist_archive"):
+            for item in self._data.get(bucket, []):
+                plan = normalize_holding_plan(item.get("holding_type"), item)
+                for key, value in plan.items():
+                    if item.get(key) in (None, "", 0):
+                        item[key] = value
+                        changed = True
+                if bucket == "closed":
+                    actual_days = trading_days_between(item.get("entry_date"), item.get("exit_date"))
+                    category = item.get("exit_reason_category") or classify_exit_reason(
+                        item.get("exit_reason"),
+                        exit_price=item.get("exit_price"),
+                        hard_stop_loss=item.get("hard_stop_loss") or item.get("stop_loss"),
+                    )
+                    historical = {
+                        "actual_trading_days": actual_days,
+                        "days_held": actual_days,
+                        "exit_reason_category": category,
+                        "premature_exit": actual_days < plan["planned_min_trading_days"],
+                    }
+                    for key, value in historical.items():
+                        if item.get(key) != value:
+                            item[key] = value
+                            changed = True
+        for bucket in ("pending_sells", "pending_sells_archive"):
+            for item in self._data.get(bucket, []):
+                valid_days = int(item.get("candidate_valid_days") or item.get("max_active_days") or 21)
+                if item.get("candidate_valid_days") != valid_days:
+                    item["candidate_valid_days"] = valid_days
+                    changed = True
+        return changed
 
     # ──────────────────────────────────────────────────────────
     # 持久化
@@ -69,6 +136,10 @@ class PositionTracker:
         news_title:    str = "",
         report_date:   str = "",
         source_watchlist_item_id: str = "",
+        evidence_level: str = "",
+        entry_trigger_type: str = "",
+        strategy_version: str = "",
+        holding_plan: Optional[Dict] = None,
     ) -> Dict:
         """记录一笔买入推荐"""
         def _nf(v, default=0.0):
@@ -81,6 +152,22 @@ class PositionTracker:
         entry_price  = _nf(entry_price)
         target_price = _nf(target_price)
         stop_loss    = _nf(stop_loss)
+        raw_plan = holding_plan or {}
+        plan_source = {
+            key: raw_plan.get(key)
+            for key in (
+                "horizon", "holding_type", "hard_stop_loss", "soft_stop_loss",
+                "thesis_invalidation", "invalidate_condition", "candidate_valid_days",
+                "max_active_days", "stop_loss",
+            )
+            if raw_plan.get(key) not in (None, "")
+        }
+        plan_source.update({
+            "holding_type": plan_source.get("holding_type") or holding_type,
+            "stop_loss": plan_source.get("stop_loss") or stop_loss,
+        })
+        plan = normalize_holding_plan(holding_type, plan_source)
+        initial_position_pct = self._parse_position_pct(position_size)
 
         today = datetime.now().strftime("%Y-%m-%d")
         pos = {
@@ -95,7 +182,8 @@ class PositionTracker:
             "target_price":  target_price,
             "stop_loss":     stop_loss,
             "position_size": position_size,
-            "holding_type":  holding_type,
+            "initial_position_pct": initial_position_pct,
+            "holding_type":  plan["holding_type"],
             "status":        "open",
             "current_price": entry_price,
             "highest_price": entry_price,
@@ -107,6 +195,10 @@ class PositionTracker:
             "exit_reason":   None,
             "realized_pnl":  None,
             "source_watchlist_item_id": source_watchlist_item_id or "",
+            "evidence_level": evidence_level or "",
+            "entry_trigger_type": entry_trigger_type or "",
+            "strategy_version": strategy_version or "",
+            **plan,
         }
         self._data["open"].append(pos)
         self._ensure_stop_loss_pending_sell(pos)
@@ -117,7 +209,7 @@ class PositionTracker:
     def _ensure_stop_loss_pending_sell(self, pos: Dict) -> Optional[Dict]:
         """开仓后自动生成硬止损待卖项，统一交给分钟监控确认/执行。"""
         entry_price = _nf(pos.get("entry_price"))
-        stop_loss = _nf(pos.get("stop_loss"))
+        stop_loss = _nf(pos.get("hard_stop_loss") or pos.get("stop_loss"))
         if entry_price <= 0 or stop_loss <= 0:
             return None
         if stop_loss >= entry_price:
@@ -162,11 +254,15 @@ class PositionTracker:
         trigger_condition:    str = "",   # "突破 60 / 大盘止跌 / 一季报披露" 等
         invalidate_condition: str = "",   # 推翻该假设的条件（一旦满足应立即下架）
         catalyst_eta_days: int = 0,       # 催化剂预计 N 天内发生（>0 才生效）
-        max_active_days:   int = 21,      # 超过 N 天未触发自动 archive，默认 3 周
+        max_active_days:   int = 21,      # 超过 N 个交易日未触发自动 archive，默认 3 周
         run_id: int = 0,                  # 来源 pipeline run，便于实盘桥接同轮分析
         trigger_rule: Optional[Dict] = None,       # 机器可判定结构化触发规则
         lifecycle_status: str = "watching",        # watching / blocked / archived / triggered
         lifecycle_reason: str = "",
+        evidence_level: str = "",
+        strategy_version: str = "",
+        candidate_valid_days: int = 0,
+        holding_plan: Optional[Dict] = None,
     ) -> Dict:
         """将非交易日推荐加入待买区，等下一个交易日评估后买入。
 
@@ -208,10 +304,32 @@ class PositionTracker:
             catalyst_eta = max(0, int(catalyst_eta_days or 0))
         except (TypeError, ValueError):
             catalyst_eta = 0
-        try:
-            max_days = max(1, int(max_active_days or 21))
-        except (TypeError, ValueError):
-            max_days = 21
+        raw_plan = holding_plan or {}
+        plan_source = {
+            key: raw_plan.get(key)
+            for key in (
+                "horizon", "holding_type", "hard_stop_loss", "soft_stop_loss",
+                "thesis_invalidation", "invalidate_condition", "candidate_valid_days",
+                "max_active_days", "stop_loss",
+            )
+            if raw_plan.get(key) not in (None, "")
+        }
+        plan_source.update({
+            "holding_type": plan_source.get("holding_type") or holding_type,
+            "stop_loss": plan_source.get("stop_loss") or stop_loss,
+            "invalidate_condition": plan_source.get("invalidate_condition") or invalidate_condition,
+            "candidate_valid_days": candidate_valid_days or plan_source.get("candidate_valid_days") or max_active_days,
+        })
+        plan = normalize_holding_plan(holding_type, plan_source)
+        max_days = plan["candidate_valid_days"]
+        sizing = approve_initial_position(
+            position_size,
+            horizon=plan["horizon"],
+            ref_price=ref_price,
+            stop_loss=stop_loss,
+            evidence_level=evidence_level,
+        )
+        approved_position_size = self._format_position_pct(sizing["approved_position_pct"])
 
         if run_id:
             item_id = f"watch_{code}_{today}_run{int(run_id or 0)}"
@@ -220,6 +338,8 @@ class PositionTracker:
             seq = len(self._data.get("watchlist", [])) + len(self._data.get("watchlist_archive", []))
             item_id = f"watch_{code}_{today}_{seq}"
 
+        normalized_rule = trigger_rule if isinstance(trigger_rule, dict) else {}
+        normalized_evidence = str(evidence_level or "").upper()
         item = {
             "id":                 item_id,
             "code":               code,
@@ -229,8 +349,8 @@ class PositionTracker:
             "news_title":         news_title,
             "target_price":       target_price,
             "stop_loss":          stop_loss,
-            "position_size":      position_size,
-            "holding_type":       holding_type,
+            "position_size":      approved_position_size,
+            "holding_type":       plan["holding_type"],
             "catalyst":           catalyst,
             "recommend_date":     recommend_date or today,
             "status":             "watching",      # watching → confirmed → dismissed → expired → archived
@@ -244,9 +364,21 @@ class PositionTracker:
             "invalidate_condition": invalidate_condition or "",
             "catalyst_eta_days":    catalyst_eta,    # 0 表示未指定
             "max_active_days":      max_days,
+            "candidate_valid_days": max_days,
             "run_id":               int(run_id or 0),
-            "trigger_rule":         trigger_rule if isinstance(trigger_rule, dict) else {},
+            "trigger_rule":         normalized_rule,
+            "evidence_level":       normalized_evidence,
+            "entry_trigger_type":   str(normalized_rule.get("trigger_type") or "text"),
+            "strategy_version":     strategy_version or "",
+            **plan,
+            **sizing,
         }
+        if sizing["approved_position_pct"] + 1e-9 < sizing["requested_position_pct"]:
+            item["position_limit_warning"] = (
+                f"建议 {sizing['requested_position_pct']:g}% 已按"
+                f"{sizing['position_adjustment_reason'] or '风险预算'}调整为 "
+                f"{sizing['approved_position_pct']:g}%"
+            )
         self._data["watchlist"].append(item)
         self._save()
         kind = "加仓" if is_add_position else "新建仓"
@@ -276,22 +408,22 @@ class PositionTracker:
         newly_archived: List[Dict] = []
         kept: List[Dict] = []
         for item in watchlist:
-            # 只盯 watching 状态；其它状态由各自路径处理
-            if item.get("status") != "watching":
+            # 涨幅偏离只代表暂不追，仍需参与交易日有效期检查。
+            if item.get("status") not in ("watching", "price_deviated"):
                 kept.append(item)
                 continue
             added = item.get("added_date") or item.get("recommend_date") or today_str
             try:
-                age_days = (today_dt - datetime.strptime(added, "%Y-%m-%d")).days
+                age_days = trading_days_between(added, today_dt.date())
             except Exception:
                 age_days = 0
-            max_days = int(item.get("max_active_days") or 21)
+            max_days = int(item.get("candidate_valid_days") or item.get("max_active_days") or 21)
             if age_days >= max_days:
                 item["status"] = "archived"
                 item["lifecycle_status"] = "archived"
                 item["archived_date"] = today_str
                 item["archive_reason"] = (
-                    f"超过 {max_days} 天未触发买入条件（已观察 {age_days} 天）"
+                    f"超过 {max_days} 个交易日未触发买入条件（已观察 {age_days} 个交易日）"
                 )
                 item["lifecycle_reason"] = item["archive_reason"]
                 newly_archived.append(item)
@@ -374,6 +506,7 @@ class PositionTracker:
                 news_title    = item["news_title"],
                 report_date   = item["recommend_date"],
                 source_watchlist_item_id = item.get("id", ""),
+                holding_plan=item,
             )
             item["status"] = "confirmed"
             activated.append(pos)
@@ -412,16 +545,42 @@ class PositionTracker:
         allowed = {
             "trigger_condition", "invalidate_condition", "trigger_rule",
             "lifecycle_status", "lifecycle_reason", "catalyst",
-            "catalyst_eta_days", "max_active_days", "target_price",
+            "catalyst_eta_days", "max_active_days", "candidate_valid_days", "target_price",
             "stop_loss", "position_size", "holding_type",
+            "evidence_level", "entry_trigger_type", "strategy_version",
+            "horizon", "planned_min_trading_days", "planned_max_trading_days",
+            "review_interval_trading_days", "hard_stop_loss", "soft_stop_loss",
+            "thesis_invalidation", "max_total_position_pct",
         }
         for item in self._data.get("watchlist", []):
             if item.get("id") != item_id:
                 continue
+            server_owned = {
+                "planned_min_trading_days", "planned_max_trading_days",
+                "review_interval_trading_days", "max_total_position_pct",
+            }
             for key, value in fields.items():
                 if key not in allowed or value is None or value == "" or value == {} or value == []:
                     continue
+                if key in server_owned:
+                    continue
                 item[key] = value
+            if fields.get("candidate_valid_days"):
+                item["max_active_days"] = int(fields["candidate_valid_days"])
+            elif fields.get("max_active_days"):
+                item["candidate_valid_days"] = int(fields["max_active_days"])
+            if fields.get("horizon") or fields.get("holding_type"):
+                item.update(normalize_holding_plan(
+                    fields.get("holding_type") or item.get("holding_type"),
+                    {
+                        "horizon": fields.get("horizon") or item.get("horizon"),
+                        "holding_type": fields.get("holding_type") or item.get("holding_type"),
+                        "candidate_valid_days": item.get("candidate_valid_days"),
+                        "hard_stop_loss": item.get("hard_stop_loss") or item.get("stop_loss"),
+                        "soft_stop_loss": item.get("soft_stop_loss"),
+                        "thesis_invalidation": item.get("thesis_invalidation"),
+                    },
+                ))
             item["last_lifecycle_review_at"] = datetime.now().isoformat(timespec="seconds")
             self._save()
             return item
@@ -452,6 +611,10 @@ class PositionTracker:
                 item["trigger_eval_note"] = note or ""
                 if lifecycle_status:
                     item["lifecycle_status"] = lifecycle_status
+                    if lifecycle_status == "price_deviated":
+                        item["status"] = "price_deviated"
+                    elif lifecycle_status == "watching" and item.get("status") == "price_deviated":
+                        item["status"] = "watching"
                 if lifecycle_reason:
                     item["lifecycle_reason"] = lifecycle_reason
                 if isinstance(trigger_rule, dict) and trigger_rule:
@@ -585,6 +748,10 @@ class PositionTracker:
                 news_title=target["news_title"],
                 report_date=target["recommend_date"],
                 source_watchlist_item_id=target.get("id", ""),
+                evidence_level=target.get("evidence_level", ""),
+                entry_trigger_type=target.get("entry_trigger_type", ""),
+                strategy_version=target.get("strategy_version", ""),
+                holding_plan=target,
             )
             target["status"] = "confirmed"
             target["lifecycle_status"] = "triggered"
@@ -625,6 +792,238 @@ class PositionTracker:
         m = _re.search(r"(\d+(?:\.\d+)?)", str(size_str or ""))
         return float(m.group(1)) if m else 0.0
 
+    @staticmethod
+    def _format_position_pct(pct: float) -> str:
+        if pct <= 0:
+            return ""
+        rounded = round(float(pct), 1)
+        if abs(rounded - round(rounded)) < 1e-9:
+            return f"累计{int(round(rounded))}%"
+        return f"累计{rounded:.1f}%"
+
+    @staticmethod
+    def _format_remaining_position_pct(pct: float) -> str:
+        """保留尾仓小数，避免 0.5% 被格式化成误导性的“剩余0%”."""
+        if pct <= 0:
+            return "剩余0%"
+        rounded = round(float(pct), 1)
+        if abs(rounded - round(rounded)) < 1e-9:
+            return f"剩余{int(round(rounded))}%"
+        return f"剩余{rounded:.1f}%"
+
+    @classmethod
+    def _reduce_target_pct(cls, text: str, current_pct: float) -> float:
+        """Parse a reduce-to instruction into the remaining position percent."""
+        target = cls._resolve_reduce_target_pct(text, current_pct)
+        return target if target is not None else 0.0
+
+    @staticmethod
+    def _resolve_reduce_target_pct(text: str, current_pct: float) -> Optional[float]:
+        """Return a parsed remaining-position target, or None when ambiguous."""
+        import re as _re
+
+        values = [float(v) for v in _re.findall(r"(\d+(?:\.\d+)?)\s*%", str(text or ""))]
+        if values:
+            return max(values) if len(values) >= 2 else values[0]
+        if "半" in str(text or "") and current_pct > 0:
+            return current_pct / 2
+        return None
+
+    @classmethod
+    def normalize_position_notes(
+        cls,
+        notes,
+        *,
+        initial_pct: float,
+        entry_price: float = 0.0,
+    ) -> Tuple[List[Dict], Dict]:
+        """Replay legacy position notes without allowing a reduce to add exposure."""
+        normalized = deepcopy(notes) if isinstance(notes, list) else []
+        current_pct = max(0.0, _nf(initial_pct))
+        stats = {"changed": 0, "executed_reduces": 0, "noop_reduces": 0, "invalid_reduces": 0}
+
+        for note in normalized:
+            if not isinstance(note, dict):
+                continue
+            before = dict(note)
+            action = str(note.get("action") or "")
+            if action == "add":
+                previous_pct = current_pct or _nf(note.get("previous_position_pct"))
+                new_pct = _nf(note.get("new_position_pct"))
+                if new_pct <= previous_pct:
+                    new_pct = previous_pct + max(0.0, _nf(note.get("added_position_pct")))
+                if new_pct > previous_pct:
+                    note["previous_position_pct"] = previous_pct
+                    note["new_position_pct"] = new_pct
+                    note["execution_status"] = "executed"
+                    current_pct = new_pct
+                else:
+                    note["execution_status"] = "noop"
+                if note != before:
+                    stats["changed"] += 1
+                continue
+            if action != "reduce":
+                continue
+
+            reported_previous = _nf(note.get("previous_position_pct"))
+            if reported_previous > 0 and current_pct > 0 and abs(reported_previous - current_pct) > 1e-9:
+                note.setdefault("reported_previous_position_pct", reported_previous)
+                note["reconstruction_note"] = "历史记录仓位冲突，按生命周期顺序重建"
+
+            target_pct = (
+                _nf(note.get("new_position_pct"))
+                if "new_position_pct" in note
+                else cls._resolve_reduce_target_pct(note.get("size", ""), current_pct)
+            )
+            note["previous_position_pct"] = current_pct
+            if target_pct is None or target_pct < 0:
+                note["new_position_pct"] = current_pct
+                note["reduced_position_pct"] = 0.0
+                note["execution_status"] = "invalid"
+                note["reconstruction_note"] = "无法从历史减仓文本确定唯一目标仓位"
+                stats["invalid_reduces"] += 1
+            elif target_pct >= current_pct - 1e-9:
+                note["new_position_pct"] = current_pct
+                note["reduced_position_pct"] = 0.0
+                note["execution_status"] = "noop"
+                note.setdefault("reconstruction_note", "目标仓位未低于当前仓位，没有实际减仓")
+                stats["noop_reduces"] += 1
+            else:
+                reduced_pct = current_pct - target_pct
+                note["new_position_pct"] = target_pct
+                note["reduced_position_pct"] = reduced_pct
+                note["execution_status"] = "executed"
+                part_price = _nf(note.get("ref_price"))
+                part_entry = _nf(note.get("entry_price_at_execution"), entry_price)
+                if part_price > 0 and part_entry > 0:
+                    note["entry_price_at_execution"] = part_entry
+                    note["realized_pnl_pct_on_reduced_part"] = round(
+                        (part_price - part_entry) / part_entry * 100,
+                        4,
+                    )
+                    note["realized_account_contribution_pct"] = round(
+                        note["realized_pnl_pct_on_reduced_part"] * reduced_pct / 100,
+                        4,
+                    )
+                current_pct = target_pct
+                stats["executed_reduces"] += 1
+            if note != before:
+                stats["changed"] += 1
+
+        stats["final_position_pct"] = round(current_pct, 4)
+        return normalized, stats
+
+    @classmethod
+    def calculate_closed_performance(cls, pos: Dict, exit_price) -> Dict:
+        """Calculate one complete position cycle from partial exits and final exit.
+
+        ``realized_pnl`` is the position-weighted return across every sold part.
+        ``account_contribution_pct`` is an estimate based on configured portfolio
+        percentages, not a broker-account return.
+        """
+        entry_price = _nf(pos.get("entry_price"))
+        final_price = _nf(exit_price)
+        simple_exit_pnl = round((final_price - entry_price) / entry_price * 100, 4) if entry_price else 0.0
+        notes = pos.get("add_position_notes") or []
+        if isinstance(notes, str):
+            try:
+                notes = json.loads(notes)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                notes = []
+
+        initial_pct = _nf(pos.get("initial_position_pct"))
+        if initial_pct <= 0:
+            initial_pct = cls._parse_position_pct(pos.get("position_size", ""))
+            for note in notes if isinstance(notes, list) else []:
+                if isinstance(note, dict):
+                    initial_pct = max(initial_pct, _nf(note.get("previous_position_pct")))
+
+        current_pct = initial_pct
+        weighted_sum = 0.0
+        sold_pct = 0.0
+        missing_pct = 0.0
+        saw_adjustment = False
+        reconstructed = False
+
+        for note in notes if isinstance(notes, list) else []:
+            if not isinstance(note, dict):
+                continue
+            action = str(note.get("action") or "")
+            if note.get("reconstruction_note") or note.get("reported_previous_position_pct") is not None:
+                reconstructed = True
+            if action == "add":
+                saw_adjustment = True
+                reported_previous = _nf(note.get("previous_position_pct"))
+                if reported_previous > 0 and current_pct > 0 and abs(reported_previous - current_pct) > 1e-9:
+                    reconstructed = True
+                previous_pct = current_pct or reported_previous
+                new_pct = _nf(note.get("new_position_pct"))
+                if new_pct <= previous_pct:
+                    new_pct = previous_pct + _nf(note.get("added_position_pct"))
+                current_pct = new_pct or current_pct
+                continue
+            if action != "reduce":
+                continue
+
+            saw_adjustment = True
+            if str(note.get("execution_status") or "") in {"noop", "invalid"}:
+                reconstructed = True
+                continue
+            reported_previous = _nf(note.get("previous_position_pct"))
+            if reported_previous > 0 and current_pct > 0 and abs(reported_previous - current_pct) > 1e-9:
+                reconstructed = True
+            previous_pct = current_pct or reported_previous
+            target = (
+                _nf(note.get("new_position_pct"))
+                if "new_position_pct" in note
+                else cls._resolve_reduce_target_pct(note.get("size", ""), previous_pct)
+            )
+            if target is None or target < 0:
+                reconstructed = True
+                continue
+            new_pct = target
+            if new_pct >= previous_pct - 1e-9:
+                if new_pct > previous_pct + 1e-9:
+                    reconstructed = True
+                continue
+            reduced_pct = max(0.0, previous_pct - new_pct)
+            current_pct = new_pct
+            if reduced_pct <= 0:
+                continue
+            sold_pct += reduced_pct
+
+            part_pnl = note.get("realized_pnl_pct_on_reduced_part")
+            if part_pnl is None:
+                part_price = _nf(note.get("ref_price"))
+                part_entry = _nf(note.get("entry_price_at_execution"), entry_price)
+                if part_price > 0 and part_entry > 0:
+                    part_pnl = (part_price - part_entry) / part_entry * 100
+            if part_pnl is None:
+                missing_pct += reduced_pct
+                continue
+            weighted_sum += _nf(part_pnl) * reduced_pct
+
+        final_pct = cls._parse_position_pct(pos.get("position_size", ""))
+        if not saw_adjustment:
+            final_pct = initial_pct or final_pct or 1.0
+        elif final_pct <= 0:
+            final_pct = max(current_pct, 0.0)
+        weighted_sum += simple_exit_pnl * final_pct
+        sold_pct += final_pct
+
+        complete = sold_pct > 0 and missing_pct <= 1e-9
+        confidence = "low" if not complete else "medium" if reconstructed else "high"
+        return {
+            "weighted_realized_pnl": round(weighted_sum / sold_pct, 4) if complete else None,
+            "simple_exit_pnl": simple_exit_pnl,
+            "account_contribution_pct": round(weighted_sum / 100.0, 4) if complete else None,
+            "closed_position_weight_pct": round(sold_pct, 4),
+            "initial_position_pct": round(initial_pct, 4) if initial_pct > 0 else None,
+            "performance_confidence": confidence,
+            "performance_basis": "position_weighted" if complete else "terminal_exit_only",
+            "missing_exit_weight_pct": round(missing_pct, 4),
+        }
+
     def apply_add_position(
         self,
         position_id: str,
@@ -640,24 +1039,54 @@ class PositionTracker:
         if not pos:
             return None
         today = datetime.now().strftime("%Y-%m-%d")
+        add_price = _nf(ref_price) if ref_price is not None else _nf(pos.get("current_price") or pos.get("entry_price"))
+        old_entry = _nf(pos.get("entry_price"))
+        cur_pct = self._parse_position_pct(pos.get("position_size", ""))
+        add_pct = self._parse_position_pct(size)
+        plan = normalize_holding_plan(pos.get("holding_type"), pos)
+        max_total_pct = _nf(pos.get("max_total_position_pct"), plan["max_total_position_pct"])
+        if add_pct > 0:
+            add_pct = min(add_pct, max(0.0, max_total_pct - cur_pct))
+        if add_pct <= 0:
+            logger.info(
+                f"  [加仓] {pos.get('name')}({pos.get('code')}) 已达周期总仓位上限 "
+                f"{max_total_pct:g}%，取消加仓"
+            )
+            return None
+        approved_size = self._format_position_pct(add_pct)
         note = {
             "date":   today,
             "action": "add",
             "reason": reason or "AI建议加仓",
-            "size":   size or "",
+            "size":   approved_size,
+            "previous_entry_price": old_entry,
+            "previous_position_pct": cur_pct,
+            "added_position_pct": add_pct,
         }
-        if ref_price is not None:
-            note["ref_price"] = _nf(ref_price)
+        if add_price > 0:
+            note["ref_price"] = add_price
         pos.setdefault("add_position_notes", []).append(note)
 
-        # 把累计仓位百分比刷新到 position_size 字段（便于前端/AI 下次读到真实仓位）
-        add_pct = self._parse_position_pct(size)
-        cur_pct = self._parse_position_pct(pos.get("position_size", ""))
+        # 把累计仓位百分比和加权成本都刷新到持仓主体，避免后续胜率/浮盈仍按老成本算。
         if add_pct > 0:
             new_pct = cur_pct + add_pct
-            pos["position_size"] = f"累计{new_pct:.0f}%"
+            if cur_pct > 0 and old_entry > 0 and add_price > 0:
+                new_entry = (old_entry * cur_pct + add_price * add_pct) / new_pct
+            else:
+                new_entry = add_price or old_entry
+            if new_entry > 0:
+                pos["entry_price"] = round(new_entry, 4)
+                note["new_entry_price"] = pos["entry_price"]
+            pos["position_size"] = self._format_position_pct(new_pct)
+            note["new_position_pct"] = new_pct
+            if add_price > 0:
+                pos["current_price"] = add_price
+                pos["highest_price"] = max(_nf(pos.get("highest_price")), add_price)
+                ep = _nf(pos.get("entry_price"))
+                if ep > 0:
+                    pos["unrealized_pnl"] = round((add_price - ep) / ep * 100, 4)
         self._save()
-        logger.info(f"  [加仓] {pos.get('name')}({pos.get('code')}) +{size}（原仓位:{cur_pct:.0f}%）")
+        logger.info(f"  [加仓] {pos.get('name')}({pos.get('code')}) +{approved_size}（原仓位:{cur_pct:.0f}%）")
         return note
 
     def apply_reduce_position(
@@ -679,11 +1108,26 @@ class PositionTracker:
 
         # 如果 reduce_to 实际语义是"清仓/全平/减到0"，走 close_position，不在这里写 note
         rt_str = str(reduce_to or "")
-        full_exit_keywords = ("清仓", "清空", "全平", "全部卖", "全卖", "全部减")
-        tgt_pct_peek = self._parse_position_pct(reduce_to)
+        full_exit_keywords = ("清仓", "清空", "清尾", "全平", "全部卖", "全卖", "全部减")
+        import re as _re
+        percent_values = [float(v) for v in _re.findall(r"(\d+(?:\.\d+)?)\s*%", rt_str)]
+        has_full_exit_keyword = any(kw in rt_str for kw in full_exit_keywords)
+        if has_full_exit_keyword and any(v > 0 for v in percent_values):
+            logger.warning(
+                f"  [减仓拒绝] {pos.get('name')}({pos.get('code')}) 指令同时包含清仓和保留仓位: {reduce_to!r}"
+            )
+            return {
+                "action": "reduce",
+                "execution_status": "invalid",
+                "reason": "减仓指令同时包含清仓和保留仓位",
+            }
+        explicit_zero_target = bool(_re.fullmatch(
+            r"(?:剩余|保留|减至|减到|仓位)?\s*0(?:\.0+)?%?",
+            rt_str.strip(),
+        ))
         is_full_exit = (
-            any(kw in rt_str for kw in full_exit_keywords)
-            or (tgt_pct_peek == 0 and rt_str.strip() in ("0", "0%", "0.0%"))
+            has_full_exit_keyword
+            or explicit_zero_target
         )
         if is_full_exit:
             cur_price = _nf(ref_price) if ref_price is not None else _nf(pos.get("current_price") or pos.get("entry_price"))
@@ -695,23 +1139,55 @@ class PositionTracker:
             logger.info(f"  [减仓→清仓] {pos.get('name')}({pos.get('code')}) reduce_to={reduce_to!r}, 已平仓")
             return closed or None
 
+        cur_pct = self._parse_position_pct(pos.get("position_size", ""))
+        tgt_pct = self._resolve_reduce_target_pct(reduce_to, cur_pct)
+        if cur_pct <= 0 or tgt_pct is None or tgt_pct < 0:
+            logger.warning(
+                f"  [减仓拒绝] {pos.get('name')}({pos.get('code')}) 无法确定当前/目标仓位: {reduce_to!r}"
+            )
+            return {
+                "action": "reduce",
+                "execution_status": "invalid",
+                "reason": "无法确定唯一目标仓位",
+            }
+        if tgt_pct >= cur_pct - 1e-9:
+            logger.info(
+                f"  [减仓跳过] {pos.get('name')}({pos.get('code')}) 当前{cur_pct:g}% → 目标{tgt_pct:g}%，无需成交"
+            )
+            return {
+                "action": "reduce",
+                "execution_status": "noop",
+                "previous_position_pct": cur_pct,
+                "new_position_pct": cur_pct,
+                "reduced_position_pct": 0.0,
+                "reason": "当前仓位已低于或等于目标仓位",
+            }
+
         today = datetime.now().strftime("%Y-%m-%d")
         note = {
             "date":   today,
             "action": "reduce",
+            "execution_status": "executed",
             "reason": reason or "AI建议减仓",
             "size":   reduce_to or "",
         }
         if ref_price is not None:
             note["ref_price"] = _nf(ref_price)
+        note["previous_position_pct"] = cur_pct
+        pos["position_size"] = self._format_remaining_position_pct(tgt_pct)
+        note["new_position_pct"] = tgt_pct
+        new_pct = tgt_pct
+        note["reduced_position_pct"] = max(0.0, cur_pct - new_pct)
+        exec_price = _nf(ref_price)
+        entry_price = _nf(pos.get("entry_price"))
+        if exec_price > 0 and entry_price > 0:
+            note["entry_price_at_execution"] = entry_price
+            note["realized_pnl_pct_on_reduced_part"] = round((exec_price - entry_price) / entry_price * 100, 4)
+            note["realized_account_contribution_pct"] = round(
+                note["realized_pnl_pct_on_reduced_part"] * note["reduced_position_pct"] / 100,
+                4,
+            )
         pos.setdefault("add_position_notes", []).append(note)
-
-        cur_pct = self._parse_position_pct(pos.get("position_size", ""))
-        tgt_pct = self._parse_position_pct(reduce_to)
-        if tgt_pct > 0:
-            pos["position_size"] = f"剩余{tgt_pct:.0f}%"
-        elif "半" in rt_str and cur_pct > 0:
-            pos["position_size"] = f"剩余{cur_pct/2:.0f}%"
         self._save()
         logger.info(f"  [减仓] {pos.get('name')}({pos.get('code')}) → {reduce_to}（原仓位:{cur_pct:.0f}%）")
         return note
@@ -753,6 +1229,8 @@ class PositionTracker:
         max_active_days: int = 21,
         trigger_kind: str = "",              # auto_stop_loss / ai_sell / 空
         auto_stop_loss: bool = False,
+        execute_on_next_quote: bool = False,  # 下一次取得有效行情时直接执行
+        exit_reason_category: str = "",
     ) -> Dict:
         """将卖出/减仓建议加入待卖区，等待盘中监控触发后执行。"""
         today = datetime.now().strftime("%Y-%m-%d")
@@ -761,6 +1239,35 @@ class PositionTracker:
 
         exit_price_f = _nf(exit_price)
         kind = str(trigger_kind or ("auto_stop_loss" if auto_stop_loss else "")).strip()
+        linked_position = next(
+            (p for p in self._data.get("open", []) if p.get("id") == position_id),
+            {},
+        )
+        exit_policy = early_exit_policy(
+            linked_position,
+            reason=exit_reason,
+            trigger_kind=kind,
+            exit_price=exit_price_f,
+        ) if linked_position else {
+            "exit_reason_category": exit_reason_category or "tactical_exit",
+            "early_exit_guard": False,
+            "required_close_confirmations": 0,
+            "actual_trading_days": 0,
+            "premature_exit": False,
+        }
+        if exit_reason_category:
+            exit_policy["exit_reason_category"] = exit_reason_category
+            if exit_reason_category in PROTECTED_EARLY_EXIT_CATEGORIES:
+                exit_policy["early_exit_guard"] = False
+                exit_policy["required_close_confirmations"] = 0
+                exit_policy["early_exit_justified"] = bool(exit_policy.get("premature_exit"))
+        if exit_policy.get("early_exit_guard"):
+            execute_on_next_quote = False
+        execute_on_next_quote = bool(
+            execute_on_next_quote or _is_next_quote_exit_condition(trigger_condition)
+        )
+        if exit_policy.get("early_exit_guard"):
+            execute_on_next_quote = False
         trigger_condition = (
             str(trigger_condition or "").strip()
             or self._default_sell_trigger_condition(exit_price_f, exit_reason, "减仓" if is_reduce else "卖出")
@@ -789,8 +1296,12 @@ class PositionTracker:
                     item["reduce_to"] = reduce_to
                 item["trigger_condition"] = trigger_condition
                 item["max_active_days"] = int(max_active_days or item.get("max_active_days") or 21)
+                item["candidate_valid_days"] = item["max_active_days"]
                 item["trigger_kind"] = kind
                 item["auto_stop_loss"] = bool(auto_stop_loss or kind == "auto_stop_loss")
+                item["execute_on_next_quote"] = execute_on_next_quote
+                item.update(exit_policy)
+                item.pop("unparseable_notified", None)
                 item["last_updated"] = today
                 item["update_count"] = int(item.get("update_count") or 0) + 1
                 self._save()
@@ -818,8 +1329,11 @@ class PositionTracker:
             "reduce_to":    reduce_to or "",
             "trigger_condition": trigger_condition,
             "max_active_days": int(max_active_days or 21),
+            "candidate_valid_days": int(max_active_days or 21),
             "trigger_kind": kind,
             "auto_stop_loss": bool(auto_stop_loss or kind == "auto_stop_loss"),
+            "execute_on_next_quote": execute_on_next_quote,
+            **exit_policy,
         }
         self._data["pending_sells"].append(item)
         self._save()
@@ -872,7 +1386,24 @@ class PositionTracker:
                 reduce_to=target.get("reduce_to", ""),
                 ref_price=cur_price,
             )
-            if result:
+            execution_status = str((result or {}).get("execution_status") or "")
+            if execution_status in {"noop", "invalid"}:
+                target["status"] = "cancelled"
+                target["cancelled_date"] = today
+                target["archive_reason"] = (result or {}).get("reason") or "减仓未产生实际仓位变化"
+                self._data.setdefault("pending_sells_archive", []).append(target)
+                self._data["pending_sells"] = kept
+                self._save()
+                return {"type": "cancelled", "item": target, "result": result}
+            if result and result.get("status") == "closed":
+                target["status"] = "executed"
+                target["executed_date"] = today
+                target["actual_exit_price"] = cur_price
+                self._data.setdefault("pending_sells_archive", []).append(target)
+                self._data["pending_sells"] = kept
+                self._save()
+                return {"type": "sell", "code": target.get("code"), "item": target, "result": result}
+            if result and execution_status == "executed":
                 target["status"] = "executed"
                 target["executed_date"] = today
                 target["actual_exit_price"] = cur_price
@@ -896,6 +1427,7 @@ class PositionTracker:
             position_id=pos_id,
             exit_price=cur_price,
             exit_reason=reason,
+            exit_reason_category=target.get("exit_reason_category", ""),
         )
         if closed:
             final_kept: List[Dict] = []
@@ -961,7 +1493,13 @@ class PositionTracker:
                     reduce_to   = item.get("reduce_to", ""),
                     ref_price   = cur_price,
                 )
-                if note:
+                execution_status = str((note or {}).get("execution_status") or "")
+                if note and note.get("status") == "closed":
+                    item["status"] = "executed"
+                    item["executed_date"] = today
+                    item["actual_exit_price"] = cur_price
+                    executed.append(note)
+                elif note and execution_status == "executed":
                     item["status"] = "executed"
                     item["executed_date"] = today
                     item["actual_exit_price"] = cur_price
@@ -972,12 +1510,14 @@ class PositionTracker:
                     )
                 else:
                     item["status"] = "cancelled"
+                    item["archive_reason"] = (note or {}).get("reason") or "减仓未产生实际仓位变化"
                 continue
 
             closed = self.close_position(
                 position_id=pos_id,
                 exit_price=cur_price,
                 exit_reason=item.get("exit_reason", "AI推荐卖出（待卖区执行）"),
+                exit_reason_category=item.get("exit_reason_category", ""),
             )
             if closed:
                 item["status"] = "executed"
@@ -1043,7 +1583,7 @@ class PositionTracker:
             # 持有天数
             try:
                 ed = datetime.strptime(pos["entry_date"], "%Y-%m-%d")
-                pos["days_held"] = (datetime.now() - ed).days
+                pos["days_held"] = trading_days_between(ed.date())
             except Exception:
                 pass
             pos["last_updated"] = today
@@ -1067,6 +1607,7 @@ class PositionTracker:
         position_id: str,
         exit_price,                    # AI 可能返回 str/None，内部 coerce
         exit_reason: str,
+        exit_reason_category: str = "",
     ) -> Optional[Dict]:
         """平仓并计算收益率"""
         today = datetime.now().strftime("%Y-%m-%d")
@@ -1084,15 +1625,29 @@ class PositionTracker:
                     entry = float(entry)
                 except (TypeError, ValueError):
                     entry = 0.0
-                pnl   = round((exit_price - entry) / entry * 100, 2) if entry else 0
+                performance = self.calculate_closed_performance(pos, exit_price)
+                simple_pnl = performance["simple_exit_pnl"]
+                weighted_pnl = performance["weighted_realized_pnl"]
+                pnl = round(weighted_pnl if weighted_pnl is not None else simple_pnl, 2)
+                exit_policy = early_exit_policy(pos, reason=exit_reason, exit_price=exit_price)
+                if exit_reason_category:
+                    exit_policy["exit_reason_category"] = exit_reason_category
                 pos.update({
                     "status":       "closed",
                     "exit_price":   exit_price,
                     "exit_date":    today,
                     "exit_reason":  exit_reason,
+                    "exit_reason_category": exit_policy["exit_reason_category"],
                     "realized_pnl": pnl,
-                    "days_held":    (datetime.now() -
-                                     datetime.strptime(pos["entry_date"], "%Y-%m-%d")).days,
+                    "simple_exit_pnl": round(simple_pnl, 2),
+                    "realized_account_contribution_pct": performance["account_contribution_pct"],
+                    "closed_position_weight_pct": performance["closed_position_weight_pct"],
+                    "initial_position_pct": performance["initial_position_pct"],
+                    "performance_confidence": performance["performance_confidence"],
+                    "performance_basis": performance["performance_basis"],
+                    "days_held":    exit_policy["actual_trading_days"],
+                    "actual_trading_days": exit_policy["actual_trading_days"],
+                    "premature_exit": exit_policy["premature_exit"],
                 })
                 self._data["closed"].append(pos)
                 self._data["open"].pop(i)
@@ -1116,17 +1671,37 @@ class PositionTracker:
         pnls = [p["realized_pnl"] for p in closed if p.get("realized_pnl") is not None]
         wins  = [p for p in pnls if p > 0]
         loss  = [p for p in pnls if p <= 0]
+        sorted_pnls = sorted(pnls)
+        mid = len(sorted_pnls) // 2
+        median_return = (
+            sorted_pnls[mid] if len(sorted_pnls) % 2
+            else (sorted_pnls[mid - 1] + sorted_pnls[mid]) / 2
+        ) if sorted_pnls else 0
+        gross_profit = sum(wins)
+        gross_loss = abs(sum(loss))
+        contributions = [
+            _nf(p.get("realized_account_contribution_pct"))
+            for p in closed
+            if p.get("realized_account_contribution_pct") is not None
+        ]
         self._data["history_stats"] = {
             "total_trades":   len(pnls),
             "win_count":      len(wins),
             "loss_count":     len(loss),
             "win_rate":       round(len(wins) / len(pnls) * 100, 1) if pnls else 0,
             "avg_return":     round(sum(pnls) / len(pnls), 2) if pnls else 0,
+            "median_return":  round(median_return, 2),
             "avg_win":        round(sum(wins) / len(wins), 2) if wins else 0,
             "avg_loss":       round(sum(loss) / len(loss), 2) if loss else 0,
+            "profit_factor":  round(gross_profit / gross_loss, 2) if gross_loss > 0 else None,
             "best_trade":     max(pnls) if pnls else 0,
             "worst_trade":    min(pnls) if pnls else 0,
             "total_return":   round(sum(pnls), 2),
+            "estimated_account_contribution_pct": round(sum(contributions), 2),
+            "weighted_coverage_count": len(contributions),
+            "low_confidence_count": sum(
+                1 for p in closed if p.get("performance_confidence") == "low"
+            ),
             "last_updated":   datetime.now().strftime("%Y-%m-%d"),
         }
 

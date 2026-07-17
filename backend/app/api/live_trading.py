@@ -14,8 +14,9 @@ AI 建议生成：
 
 import json
 import logging
+import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -35,7 +36,15 @@ from app.models.analysis import AnalysisRun, AnalyzedNews
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.schemas.common import ApiResponse
+from app.services.market_data import newest_price, snapshot_price_info_map
 from app.utils.auth import require_admin
+from app.utils.time_utils import local_now, local_today
+from app.utils.trading_dates import (
+    is_trading_day_safe,
+    latest_trading_day_on_or_before,
+    market_snapshot_date_for_run,
+    next_trading_day_safe,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/live-trading", tags=["LiveTrading"])
@@ -154,6 +163,21 @@ def _get_fresh_market_price(code: str) -> Optional[float]:
     return _get_market_price(code, prefer_fresh=prefer_fresh)
 
 
+def _is_trading_day_today() -> bool:
+    """实盘模拟成交只允许发生在 A 股交易日。"""
+    return is_trading_day_safe(local_today())
+
+
+def _require_trading_day_for_trade() -> None:
+    if _is_trading_day_today():
+        return
+    next_td = next_trading_day_safe(local_today())
+    raise HTTPException(
+        status_code=400,
+        detail=f"今日为非交易日，禁止实盘模拟成交；请等下一交易日 {next_td} 再执行。",
+    )
+
+
 def _is_trading_hours_now() -> bool:
     """交易真实性护栏：无法判断交易时段时按盘中处理，避免旧价成交。"""
     try:
@@ -180,6 +204,8 @@ def _holding_dict(h: LiveHolding, total_value: float) -> dict:
         "quantity": h.quantity,
         "avg_cost": round(h.avg_cost, 3),
         "current_price": round(cur, 3),
+        "current_price_at": str(h.current_price_at) if h.current_price_at else "",
+        "current_price_source": h.current_price_source or "",
         "market_value": market_value,
         "cost": round(cost, 2),
         "unrealized_pnl": round(pnl, 2),
@@ -194,34 +220,14 @@ def _latest_snapshot_prices_for_codes(db: Session, codes: list[str]) -> tuple[di
     这是实盘页展示用的轻量补价，不触发远端行情请求；真正手动刷新仍走
     /refresh-prices 的强制远端路径。
     """
-    clean_codes = sorted({str(c or "").strip() for c in codes if str(c or "").strip()})
-    prices: dict[str, float] = {}
-    dates: dict[str, str] = {}
-    for code in clean_codes:
-        row = (
-            db.query(StockSnapshot)
-              .filter(StockSnapshot.code == code, StockSnapshot.price.isnot(None))
-              .order_by(desc(StockSnapshot.date), desc(StockSnapshot.id))
-              .first()
-        )
-        if not row:
-            continue
-        try:
-            price = float(row.price or 0)
-        except (TypeError, ValueError):
-            price = 0
-        if price > 0:
-            prices[code] = price
-            dates[code] = str(row.date)
+    info = snapshot_price_info_map(db, codes)
+    prices = {code: row["price"] for code, row in info.items()}
+    dates = {code: row["as_of"] for code, row in info.items()}
     return prices, dates
 
 
 def _latest_snapshot_price_info_for_codes(db: Session, codes: list[str]) -> dict[str, dict]:
-    prices, dates = _latest_snapshot_prices_for_codes(db, codes)
-    return {
-        code: {"price": price, "at": dates.get(code, ""), "source": "snapshot"}
-        for code, price in prices.items()
-    }
+    return snapshot_price_info_map(db, codes)
 
 
 def _sync_holdings_from_latest_snapshots(db: Session, holdings: list[LiveHolding]) -> dict:
@@ -229,15 +235,25 @@ def _sync_holdings_from_latest_snapshots(db: Session, holdings: list[LiveHolding
     if not holdings:
         return {"updated": [], "dates": {}}
 
-    prices, dates = _latest_snapshot_prices_for_codes(db, [h.code for h in holdings])
+    info = _latest_snapshot_price_info_for_codes(db, [h.code for h in holdings])
     updated = []
     for h in holdings:
-        price = prices.get(h.code)
+        row = info.get(h.code, {})
+        price = row.get("price")
         if not price:
             continue
         old = float(h.current_price or 0)
-        if abs(old - price) > 1e-6:
+        as_of = row.get("as_of", "")
+        incoming_at = datetime.fromisoformat(as_of) if as_of else local_now()
+        incoming_source = row.get("source") or "stock_snapshot"
+        if (
+            abs(old - price) > 1e-6
+            or h.current_price_at != incoming_at
+            or h.current_price_source != incoming_source
+        ):
             h.current_price = price
+            h.current_price_at = incoming_at
+            h.current_price_source = incoming_source
             updated.append(h.code)
 
     if updated:
@@ -246,13 +262,16 @@ def _sync_holdings_from_latest_snapshots(db: Session, holdings: list[LiveHolding
             "[live-account] 已用最新 StockSnapshot 同步持仓现价: "
             f"{','.join(updated[:10])}{'...' if len(updated) > 10 else ''}"
         )
-    return {"updated": updated, "dates": dates}
+    return {"updated": updated, "dates": {code: row.get("as_of", "") for code, row in info.items()}}
 
 
 def _account_payload(db: Session, acc: LiveAccount) -> dict:
     holdings = db.query(LiveHolding).filter(
         LiveHolding.account_id == acc.id, LiveHolding.quantity > 0
     ).all()
+    # 账户、AI prompt 和审计必须共用同一份落库行情。否则页面仍显示旧持仓价，
+    # 而 prompt 又临时覆盖成新价，最终会出现同一时点两套账户市值。
+    sync_result = _sync_holdings_from_latest_snapshots(db, holdings)
     holdings_market_value = sum(
         (h.current_price or h.avg_cost) * h.quantity for h in holdings
     )
@@ -285,6 +304,7 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
             "updated_at": str(acc.updated_at) if acc.updated_at else "",
         },
         "holdings": items,
+        "price_sync": sync_result,
         # P2-1：实盘页时效标签——告诉用户"现价是几分钟前的"
         "snapshot": _snapshot_freshness(),
     }
@@ -304,9 +324,12 @@ def _snapshot_prices_for_run(db: Session, run: Optional[AnalysisRun], codes: lis
     clean_codes = sorted({str(c or "").strip() for c in codes if str(c or "").strip()})
     if not run or not run.run_date or not clean_codes:
         return {}
+    snapshot_date = _snapshot_lookup_date_for_run(db, run, clean_codes)
+    if not snapshot_date:
+        return {}
     rows = (
         db.query(StockSnapshot)
-          .filter(StockSnapshot.date == run.run_date,
+          .filter(StockSnapshot.date == snapshot_date,
                   StockSnapshot.code.in_(clean_codes))
           .all()
     )
@@ -315,6 +338,31 @@ def _snapshot_prices_for_run(db: Session, run: Optional[AnalysisRun], codes: lis
         for r in rows
         if r.code and r.price is not None and float(r.price or 0) > 0
     }
+
+
+def _snapshot_lookup_date_for_run(
+    db: Session,
+    run: Optional[AnalysisRun],
+    codes: Optional[list[str]] = None,
+) -> Optional[date]:
+    """Return the market snapshot date for a run.
+
+    Analysis runs may be created on weekends to digest new information, but the
+    associated market snapshot is stored under the latest real trading day.
+    Trading-day runs remain strict: if same-day snapshots are missing, we do not
+    silently fall back to older prices.
+    """
+    if not run or not run.run_date:
+        return None
+    expected = market_snapshot_date_for_run(run)
+    if not expected:
+        return None
+    q = db.query(StockSnapshot.date).filter(StockSnapshot.date == expected)
+    clean_codes = sorted({str(c or "").strip() for c in (codes or []) if str(c or "").strip()})
+    if clean_codes:
+        q = q.filter(StockSnapshot.code.in_(clean_codes))
+    row = q.first()
+    return row[0] if row else None
 
 
 def _match_news_trade_candidates(
@@ -340,9 +388,13 @@ def _match_news_trade_candidates(
         negative_ops = ("减仓", "卖出", "回避", "观望", "规避", "谨慎")
         return not any(word in operation for word in negative_ops)
 
+    snapshot_date = _snapshot_lookup_date_for_run(db, run)
+    if not snapshot_date:
+        return []
+
     snap_rows = (
         db.query(StockSnapshot)
-          .filter(StockSnapshot.date == run.run_date,
+          .filter(StockSnapshot.date == snapshot_date,
                   StockSnapshot.price.isnot(None))
           .all()
     )
@@ -416,27 +468,19 @@ def _enrich_tracker_pool_prices(db: Session, items: list[dict], *, ref_key: str)
     for item in items:
         code = str(item.get("code") or "").strip()
         snap = latest.get(code, {})
-        current = (
-            _num(item.get("current_price"))
-            or _num(item.get("last_trigger_price"))
-            or _num(snap.get("price"))
+        selected = newest_price(
+            {"price": item.get("current_price"), "as_of": item.get("current_price_at"), "source": "tracker"},
+            {"price": item.get("last_trigger_price"), "as_of": item.get("last_trigger_check"), "source": "trigger_monitor"},
+            snap,
         )
-        current_at = (
-            item.get("current_price_at")
-            or item.get("last_trigger_check")
-            or (snap.get("at") if current else "")
-            or ""
-        )
+        current = selected.get("price")
+        current_at = selected.get("as_of") or ""
         enriched.append({
             **item,
             "reference_price": _num(item.get(ref_key)),
             "current_price": current,
             "current_price_at": current_at,
-            "current_price_source": (
-                "trigger_monitor"
-                if item.get("current_price") or item.get("last_trigger_price")
-                else ("snapshot" if current else "")
-            ),
+            "current_price_source": selected.get("source", ""),
         })
     return enriched
 
@@ -573,6 +617,7 @@ def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
          → 价格强制对照当日 snapshot 真实价；其它字段照原样使用。
     """
     acc = _get_account(db)
+    _require_trading_day_for_trade()
 
     # ─── 路径 A：采纳 AI 建议（服务端锁单） ───
     locked = None  # 解出后的"权威动作内容"
@@ -725,11 +770,14 @@ def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
             holding.avg_cost = (holding.avg_cost * holding.quantity + amount) / new_qty
             holding.quantity = new_qty
             holding.current_price = executed_price
+            holding.current_price_at = local_now()
+            holding.current_price_source = "trade_execution"
             holding.name = executed_name or holding.name
         else:
             holding = LiveHolding(
                 account_id=acc.id, code=executed_code, name=executed_name,
                 quantity=executed_quantity, avg_cost=executed_price, current_price=executed_price,
+                current_price_at=local_now(), current_price_source="trade_execution",
             )
             db.add(holding)
         acc.cash_balance = round(acc.cash_balance - amount, 2)
@@ -742,6 +790,8 @@ def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
         realized_pnl = round((executed_price - holding.avg_cost) * executed_quantity, 2)
         holding.quantity -= executed_quantity
         holding.current_price = executed_price
+        holding.current_price_at = local_now()
+        holding.current_price_source = "trade_execution"
         if holding.quantity == 0:
             db.delete(holding)
         acc.cash_balance = round(acc.cash_balance + amount, 2)
@@ -808,12 +858,16 @@ def refresh_prices(db: Session = Depends(get_db)):
         LiveHolding.account_id == acc.id, LiveHolding.quantity > 0
     ).all()
     failed = []
-    for i, h in enumerate(holdings):
-        # 第一只强制远端，后续走刚 warm 起来的内存缓存（C1 已实现）
-        prefer_fresh = (i == 0)
+    fresh_loaded = False
+    for h in holdings:
+        # 远端首个成功前持续强刷；首只失败时不能让后续退回旧缓存。
+        prefer_fresh = not fresh_loaded
         p = _get_market_price(h.code, prefer_fresh=prefer_fresh)
         if p:
+            fresh_loaded = True
             h.current_price = p
+            h.current_price_at = local_now()
+            h.current_price_source = "remote_snapshot"
         else:
             failed.append(h.code)
     db.commit()
@@ -967,6 +1021,9 @@ def _build_advice_prompt(
     holdings = payload["holdings"]
     from app.config import settings as _settings
 
+    advice_anchor_date = last_run.run_date if last_run and last_run.run_date else local_today()
+    factor_date = market_snapshot_date_for_run(last_run) or latest_trading_day_on_or_before(advice_anchor_date)
+
     factor_map = {}
     factor_codes = [h.get("code", "") for h in holdings if h.get("code")]
     try:
@@ -1017,11 +1074,13 @@ def _build_advice_prompt(
             })
     factor_codes.extend([w.get("code", "") for w in watchlist if w.get("code")])
     factor_codes.extend([s.get("code", "") for s in pending if s.get("code")])
+    allow_remote_factors = str(os.getenv("LIVE_ADVICE_FACTOR_REMOTE", "")).strip().lower() in {"1", "true", "yes", "on"}
     if build_factor_map and factor_codes:
         try:
             factor_map = build_factor_map(
                 db, factor_codes, snapshot=market_snapshot,
-                allow_remote=True,
+                target_date=factor_date,
+                allow_remote=allow_remote_factors,
             )
         except Exception as e:
             logger.debug(f"[live-advice] 因子层构建失败（降级无因子）: {e}")
@@ -1109,7 +1168,12 @@ def _build_advice_prompt(
     # 学习闭环：把最近 5 天的复盘反思+关注事件喂给实盘 AI
     try:
         from app.services.retrospect_context import build_retrospect_context
-        retrospect_text = build_retrospect_context(db, days=5, max_records=3)
+        retrospect_text = build_retrospect_context(
+            db,
+            days=5,
+            max_records=3,
+            as_of_date=advice_anchor_date,
+        )
     except Exception as e:
         logger.warning(f"[live-advice] 复盘上下文构造失败（不影响主流程）: {e}")
         retrospect_text = ""
@@ -1562,15 +1626,19 @@ def get_latest_advice(db: Session = Depends(get_db)):
 
 def _trigger_candidate_dict(c: LiveTriggerCandidate, latest_price: Optional[dict] = None) -> dict:
     latest_price = latest_price or {}
-    current_price = c.last_price or latest_price.get("price")
-    current_price_at = (
-        str(c.last_checked_at) if c.last_checked_at
-        else latest_price.get("at", "")
+    selected = newest_price(
+        {"price": c.last_price, "as_of": c.last_checked_at, "source": "trigger_monitor"},
+        latest_price,
     )
-    current_price_source = (
-        "trigger_monitor" if c.last_price
-        else (latest_price.get("source", "") if current_price else "")
-    )
+    current_price = selected.get("price")
+    current_price_at = selected.get("as_of") or ""
+    current_price_source = selected.get("source", "")
+    monitor_state = "checked" if c.last_checked_at else "not_checked"
+    monitor_note = ""
+    if c.status == "pending" and not c.last_checked_at:
+        monitor_note = "尚未被分钟监控检查；非交易日、非交易时段或监控未启动时会保持该状态"
+    elif c.status == "pending" and not current_price:
+        monitor_note = "最近检查未拿到可用当前价"
     try:
         trigger_rule = json.loads(c.trigger_rule_json) if c.trigger_rule_json else {}
     except Exception:
@@ -1599,11 +1667,14 @@ def _trigger_candidate_dict(c: LiveTriggerCandidate, latest_price: Optional[dict
         "lifecycle_status": c.lifecycle_status or c.status or "pending",
         "lifecycle_reason": c.lifecycle_reason or c.trigger_reason or c.archive_reason or "",
         "max_active_days": c.max_active_days or 21,
+        "candidate_valid_days": c.candidate_valid_days or c.max_active_days or 21,
         "status": c.status or "pending",
         "last_price": c.last_price,
         "last_change_pct": c.last_change_pct,
         "last_volume_ratio": c.last_volume_ratio,
         "last_checked_at": str(c.last_checked_at) if c.last_checked_at else "",
+        "monitor_state": monitor_state,
+        "monitor_note": monitor_note,
         "trigger_reason": c.trigger_reason or "",
         "archive_reason": c.archive_reason or "",
         "live_trade_id": c.live_trade_id,
@@ -1625,7 +1696,11 @@ def list_trigger_candidates(
         q = q.filter(LiveTriggerCandidate.status == "pending")
     elif status != "all":
         q = q.filter(LiveTriggerCandidate.status == status)
-    rows = q.order_by(desc(LiveTriggerCandidate.created_at)).limit(limit).all()
+    fetch_limit = 500 if status == "active" else limit
+    rows = q.order_by(desc(LiveTriggerCandidate.created_at)).limit(fetch_limit).all()
+    if status == "active":
+        from app.services.trigger_monitor import is_live_candidate_active
+        rows = [row for row in rows if is_live_candidate_active(row)][:limit]
     latest_prices = _latest_snapshot_price_info_for_codes(db, [r.code for r in rows])
     return ApiResponse(data=[
         _trigger_candidate_dict(r, latest_prices.get(r.code)) for r in rows
@@ -1640,7 +1715,7 @@ def trigger_monitor_status():
 
 @router.post("/trigger-monitor/run-once", dependencies=[Depends(require_admin)])
 def trigger_monitor_run_once(
-    force: bool = Query(False, description="true 时忽略交易时段限制，便于手动测试"),
+    force: bool = Query(False, description="true 时忽略交易时段限制，便于手动测试；不会忽略非交易日限制"),
     db: Session = Depends(get_db),
 ):
     from app.services.trigger_monitor import run_trigger_monitor_once

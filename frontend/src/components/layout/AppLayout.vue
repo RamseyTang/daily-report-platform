@@ -49,6 +49,10 @@
           <el-icon><EditPen /></el-icon>
           <span>手动AI</span>
         </el-menu-item>
+        <el-menu-item index="/diagnostics">
+          <el-icon><CircleCheck /></el-icon>
+          <span>系统诊断</span>
+        </el-menu-item>
         <el-sub-menu index="config">
           <template #title>
             <el-icon><Setting /></el-icon>

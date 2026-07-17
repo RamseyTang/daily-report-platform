@@ -5,6 +5,20 @@
       <div v-for="(item, key) in statCards" :key="key" class="stat-card" style="flex:1;min-width:120px;text-align:center">
         <div style="font-size:22px;font-weight:700" :style="{ color: item.color }">{{ item.value }}</div>
         <div style="font-size:12px;color:#909399;margin-top:4px">{{ item.label }}</div>
+        <div v-if="item.sub" style="font-size:11px;color:#b1b3b8;margin-top:3px">{{ item.sub }}</div>
+      </div>
+    </div>
+
+    <div v-if="stats.horizon_summary?.length" class="stat-card horizon-grid" style="margin-bottom:20px">
+      <div v-for="item in stats.horizon_summary" :key="item.horizon" class="horizon-item">
+        <strong>{{ item.label }}</strong>
+        <span>已平 {{ item.closed_count }} 笔</span>
+        <span>平均 {{ item.avg_actual_trading_days }} 交易日</span>
+        <span :class="item.avg_realized_pnl >= 0 ? 'price-up' : 'price-down'">均收益 {{ fmtSignedPct(item.avg_realized_pnl) }}</span>
+        <span>提前 {{ item.premature_exit_count }} 笔</span>
+        <el-tag size="small" :type="item.compliance_rate >= 80 ? 'success' : item.compliance_rate >= 60 ? 'warning' : 'danger'">
+          周期/风控合规 {{ item.compliance_rate }}%
+        </el-tag>
       </div>
     </div>
 
@@ -83,20 +97,45 @@
                 </template>
               </el-table-column>
               <el-table-column v-if="activeTab==='closed'" prop="exit_price" label="出场价" width="75" />
-              <el-table-column v-if="activeTab==='closed'" label="实盈" width="80">
+              <el-table-column v-if="activeTab==='closed'" label="加权实盈" width="125">
                 <template #default="{ row }">
-                  <span :class="(row.realized_pnl||0)>=0?'price-up':'price-down'">
-                    {{ (row.realized_pnl||0)>=0?'+':'' }}{{ row.realized_pnl?.toFixed(2) }}%
-                  </span>
+                  <el-tooltip :content="performanceTip(row)" placement="top">
+                    <span :class="(row.realized_pnl||0)>=0?'price-up':'price-down'">
+                      {{ (row.realized_pnl||0)>=0?'+':'' }}{{ row.realized_pnl?.toFixed(2) }}%
+                      <el-tag size="small" :type="confidenceTag(row.performance_confidence)" style="margin-left:3px">
+                        {{ confidenceLabel(row.performance_confidence) }}
+                      </el-tag>
+                    </span>
+                  </el-tooltip>
+                </template>
+              </el-table-column>
+              <el-table-column v-if="activeTab==='closed'" label="MFE / MAE" width="105">
+                <template #default="{ row }">
+                  <div style="font-size:12px">
+                    <span class="price-up">{{ fmtSignedPct(row.attribution?.mfe_pct) }}</span>
+                    <span style="color:#909399"> / </span>
+                    <span class="price-down">{{ fmtSignedPct(row.attribution?.mae_pct) }}</span>
+                  </div>
                 </template>
               </el-table-column>
               <el-table-column prop="position_size" label="仓位" width="90">
                 <template #default="{ row }">
                   <div>{{ row.position_size }}</div>
+                  <el-tag v-if="row.evidence_level" size="small" type="info" style="margin-top:2px">{{ row.evidence_level }}</el-tag>
+                  <div v-if="row.attribution?.time_stop_warning" style="font-size:11px;color:#e6a23c;margin-top:2px;line-height:1.3">
+                    {{ row.attribution.time_stop_warning }}
+                  </div>
                   <!-- 加/减仓记录 -->
                   <div v-if="row.add_position_notes?.length" style="font-size:11px;color:#e6a23c;margin-top:2px">
                     调仓 {{ row.add_position_notes.length }} 次
                   </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="持有计划" width="155">
+                <template #default="{ row }">
+                  <div>{{ row.holding_type || '未分类' }}</div>
+                  <div style="font-size:11px;color:#909399">{{ row.days_held || 0 }} / {{ row.planned_min_trading_days || 0 }}-{{ row.planned_max_trading_days || 0 }} 交易日</div>
+                  <el-tag v-if="activeTab==='closed' && row.premature_exit" size="small" type="warning">提前退出</el-tag>
                 </template>
               </el-table-column>
               <el-table-column prop="target_price" label="目标价" width="75" />
@@ -154,17 +193,42 @@
             </template>
           </el-table-column>
           <el-table-column v-if="activeTab==='closed'" prop="exit_price" label="出场价" width="75" />
-          <el-table-column v-if="activeTab==='closed'" label="实盈" width="80">
+          <el-table-column v-if="activeTab==='closed'" label="加权实盈" width="125">
             <template #default="{ row }">
-              <span :class="(row.realized_pnl||0)>=0?'price-up':'price-down'">
-                {{ (row.realized_pnl||0)>=0?'+':'' }}{{ row.realized_pnl?.toFixed(2) }}%
-              </span>
+              <el-tooltip :content="performanceTip(row)" placement="top">
+                <span :class="(row.realized_pnl||0)>=0?'price-up':'price-down'">
+                  {{ (row.realized_pnl||0)>=0?'+':'' }}{{ row.realized_pnl?.toFixed(2) }}%
+                  <el-tag size="small" :type="confidenceTag(row.performance_confidence)" style="margin-left:3px">
+                    {{ confidenceLabel(row.performance_confidence) }}
+                  </el-tag>
+                </span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="activeTab==='closed'" label="MFE / MAE" width="105">
+            <template #default="{ row }">
+              <div style="font-size:12px">
+                <span class="price-up">{{ fmtSignedPct(row.attribution?.mfe_pct) }}</span>
+                <span style="color:#909399"> / </span>
+                <span class="price-down">{{ fmtSignedPct(row.attribution?.mae_pct) }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="仓位" width="90">
             <template #default="{ row }">
               <div>{{ row.position_size }}</div>
+              <el-tag v-if="row.evidence_level" size="small" type="info" style="margin-top:2px">{{ row.evidence_level }}</el-tag>
+              <div v-if="row.attribution?.time_stop_warning" style="font-size:11px;color:#e6a23c;margin-top:2px;line-height:1.3">
+                {{ row.attribution.time_stop_warning }}
+              </div>
               <div v-if="row.add_position_notes?.length" style="font-size:11px;color:#e6a23c;margin-top:2px">调仓 {{ row.add_position_notes.length }} 次</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="持有计划" width="155">
+            <template #default="{ row }">
+              <div>{{ row.holding_type || '未分类' }}</div>
+              <div style="font-size:11px;color:#909399">{{ row.days_held || 0 }} / {{ row.planned_min_trading_days || 0 }}-{{ row.planned_max_trading_days || 0 }} 交易日</div>
+              <el-tag v-if="activeTab==='closed' && row.premature_exit" size="small" type="warning">提前退出</el-tag>
             </template>
           </el-table-column>
           <el-table-column prop="target_price" label="目标价" width="75" />
@@ -221,9 +285,20 @@
         <el-table-column label="仓位" width="130">
           <template #default="{ row }">
             <div>{{ row.position_size }}</div>
+            <el-tag v-if="row.evidence_level" size="small" type="info" style="margin-top:2px">{{ row.evidence_level }}</el-tag>
             <div v-if="row.is_add_position && row.current_position_size" style="font-size:11px;color:#909399;margin-top:2px">
               当前：{{ row.current_position_size }}
             </div>
+            <div v-if="row.position_limit_warning" style="font-size:11px;color:#e6a23c;margin-top:3px;line-height:1.3">
+              {{ row.position_limit_warning }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="持有计划" width="145">
+          <template #default="{ row }">
+            <div>{{ row.holding_type || '未分类' }}</div>
+            <div style="font-size:11px;color:#909399">{{ row.planned_min_trading_days || 0 }}-{{ row.planned_max_trading_days || 0 }} 交易日</div>
+            <div v-if="row.position_adjustment_reason" style="font-size:11px;color:#e6a23c">仓位已按{{ row.position_adjustment_reason }}收紧</div>
           </template>
         </el-table-column>
         <el-table-column prop="recommend_date" label="推荐日期" width="100" />
@@ -257,8 +332,8 @@
               <div v-if="row.trigger_eval_note" style="color:#909399">
                 <strong>最近判断：</strong>{{ row.trigger_eval_note }}
               </div>
-              <div v-if="row.max_active_days" style="color:#909399">
-                <strong>有效期：</strong>{{ row.max_active_days }}天
+              <div v-if="row.candidate_valid_days" style="color:#909399">
+                <strong>候选有效期：</strong>{{ row.candidate_valid_days }}天（非持仓期）
               </div>
             </div>
           </template>
@@ -306,6 +381,9 @@
             <div v-if="row.trigger_eval_note" style="font-size:11px;color:#909399;margin-top:2px">
               {{ row.trigger_eval_note }}
             </div>
+            <div v-if="row.early_exit_guard" style="font-size:11px;color:#e6a23c;margin-top:2px">
+              中长期提前退出保护：尾盘确认 {{ row.exit_guard_confirm_dates?.length || 0 }}/{{ row.required_close_confirmations || 2 }}
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="仓位" width="140">
@@ -338,7 +416,7 @@
         :closable="false"
         style="margin-top:12px"
         title="待卖区说明"
-        description="AI 推荐的卖出/减仓会先进入待卖区，盘中分钟监控刷新现价；达到参考卖价或触发条件后再执行（全平=平仓，减仓=按目标仓位调整）并推送钉钉。"
+        description="AI 推荐的卖出/减仓会先进入待卖区。硬止损、逻辑证伪和止盈可立即执行；中长期仓位在最短计划期前的普通退出，需要连续两个交易日尾盘确认。"
       />
     </div>
 
@@ -396,15 +474,32 @@ const stats = ref<any>({})
 const notesDialogVisible = ref(false)
 const selectedPosition = ref<any>(null)
 
-const statCards = computed(() => ({
-  open:     { value: stats.value.open_count || 0, label: '持仓中', color: '#409eff' },
-  closed:   { value: stats.value.closed_count || 0, label: '已平仓', color: '#909399' },
-  winRate:  { value: `${stats.value.win_rate || 0}%`, label: '平仓胜率', color: '#67c23a' },
-  pnl:      { value: `${stats.value.avg_realized_pnl || 0}%`, label: '平均实盈', color: (stats.value.avg_realized_pnl || 0) >= 0 ? '#f56c6c' : '#67c23a' },
-  unrealized: { value: `${stats.value.avg_unrealized_pnl || 0}%`, label: '平均浮盈', color: (stats.value.avg_unrealized_pnl || 0) >= 0 ? '#f56c6c' : '#67c23a' },
-  watchlist:    { value: stats.value.watchlist_count || 0, label: '待买区', color: '#e6a23c' },
-  pendingSells: { value: stats.value.pending_sells_count || 0, label: '待卖区', color: '#f56c6c' },
-}))
+type StatCard = { value: string | number; label: string; color: string; sub?: string }
+
+const statCards = computed<Record<string, StatCard>>(() => {
+  const trusted = stats.value.performance_groups?.high_medium || {}
+  const all = stats.value.performance_groups?.all || {}
+  const contribution = Number(all.risk_budget_contribution_pct || 0)
+  const trustedAvg = Number(trusted.avg_return_pct || 0)
+  const allAvg = Number(all.avg_return_pct || 0)
+  return {
+    open: { value: stats.value.open_count || 0, label: '持仓中', color: '#409eff' },
+    closed: { value: stats.value.closed_count || 0, label: '已平仓周期', color: '#909399' },
+    trustedWin: { value: `${trusted.win_rate || 0}%`, label: '可信样本胜率', color: '#67c23a', sub: `${trusted.count || 0} 笔 high+medium` },
+    trustedAvg: { value: `${trustedAvg}%`, label: '可信样本平均', color: trustedAvg >= 0 ? '#f56c6c' : '#67c23a', sub: `剔除低置信度` },
+    allAvg: { value: `${allAvg}%`, label: '全量平均（参考）', color: allAvg >= 0 ? '#f56c6c' : '#67c23a', sub: `去最大赢家 ${all.without_top_winner_avg_pct ?? '—'}%` },
+    contribution: { value: `${contribution}pp`, label: '风险预算贡献估算', color: contribution >= 0 ? '#f56c6c' : '#67c23a', sub: `覆盖 ${all.contribution_coverage_count || 0}/${all.count || 0}` },
+    entryQuality: {
+      value: `${stats.value.trade_attribution?.low_mfe_count || 0}/${stats.value.trade_attribution?.coverage_count || 0}`,
+      label: 'MFE不足2%的交易',
+      color: '#e6a23c',
+      sub: `指数归因 ${stats.value.trade_attribution?.benchmark_coverage_count || 0}/${stats.value.closed_count || 0}`,
+    },
+    confidence: { value: `${stats.value.high_confidence_count || 0}/${stats.value.medium_confidence_count || 0}/${stats.value.low_confidence_count || 0}`, label: '高/中/低置信度', color: '#606266' },
+    watchlist: { value: stats.value.watchlist_count || 0, label: '待买区', color: '#e6a23c' },
+    pendingSells: { value: stats.value.pending_sells_count || 0, label: '待卖区', color: '#f56c6c' },
+  }
+})
 
 const pagedPositions = (sector: string) => {
   const group = sectors.value.find(g => g.sector === sector)
@@ -431,6 +526,26 @@ const fmtPrice = (value: any) => {
   const n = Number(value || 0)
   return n > 0 ? n.toFixed(2) : '—'
 }
+
+const fmtSignedPct = (value: any) => {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—'
+  const n = Number(value)
+  return `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`
+}
+
+const performanceTip = (row: any) => {
+  const tail = Number(row.simple_exit_pnl)
+  const contribution = Number(row.realized_account_contribution_pct)
+  const parts = [row.performance_basis === 'position_weighted' ? '按各次卖出仓位加权' : '仅末次尾仓口径']
+  if (row.simple_exit_pnl !== null && row.simple_exit_pnl !== undefined && Number.isFinite(tail)) parts.push(`末次尾仓 ${tail >= 0 ? '+' : ''}${tail.toFixed(2)}%`)
+  if (row.realized_account_contribution_pct !== null && row.realized_account_contribution_pct !== undefined && Number.isFinite(contribution)) parts.push(`估算账户贡献 ${contribution >= 0 ? '+' : ''}${contribution.toFixed(2)}个百分点`)
+  if (row.performance_confidence === 'medium') parts.push('历史仓位按生命周期文本重建，统计置信度中等')
+  if (row.performance_confidence === 'low') parts.push('历史减仓价不完整，仅保留末次尾仓收益口径')
+  return parts.join('；')
+}
+
+const confidenceLabel = (value: string) => ({ high: '高', medium: '中', low: '低' }[value] || '未定')
+const confidenceTag = (value: string): any => ({ high: 'success', medium: 'warning', low: 'danger' }[value] || 'info')
 
 const fmtTime = (value: string) => {
   if (!value) return ''
@@ -619,4 +734,7 @@ onMounted(async () => {
 
 <style scoped>
 .rotate-90 { transform: rotate(90deg); }
+.horizon-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px; }
+.horizon-item { display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border:1px solid #ebeef5;border-radius:6px;font-size:12px; }
+@media (max-width: 760px) { .horizon-grid { grid-template-columns:1fr; } }
 </style>

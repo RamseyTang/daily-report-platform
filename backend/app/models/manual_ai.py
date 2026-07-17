@@ -5,9 +5,9 @@
 """
 
 from sqlalchemy import Column, Integer, String, Text, DateTime
-from sqlalchemy.sql import func
 
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class ManualAITask(Base):
@@ -23,6 +23,6 @@ class ManualAITask(Base):
     result_ref = Column(Text)
     schema_version = Column(Integer, nullable=False, default=1)
     error_msg = Column(Text)
-    created_at = Column(DateTime, server_default=func.now(), index=True)
+    created_at = Column(DateTime, default=local_now, index=True)
     submitted_at = Column(DateTime)
     applied_at = Column(DateTime)

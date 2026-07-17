@@ -179,6 +179,7 @@ export const getLiveTriggerCandidates = (status = 'active', limit = 100) =>
 
 // System
 export const getHealth = () => api.get('/health')
+export const getDiagnostics = () => api.get('/diagnostics')
 export const getTradingStatus = () => api.get('/trading-calendar/status')
 
 // Phase C：收盘复盘
@@ -196,6 +197,10 @@ export const getLatestRetrospect = () => api.get('/pipeline/retrospects/latest')
 // Outcome（推荐复盘）
 export const getOutcomeSummary = (days = 30) =>
   api.get('/outcome/summary', { params: { days } })
+export const getOutcomeConfidence = (params: { days?: number; strategy_version?: string } = {}) =>
+  api.get('/outcome/confidence', {
+    params: { days: params.days ?? 90, strategy_version: params.strategy_version ?? 'all' },
+  })
 export const getOutcomeBySector = (params: { days?: number; rec_type?: string } = {}) =>
   api.get('/outcome/by-sector', { params: { days: params.days ?? 30, rec_type: params.rec_type ?? 'buy' } })
 export const getOutcomeByModel = (days = 30) =>
@@ -203,6 +208,10 @@ export const getOutcomeByModel = (days = 30) =>
 export const getOutcomeRecent = (params: { days?: number; rec_type?: string; limit?: number } = {}) =>
   api.get('/outcome/recent', {
     params: { days: params.days ?? 30, rec_type: params.rec_type ?? 'buy', limit: params.limit ?? 50 },
+  })
+export const getOutcomeTheses = (params: { days?: number; limit?: number } = {}) =>
+  api.get('/outcome/theses', {
+    params: { days: params.days ?? 30, limit: params.limit ?? 80 },
   })
 export const getReviewHistory = (params: { days?: number; rec_type?: string; limit?: number; aggregate?: boolean } = {}) =>
   api.get('/outcome/review-history', {
@@ -213,9 +222,24 @@ export const getReviewHistory = (params: { days?: number; rec_type?: string; lim
       aggregate: params.aggregate ?? true,
     },
   })
+export const getPostExitSummary = (params: { days?: number; source?: string } = {}) =>
+  api.get('/outcome/post-exit/summary', {
+    params: { days: params.days ?? 30, source: params.source ?? 'all' },
+  })
+export const getPostExitRecent = (params: { days?: number; source?: string; verdict?: string; limit?: number } = {}) =>
+  api.get('/outcome/post-exit/recent', {
+    params: {
+      days: params.days ?? 30,
+      source: params.source ?? 'all',
+      verdict: params.verdict ?? 'all',
+      limit: params.limit ?? 80,
+    },
+  })
 
 // 技术形态筛选
 export const scanMARetestPattern = (data: any) => api.post('/patterns/ma-retest/scan', data)
+export const getDailyKlineSyncStatus = () => api.get('/patterns/kline-sync/status')
 export const startMARetestPatternJob = (data: any) => api.post('/patterns/ma-retest/jobs', data)
+export const startMARetestBacktestJob = (data: any) => api.post('/patterns/ma-retest/backtest/jobs', data)
 export const listMARetestPatternJobs = (limit = 10) => api.get('/patterns/ma-retest/jobs', { params: { limit } })
 export const getMARetestPatternJob = (jobId: string) => api.get(`/patterns/ma-retest/jobs/${jobId}`)

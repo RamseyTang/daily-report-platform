@@ -1,7 +1,7 @@
 """Dashboard API"""
 
 import json
-from datetime import date, datetime
+from datetime import datetime
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, case
@@ -13,6 +13,7 @@ from app.models.position import Position
 from app.models.stock_analysis import Recommendation
 from app.services.pipeline_service import get_pipeline_state
 from app.schemas.common import ApiResponse
+from app.utils.time_utils import local_today
 
 router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
 
@@ -20,15 +21,19 @@ router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
 @router.get("")
 def get_dashboard(db: Session = Depends(get_db)):
     """获取 Dashboard 聚合数据"""
-    today = date.today()
+    today = local_today()
 
     # 1. 市场指数
     indices = []
-    for idx in db.query(DailyIndex).filter(DailyIndex.date == today).all():
+    market_date = db.query(func.max(DailyIndex.date)).filter(DailyIndex.date <= today).scalar()
+    for idx in db.query(DailyIndex).filter(DailyIndex.date == market_date).all() if market_date else []:
         indices.append({
             "name": idx.index_name,
             "price": idx.price,
             "change_pct": idx.change_pct,
+            "market_date": str(idx.date),
+            "quote_at": str(idx.quote_at) if idx.quote_at else "",
+            "source": idx.source or "",
         })
 
     # 2. Pipeline 状态
@@ -47,6 +52,7 @@ def get_dashboard(db: Session = Depends(get_db)):
     pipeline_status = {
         "last_run_date": str(last_run.run_date) if last_run else None,
         "last_run_status": last_run.status if last_run else None,
+        "market_snapshot_date": str(last_run.market_snapshot_date) if last_run and last_run.market_snapshot_date else None,
         "is_running": pipeline_state.get("running", False),
         "current_step": pipeline_state.get("current_step"),
         "progress": pipeline_state.get("progress", 0),
@@ -101,6 +107,8 @@ def get_dashboard(db: Session = Depends(get_db)):
             "name": p.name,
             "entry_price": p.entry_price,
             "current_price": p.current_price,
+            "current_price_at": str(p.current_price_at) if p.current_price_at else "",
+            "current_price_source": p.current_price_source or "",
             "unrealized_pnl": p.unrealized_pnl,
             "days_held": p.days_held,
             "position_size": p.position_size,
@@ -136,6 +144,7 @@ def get_dashboard(db: Session = Depends(get_db)):
 
     return ApiResponse(data={
         "indices": indices,
+        "market_date": str(market_date) if market_date else None,
         "pipeline_status": pipeline_status,
         "top_news": top_news,
         "recommendations": recommendations,
@@ -148,12 +157,16 @@ def get_dashboard(db: Session = Depends(get_db)):
 @router.get("/market-overview")
 def get_market_overview(db: Session = Depends(get_db)):
     """获取市场总览"""
-    today = date.today()
-    indices = db.query(DailyIndex).filter(DailyIndex.date == today).all()
+    today = local_today()
+    market_date = db.query(func.max(DailyIndex.date)).filter(DailyIndex.date <= today).scalar()
+    indices = db.query(DailyIndex).filter(DailyIndex.date == market_date).all() if market_date else []
     return ApiResponse(data=[{
         "name": idx.index_name,
         "price": idx.price,
         "change_pct": idx.change_pct,
         "volume": idx.volume,
         "amount": idx.amount,
+        "market_date": str(idx.date),
+        "quote_at": str(idx.quote_at) if idx.quote_at else "",
+        "source": idx.source or "",
     } for idx in indices])

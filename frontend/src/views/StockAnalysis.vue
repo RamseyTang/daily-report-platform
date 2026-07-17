@@ -30,11 +30,14 @@
               <el-input v-model="context" placeholder="关注点 (可选，如: 关注其Q1业绩表现)" clearable />
             </el-col>
             <el-col :span="4">
-              <el-button type="primary" :loading="analyzing" @click="runAnalysis" style="width:100%">
-                AI分析
+              <el-button type="primary" :loading="analyzing" @click.stop.prevent="runAnalysis" style="width:100%">
+                {{ isManualMode ? '创建手动任务' : 'AI分析' }}
               </el-button>
             </el-col>
           </el-row>
+          <div v-if="isManualMode" style="margin-top:8px;color:#909399;font-size:12px">
+            当前个股分析为手动模式：点击后会创建手动 AI 任务并跳转到工作台。
+          </div>
         </div>
 
         <!-- 股票基本信息 -->
@@ -58,6 +61,9 @@
             <el-descriptions-item label="市净率">{{ result.basic_info.pb }}</el-descriptions-item>
             <el-descriptions-item label="总市值">{{ result.basic_info.mkt_cap }}亿</el-descriptions-item>
             <el-descriptions-item label="52周区间">{{ result.basic_info.low_52w }} - {{ result.basic_info.high_52w }}</el-descriptions-item>
+            <el-descriptions-item label="行情时点" :span="2">{{ result.basic_info.quote_at || result.quote_at || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="行情交易日">{{ result.basic_info.market_snapshot_date || result.market_snapshot_date || '-' }}</el-descriptions-item>
+            <el-descriptions-item label="价格来源">{{ result.basic_info.price_source || result.price_source || '-' }}</el-descriptions-item>
           </el-descriptions>
         </div>
 
@@ -201,7 +207,14 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { analyzeStock, getStockAnalysisHistory, getStockAnalysisDetail, deleteStockAnalysis, deleteStockAnalysisByCode } from '@/api'
+import {
+  analyzeStock,
+  deleteStockAnalysis,
+  deleteStockAnalysisByCode,
+  getManualAIModes,
+  getStockAnalysisDetail,
+  getStockAnalysisHistory,
+} from '@/api'
 import api from '@/api'
 import StockChart from '@/components/stock/StockChart.vue'
 
@@ -212,7 +225,10 @@ const analyzing = ref(false)
 const result = ref<any>({})
 const historyList = ref<any[]>([])
 const priceHistory = ref<any[]>([])
+const aiModes = ref<Record<string, string>>({})
 const expandedGroups = reactive(new Set<string>())
+
+const isManualMode = computed(() => aiModes.value.stock_analysis === 'manual')
 
 const verdictColor = computed(() => {
   const rec = result.value.ai_verdict?.recommendation || ''
@@ -302,19 +318,40 @@ const runAnalysis = async () => {
   }
   analyzing.value = true
   try {
-    loadPriceHistory(code)
+    void loadPriceHistory(code)
+    console.info('[stock-analysis] submit', { code, mode: aiModes.value.stock_analysis || 'unknown' })
     const res: any = await analyzeStock({ code, context: context.value })
-    if (res.data?.manual_task) {
-      ElMessage.success(res.data.message || '已创建手动 AI 任务')
-      router.push({ path: '/manual-ai', query: { task_id: res.data.task_id } })
+    const payload = res?.data?.manual_task || res?.data?.task_id
+      ? res.data
+      : (res?.data?.data || res?.data || res || {})
+    console.info('[stock-analysis] response', payload)
+    if (payload?.manual_task) {
+      const taskId = Number(payload.task_id || 0)
+      if (!taskId) {
+        ElMessage.error('已进入手动模式，但后端没有返回 task_id')
+        return
+      }
+      ElMessage.success(payload.message || `已创建手动 AI 任务 task#${taskId}`)
+      await router.push({ name: 'ManualAI', query: { task_id: String(taskId) } })
       return
     }
-    result.value = res.data || {}
-    loadHistoryList()
+    result.value = payload || {}
+    await loadHistoryList()
   } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || '分析失败')
+    const detail = e.response?.data?.detail || e.response?.data?.message || e.message || '分析失败'
+    ElMessage.error(detail)
+    console.error('[stock-analysis] submit failed', e)
   } finally {
     analyzing.value = false
+  }
+}
+
+const loadAIModes = async () => {
+  try {
+    const res: any = await getManualAIModes()
+    aiModes.value = res.data || {}
+  } catch (e) {
+    console.warn('[stock-analysis] load AI modes failed', e)
   }
 }
 
@@ -334,7 +371,9 @@ const loadHistoryList = async () => {
   } catch {}
 }
 
-onMounted(loadHistoryList)
+onMounted(async () => {
+  await Promise.all([loadAIModes(), loadHistoryList()])
+})
 </script>
 
 <style scoped>

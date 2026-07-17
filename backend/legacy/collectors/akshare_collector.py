@@ -13,18 +13,27 @@ legacy/utils/no_proxy_http.py 的 no_proxy_call() 包一层，规避 macOS
 """
 
 import logging
+import math
 import os
 import sys
-from datetime import datetime, timedelta
 from typing import Dict, Any
 
 # 允许 legacy 根目录下 import utils.*
 _LEGACY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _LEGACY_ROOT not in sys.path:
     sys.path.insert(0, _LEGACY_ROOT)
-from utils.no_proxy_http import no_proxy_call, no_proxy_session  # noqa: E402
+from utils.no_proxy_http import decode_response, no_proxy_call, no_proxy_session  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+
+def _num(value, default: float = 0.0) -> float:
+    try:
+        text = str(value).strip().replace(",", "").rstrip("%")
+        parsed = float(text)
+        return parsed if math.isfinite(parsed) else default
+    except (TypeError, ValueError):
+        return default
 
 
 class AkshareCollector:
@@ -82,28 +91,35 @@ class AkshareCollector:
                         "amount": float(row.get("成交额", 0)),
                     }
             return result
-        except Exception:
-            return {
-                "上证指数": {"price": 3280.00, "change": 0.32,  "volume": 0, "amount": 0},
-                "深证成指": {"price": 9850.00, "change": 0.18,  "volume": 0, "amount": 0},
-                "创业板指": {"price": 1920.00, "change": -0.12, "volume": 0, "amount": 0},
-            }
+        except Exception as e:
+            logger.warning(f"  [indices] 获取失败，指数数据标记为缺失: {type(e).__name__} {e}")
+            return {}
 
     def _get_margin_data(self) -> Dict:
         """融资融券余额（近14天合计净流出）"""
         try:
             import akshare as ak
-            end   = datetime.now().strftime("%Y%m%d")
-            start = (datetime.now() - timedelta(days=14)).strftime("%Y%m%d")
-            # 沪市融资余额（走 sse.com.cn，一般不经过 eastmoney，但保险起见包一层）
-            df_sh = no_proxy_call(ak.stock_margin_detail_sse, start_date=start, end_date=end)
-            # 深市融资余额
-            df_sz = no_proxy_call(ak.stock_margin_detail_szse, start_date=start, end_date=end)
+            # AKShare 1.18.x 的 detail_sse/detail_szse 已改为单日明细接口，不能再传
+            # start_date/end_date。宏观接口直接返回完整日序列，跨版本也更稳定。
+            df_sh = no_proxy_call(ak.macro_china_market_margin_sh, timeout=12, retries=1)
+            df_sz = no_proxy_call(ak.macro_china_market_margin_sz, timeout=12, retries=1)
+            if df_sh is None or df_sh.empty or df_sz is None or df_sz.empty:
+                return {}
 
-            sh_latest = float(df_sh.iloc[-1].get("融资余额", 0)) if not df_sh.empty else 0
-            sz_latest = float(df_sz.iloc[-1].get("融资余额", 0)) if not df_sz.empty else 0
-            sh_first  = float(df_sh.iloc[0].get("融资余额", 0))  if not df_sh.empty else 0
-            sz_first  = float(df_sz.iloc[0].get("融资余额", 0))  if not df_sz.empty else 0
+            def _recent(df):
+                date_col = "日期" if "日期" in df.columns else df.columns[0]
+                out = df.copy()
+                out["_date"] = out[date_col].astype(str).str[:10]
+                return out.sort_values("_date").tail(14)
+
+            sh_rows = _recent(df_sh)
+            sz_rows = _recent(df_sz)
+            sh_latest = _num(sh_rows.iloc[-1].get("融资余额"))
+            sz_latest = _num(sz_rows.iloc[-1].get("融资余额"))
+            sh_first = _num(sh_rows.iloc[0].get("融资余额"))
+            sz_first = _num(sz_rows.iloc[0].get("融资余额"))
+            if sh_latest <= 0 or sz_latest <= 0:
+                return {}
 
             total_latest = sh_latest + sz_latest
             total_first  = sh_first  + sz_first
@@ -114,14 +130,12 @@ class AkshareCollector:
                 "sz_balance":   sz_latest / 1e8,
                 "total_balance":total_latest / 1e8,
                 "net_change_14d": net_change,
+                "as_of": max(str(sh_rows.iloc[-1]["_date"]), str(sz_rows.iloc[-1]["_date"])),
+                "source": "akshare_macro_margin_sh_sz",
             }
-        except Exception:
-            return {
-                "sh_balance":    7800.0,
-                "sz_balance":    5200.0,
-                "total_balance": 13000.0,
-                "net_change_14d": -550.0,
-            }
+        except Exception as e:
+            logger.warning(f"  [margin] 获取失败，融资融券数据标记为缺失: {type(e).__name__} {e}")
+            return {}
 
     def _get_sector_flow(self) -> list:
         """板块资金流向 Top 10（eastmoney 数据，走 no_proxy_call 规避系统代理）"""
@@ -132,7 +146,7 @@ class AkshareCollector:
             import akshare as ak
             df = no_proxy_call(
                 ak.stock_sector_fund_flow_rank,
-                indicator="今日", sector_type="行业板块",
+                indicator="今日", sector_type="行业资金流",
                 timeout=8, retries=2,
             )
             if df is None or df.empty:
@@ -145,14 +159,9 @@ class AkshareCollector:
                     "change_pct":float(row.get("今日涨跌幅", 0)),
                 })
             return result
-        except Exception:
-            return [
-                {"name": "电力设备", "flow":  12.5, "change_pct":  1.8},
-                {"name": "军工",     "flow":   8.3, "change_pct":  2.1},
-                {"name": "半导体",   "flow":   6.7, "change_pct":  1.2},
-                {"name": "银行",     "flow":  -3.2, "change_pct": -0.4},
-                {"name": "消费",     "flow":  -5.1, "change_pct": -0.8},
-            ]
+        except Exception as e:
+            logger.warning(f"  [sector_flow] 获取失败，板块资金流标记为缺失: {type(e).__name__} {e}")
+            return []
 
     def _get_sector_flow_direct(self) -> list:
         """东财原生行业板块主力净流入，AKShare 失败时的真实数据兜底。"""
@@ -189,26 +198,33 @@ class AkshareCollector:
         """北向（沪深股通）+ 南向（港股通）资金（EM 数据，全部经 no_proxy_call）"""
         try:
             import akshare as ak
-            # 北向资金
-            df_north = no_proxy_call(ak.stock_connect_position_statistics_em)
-            # 当日净买入
-            north_net = float(df_north.iloc[-1].get("北向资金", 0)) if not df_north.empty else 0
+            df = no_proxy_call(ak.stock_hsgt_fund_flow_summary_em, timeout=10, retries=1)
+            if df is None or df.empty:
+                return {}
+            date_col = "交易日" if "交易日" in df.columns else df.columns[0]
+            latest_date = max(str(x)[:10] for x in df[date_col] if str(x).strip())
+            rows = df[df[date_col].astype(str).str[:10] == latest_date]
+            north_values = [_num(r.get("成交净买额")) for _, r in rows.iterrows() if str(r.get("资金方向")) == "北向"]
+            south_values = [_num(r.get("成交净买额")) for _, r in rows.iterrows() if str(r.get("资金方向")) == "南向"]
+            north = sum(north_values)
+            south = sum(south_values)
+            result = {
+                "south_net_today": round(south, 4),
+                "as_of": latest_date,
+                "unit": "亿元",
+                "source": "akshare_hsgt_fund_flow_summary_em",
+            }
+            # 北向净买额长期返回全 0 时通常是披露口径缺失，不应伪装成真实零流入。
+            if north_values and any(abs(x) > 1e-9 for x in north_values):
+                result["north_net_today"] = round(north, 4)
+                result["north_net_available"] = True
+            else:
+                result["north_net_available"] = False
+            return result
         except Exception as e:
-            logger.debug(f"  [north_flow] 失败: {e}")
-            north_net = -8.5
-
-        try:
-            import akshare as ak
-            df_south = no_proxy_call(ak.stock_hk_connect_cash_flow_summary_em)
-            south_net = float(df_south.iloc[-1].get("南向资金净流入", 0)) if not df_south.empty else 0
-        except Exception as e:
-            logger.debug(f"  [south_flow] 失败: {e}")
-            south_net = -24.67
-
-        return {
-            "north_net_today": north_net,   # 亿元
-            "south_net_today": south_net,
-        }
+            logger.debug(f"  [north_south] 失败: {e}")
+            logger.warning("  [north_south] 获取失败，南北向资金标记为缺失")
+            return {}
 
     def _get_hot_sectors(self) -> list:
         """热门概念板块涨幅榜（优先同花顺，EM 兜底）"""
@@ -231,11 +247,8 @@ class AkshareCollector:
                 df = None
 
         if df is None or df.empty:
-            return [
-                {"name": "卫星通信", "change_pct": 5.2,  "main_stocks": ""},
-                {"name": "AI算力",   "change_pct": 3.8,  "main_stocks": ""},
-                {"name": "风电",     "change_pct": 2.9,  "main_stocks": ""},
-            ]
+            logger.warning("  [hot_sectors] 获取失败，热门概念标记为缺失")
+            return []
 
         # 兼容多种列名
         name_cols = ["板块名称", "概念名称", "name"]
@@ -245,6 +258,13 @@ class AkshareCollector:
         name_col = next((c for c in name_cols if c in df.columns), None)
         pct_col  = next((c for c in pct_cols  if c in df.columns), None)
         flow_col = next((c for c in flow_cols if c and c in df.columns), None)
+
+        if not name_col or not pct_col:
+            logger.warning(
+                "  [hot_sectors] 返回字段不完整，热门概念标记为缺失: columns=%s",
+                list(df.columns),
+            )
+            return []
 
         try:
             if pct_col:
@@ -256,58 +276,79 @@ class AkshareCollector:
         for _, row in df.head(10).iterrows():
             try:
                 result.append({
-                    "name":       str(row.get(name_col, "")) if name_col else "",
-                    "change_pct": float(row.get(pct_col, 0)) if pct_col else 0.0,
+                    "name":       str(row.get(name_col, "")),
+                    "change_pct": _num(row.get(pct_col), default=float("nan")),
                     "main_stocks":str(row.get(flow_col, "")) if flow_col else "",
                 })
             except Exception:
                 continue
-        return result
+        return [row for row in result if row["name"] and math.isfinite(row["change_pct"])]
 
     def _get_commodities(self) -> Dict:
         """大宗商品价格（原油、黄金）"""
         try:
             import akshare as ak
-            df = ak.futures_foreign_commodity_realtime(symbol="原油")
-            oil_price = float(df.iloc[0].get("最新价", 0)) if not df.empty else 0.0
-        except Exception:
-            oil_price = 82.5
+            df = no_proxy_call(ak.futures_global_spot_em, timeout=15, retries=1)
+            if df is None or df.empty or "代码" not in df.columns:
+                return {}
 
-        try:
-            import akshare as ak
-            df = ak.spot_symbol_table_sge()
-            gold_row = df[df["品种"].str.contains("黄金", na=False)]
-            gold_price = float(gold_row.iloc[0].get("最新价", 0)) if not gold_row.empty else 0.0
-        except Exception:
-            gold_price = 2350.0
+            def _contract_price(code: str) -> float:
+                rows = df[df["代码"].astype(str) == code]
+                return _num(rows.iloc[0].get("最新价")) if not rows.empty else 0.0
 
-        return {
-            "crude_oil": oil_price,
-            "gold":      gold_price,
-        }
+            oil_price = _contract_price("CL00Y") or _contract_price("QM00Y")
+            gold_price = _contract_price("GC00Y") or _contract_price("QO00Y")
+            result = {"source": "akshare_futures_global_spot_em"}
+            if oil_price > 0:
+                result["crude_oil"] = oil_price
+            if gold_price > 0:
+                result["gold"] = gold_price
+            if len(result) == 1:
+                return {}
+            return result
+        except Exception as e:
+            logger.debug(f"  [commodities] 失败: {e}")
+            logger.warning("  [commodities] 获取失败，大宗商品标记为缺失")
+            return {}
 
     def _get_forex(self) -> Dict:
         """主要外汇汇率"""
         try:
-            import akshare as ak
-            df = ak.currency_latest(symbol="USDCNY")
-            usd_cny = float(df.iloc[0].get("最新价", 7.25)) if not df.empty else 7.25
-        except Exception:
-            usd_cny = 7.25
+            session = no_proxy_session()
+            response = session.get(
+                "https://hq.sinajs.cn/list=fx_susdcny",
+                headers={"Referer": "https://finance.sina.com.cn/"},
+                timeout=8,
+            )
+            response.raise_for_status()
+            text = decode_response(response)
+            payload = text.split('"', 2)[1] if '"' in text else ""
+            fields = payload.split(",")
+            usd_cny = _num(fields[1]) if len(fields) > 1 else 0.0
+            as_of = fields[-1].strip() if fields else ""
+        except Exception as e:
+            logger.warning(f"  [forex] 获取失败，汇率标记为缺失: {type(e).__name__} {e}")
+            return {}
 
         return {
             "usd_cny": usd_cny,
-        }
+            "as_of": as_of,
+            "source": "sina_fx_susdcny",
+        } if usd_cny > 0 else {}
 
     def _fallback(self, key: str) -> Any:
-        """各字段离线兜底数据"""
+        """各字段离线兜底数据。
+
+        这里不能返回写死的市场数值。假行情进入 AI prompt 后会被当成真实市场状态，
+        宁可显式缺失，也不要用示例值污染判断。
+        """
         defaults = {
             "indices":     {},
-            "margin":      {"net_change_14d": -550.0, "total_balance": 13000.0},
+            "margin":      {},
             "sector_flow": [],
-            "north_south": {"north_net_today": -8.5, "south_net_today": -24.67},
+            "north_south": {},
             "hot_sectors": [],
-            "commodities": {"crude_oil": 82.5, "gold": 2350.0},
-            "forex":       {"usd_cny": 7.25},
+            "commodities": {},
+            "forex":       {},
         }
         return defaults.get(key, {})

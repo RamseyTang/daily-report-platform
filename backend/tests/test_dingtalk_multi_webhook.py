@@ -92,3 +92,29 @@ class TestDingTalkMultiWebhook:
         assert len(notifier.targets) == 2
         assert notifier.targets[0]["secret"] == ""
         assert notifier.targets[1]["secret"] == "SEC-B"
+
+    def test_recommendation_message_marks_non_trading_day(self):
+        _ensure_legacy_path()
+        from notifier.dingtalk import DingTalkNotifier
+
+        notifier = DingTalkNotifier(webhook="https://example.test/a", secret="")
+        msg = notifier._build_recommendations_msg(
+            [{
+                "code": "300001",
+                "name": "测试候选",
+                "action": "buy",
+                "position_pct": 10,
+                "reason": "测试",
+                "trigger_condition": "放量突破",
+                "invalidate_condition": "跌破支撑",
+                "ref_price": 12.3,
+            }],
+            {},
+            "2026-06-14",
+            is_td=False,
+            next_td="2026-06-15",
+        )
+
+        assert "今日非交易日" in msg
+        assert "不会成交" in msg
+        assert "2026-06-15" in msg

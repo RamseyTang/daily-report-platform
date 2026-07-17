@@ -16,6 +16,7 @@ const router = createRouter({
         { path: 'patterns', name: 'Patterns', component: () => import('@/views/Patterns.vue'), meta: { title: '形态筛选' } },
         { path: 'stock-analysis', name: 'StockAnalysis', component: () => import('@/views/StockAnalysis.vue'), meta: { title: '个股分析' } },
         { path: 'manual-ai', name: 'ManualAI', component: () => import('@/views/ManualAI.vue'), meta: { title: '手动AI' } },
+        { path: 'diagnostics', name: 'Diagnostics', component: () => import('@/views/Diagnostics.vue'), meta: { title: '系统诊断' } },
         { path: 'config/data-sources', name: 'DataSources', component: () => import('@/views/DataSources.vue'), meta: { title: '数据源配置' } },
         { path: 'config/ai', name: 'AIConfig', component: () => import('@/views/AIConfig.vue'), meta: { title: 'AI配置' } },
         { path: 'logs', name: 'Logs', component: () => import('@/views/Logs.vue'), meta: { title: '系统日志' } },

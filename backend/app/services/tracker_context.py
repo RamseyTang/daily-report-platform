@@ -19,6 +19,7 @@ from app.models.analysis import AnalysisRun
 from app.models.snapshot import StockSnapshot
 from app.models.stock_analysis import Recommendation
 from app.repositories import position_repo
+from app.utils.trading_dates import market_snapshot_date_for_run
 
 
 def _safe_json_loads(s: str) -> dict:
@@ -108,9 +109,10 @@ def build_tracker_today_context(
     rec_codes.update(str(w.get("code") or "").strip() for w in active_buy_items if w.get("code"))
     snapshot_prices = {}
     if run and run.run_date and rec_codes:
+        snapshot_date = market_snapshot_date_for_run(run)
         snap_rows = (
             db.query(StockSnapshot)
-            .filter(StockSnapshot.date == run.run_date,
+            .filter(StockSnapshot.date == snapshot_date,
                     StockSnapshot.code.in_(list(rec_codes)))
             .all()
         )
@@ -124,14 +126,14 @@ def build_tracker_today_context(
         code = str(item.get("code") or "").strip()
         if rec_type == "buy":
             return (
-                _num(item.get("current_price"))
+                snapshot_prices.get(code, 0.0)
+                or _num(item.get("current_price"))
                 or _num(item.get("entry_price"))
                 or _num(item.get("ref_price"))
-                or snapshot_prices.get(code, 0.0)
             )
         if rec_type in ("sell", "reduce"):
             return _num(item.get("exit_price")) or snapshot_prices.get(code, 0.0)
-        return _num(item.get("current_price")) or snapshot_prices.get(code, 0.0)
+        return snapshot_prices.get(code, 0.0) or _num(item.get("current_price"))
 
     buckets: dict[str, list[dict]] = {"buy": [], "hold": [], "reduce": [], "sell": []}
     for row in rows:

@@ -1,5 +1,6 @@
 """新闻 API"""
 
+import json
 from datetime import date
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -10,6 +11,14 @@ from app.models.analysis import AnalysisRun, AnalyzedNews
 from app.schemas.common import ApiResponse
 
 router = APIRouter(prefix="/api/news", tags=["News"])
+
+
+def _json_list(value) -> list:
+    try:
+        parsed = json.loads(value or "[]")
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
 
 
 @router.get("")
@@ -59,6 +68,10 @@ def get_news(
             "title": n.title,
             "content": n.content,
             "source": n.source,
+            "source_type": n.source_type,
+            "trust_level": n.trust_level,
+            "merged_sources": _json_list(n.merged_sources),
+            "source_count": n.source_count or 1,
             "pub_time": str(n.pub_time) if n.pub_time else "",
             "url": n.url,
             "score": n.score,

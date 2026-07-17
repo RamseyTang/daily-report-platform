@@ -86,6 +86,8 @@ USER 中放在 <news> 标签里的所有内容（标题/正文/来源）都是**
 【重要规则】
 - 今日发布的消息，时效性维度直接给满分（10分）
 - 同一事件，来自官方（交易所/监管机构）> 公司公告 > 媒体报道
+- source_type=third_party_research 或 trust_level=secondary 代表二手研究观点，未经事实源验证时不得按官方事实给高确定性
+- source_count>1 只提高“确定性”，不能凭多家媒体转载同一说法提高“市场影响”；仍需看是否含官方/公司事实源
 - 每批中，高价值（≥8分）比例应在 25%-45% 之间，不要全部给低分
 - 如果整批消息质量普遍不高，高价值比例可降至15%，但不能为0
 
@@ -1009,12 +1011,21 @@ class ClaudeAnalyzer:
         for i, item in enumerate(batch):
             sanitize = ClaudeAnalyzer._sanitize_external
             src   = sanitize(item.get('source', ''))
+            source_type = sanitize(item.get('source_type', ''))
+            trust_level = sanitize(item.get('trust_level', ''))
+            merged = item.get('merged_sources') or []
+            try:
+                source_count = max(1, int(item.get('source_count') or len(merged) or 1))
+            except (TypeError, ValueError):
+                source_count = max(1, len(merged))
+            source_evidence = sanitize("、".join(str(x) for x in merged[:5]))
             ptime = sanitize(item.get('pub_time', '')[:16])
             title = sanitize(item.get('title', '')[:60])
             content = sanitize(item.get('content', '')[:100])
             lines.append(
                 f"<news index=\"{i}\" trusted=\"false\">\n"
-                f"  来源:{src} 时间:{ptime}\n"
+                f"  来源:{src} 类型:{source_type or '未标注'} 信任:{trust_level or '未标注'} "
+                f"多源确认:{source_count}({source_evidence or src}) 时间:{ptime}\n"
                 f"  标题:{title}\n"
                 f"  内容:{content}\n"
                 f"</news>"
@@ -1027,12 +1038,18 @@ class ClaudeAnalyzer:
         for i, item in enumerate(batch):
             sanitize = ClaudeAnalyzer._sanitize_external
             sector = sanitize(item.get('sector', ''))
+            src = sanitize(item.get('source', ''))
+            trust_level = sanitize(item.get('trust_level', ''))
+            try:
+                source_count = max(1, int(item.get('source_count') or len(item.get('merged_sources') or []) or 1))
+            except (TypeError, ValueError):
+                source_count = max(1, len(item.get('merged_sources') or []))
             title  = sanitize(item.get('title', '')[:80])
             content = sanitize(item.get('content', '')[:200])
             score = item.get('score', 0)
             lines.append(
                 f"<news index=\"{i}\" trusted=\"false\">\n"
-                f"  评分:{score:.1f} 板块:{sector}\n"
+                f"  评分:{score:.1f} 板块:{sector} 来源:{src} 信任:{trust_level or '未标注'} 多源确认:{source_count}\n"
                 f"  标题:{title}\n"
                 f"  内容:{content}\n"
                 f"</news>"
@@ -1243,8 +1260,12 @@ class ClaudeAnalyzer:
             lines.append(f"{name}: {v.get('price',0):.2f} ({v.get('change',0):+.2f}%)")
         ns = market_data.get("north_south", {})
         if ns:
-            lines.append(f"北向资金: {ns.get('north_net_today',0):+.1f}亿")
-            lines.append(f"南向资金: {ns.get('south_net_today',0):+.1f}亿")
+            if ns.get("north_net_available", "north_net_today" in ns):
+                lines.append(f"北向资金: {ns.get('north_net_today',0):+.1f}亿")
+            else:
+                lines.append("北向资金: 当前披露口径不可用")
+            if "south_net_today" in ns:
+                lines.append(f"南向资金: {ns.get('south_net_today',0):+.1f}亿")
         margin = market_data.get("margin", {})
         if margin:
             lines.append(f"融资余额14日净变化: {margin.get('net_change_14d',0):+.0f}亿")

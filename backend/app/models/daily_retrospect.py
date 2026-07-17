@@ -13,8 +13,8 @@
 """
 
 from sqlalchemy import Column, Integer, String, Date, DateTime, Text, UniqueConstraint
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class DailyRetrospect(Base):
@@ -39,5 +39,5 @@ class DailyRetrospect(Base):
     # ── 元数据 ──
     ai_model_name = Column(String(80))     # 触发时模型
     ai_input_size = Column(Integer)        # prompt 字符数（成本归因）
-    created_at    = Column(DateTime, server_default=func.now())
-    updated_at    = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    created_at    = Column(DateTime, default=local_now)
+    updated_at    = Column(DateTime, default=local_now, onupdate=local_now)

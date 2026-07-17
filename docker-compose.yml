@@ -1,7 +1,6 @@
 version: '3.8'
 
-# 默认开放前后端局域网访问；请确保 ADMIN_TOKEN 已设置。
-# 若只想本机可见，把 frontend/backend 的 ports 改回 "127.0.0.1:端口:端口"。
+# 默认仅映射到本机回环地址；手机端建议通过远程桌面访问 Mac 浏览器。
 
 services:
   redis:
@@ -16,7 +15,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./backend:/app
       - backend_data:/app/data
@@ -25,6 +24,11 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - TRIGGER_MONITOR_ENABLED=1
       - TRIGGER_MONITOR_INTERVAL_SEC=60
+      - DAILY_KLINE_SYNC_ENABLED=1
+      - DAILY_KLINE_SYNC_AFTER=15:30
+      - DAILY_KLINE_SYNC_CHECK_SEC=300
+      - DAILY_KLINE_SYNC_RETRY_SEC=3600
+      - DAILY_KLINE_SYNC_WORKERS=8
     depends_on:
       - redis
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -34,7 +38,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend/src:/app/src
     environment:

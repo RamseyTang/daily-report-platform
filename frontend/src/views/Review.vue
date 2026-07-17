@@ -124,7 +124,7 @@
       </el-radio-group>
       <el-divider direction="vertical" />
       <el-tooltip
-        content="推荐发出后第 1/3/5/10 个交易日的收益（来自 StockSnapshot）。buy 候选未触发建仓前不计算交易盈亏；触发后按真实建仓日/建仓价回填。"
+        content="决策收益统一方向：买入/持有后上涨为正，卖出/减仓后下跌为正。buy 候选未触发建仓前不计算，触发后按真实建仓日/建仓价回填。"
         placement="bottom"
       >
         <el-icon style="color:#909399;cursor:help"><InfoFilled /></el-icon>
@@ -139,6 +139,93 @@
       </div>
     </div>
 
+    <!-- 策略证据与影子对照 -->
+    <div class="stat-card" style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <h3 style="margin:0;font-size:16px">策略证据与影子对照</h3>
+        <el-tag :type="evidenceLevelTag(confidence.evidence_level)" size="small">
+          {{ evidenceLevelText(confidence.evidence_level) }}
+        </el-tag>
+        <el-select
+          v-model="confidenceVersion"
+          size="small"
+          style="width:230px"
+          @change="loadConfidence"
+        >
+          <el-option label="全部版本（仅概览）" value="all" />
+          <el-option
+            v-for="version in confidenceVersionOptions"
+            :key="version.strategy_version"
+            :label="version.strategy_version"
+            :value="version.strategy_version"
+          />
+        </el-select>
+        <span style="font-size:12px;color:#909399">
+          近 {{ confidence.days || 90 }} 天 ·
+          独立样本 {{ confidence.independent_samples || 0 }} / 原始 {{ confidence.raw_samples || 0 }} ·
+          已执行 {{ confidence.executed_samples || 0 }} · 覆盖 {{ confidence.span_days || 0 }} 天 ·
+          5日基准覆盖 {{ confidence.benchmark_coverage_5d || 0 }}%
+        </span>
+      </div>
+      <el-alert
+        v-if="confidence.evidence_level !== 'credible'"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom:12px"
+        title="当前结果仍属于验证期；影子收益用于比较规则，不代表真实账户可获得同等收益。"
+      />
+      <el-alert
+        v-if="confidenceVersion === 'all' && confidenceVersionOptions.length > 1"
+        type="info"
+        :closable="false"
+        style="margin-bottom:12px"
+        title="当前混合了多个策略版本，只适合总览；评估盈利能力时请选择单一版本。"
+      />
+      <el-table :data="confidence.cohorts || []" size="small" stripe>
+        <el-table-column prop="label" label="对照策略" min-width="145" />
+        <el-table-column label="5d样本" width="85" align="right">
+          <template #default="{ row }">{{ row.metrics?.['5d']?.samples || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="5d平均" width="95" align="right">
+          <template #default="{ row }"><PnlCell :value="row.metrics?.['5d']?.avg" /></template>
+        </el-table-column>
+        <el-table-column label="5d中位" width="95" align="right">
+          <template #default="{ row }"><PnlCell :value="row.metrics?.['5d']?.median" /></template>
+        </el-table-column>
+        <el-table-column label="5d胜率" width="90" align="right">
+          <template #default="{ row }">
+            {{ row.metrics?.['5d']?.win_rate !== null ? `${row.metrics['5d'].win_rate}%` : '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="同期基准" width="100" align="right">
+          <template #default="{ row }">
+            <el-tooltip :content="`有效基准样本 ${row.metrics?.['5d']?.benchmark_samples || 0}`">
+              <span><PnlCell :value="row.metrics?.['5d']?.benchmark_avg" /></span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
+        <el-table-column label="5d超额" width="95" align="right">
+          <template #default="{ row }"><PnlCell :value="row.metrics?.['5d']?.excess_avg" /></template>
+        </el-table-column>
+        <el-table-column label="10d平均 / 超额" min-width="145" align="right">
+          <template #default="{ row }">
+            {{ formatPnl(row.metrics?.['10d']?.avg) }} / {{ formatPnl(row.metrics?.['10d']?.excess_avg) }}
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="confidence.versions?.length" style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
+        <el-tooltip
+          v-for="version in confidence.versions"
+          :key="version.strategy_version"
+          :content="`${version.first_date || '—'} 至 ${version.last_date || '—'}；${version.unique_codes}只；执行${version.executed}条`"
+        >
+          <el-tag size="small" type="info">{{ version.strategy_version }} · {{ version.total }}</el-tag>
+        </el-tooltip>
+      </div>
+      <div style="font-size:12px;color:#909399;margin-top:8px">{{ confidence.methodology }}</div>
+    </div>
+
     <!-- 总体指标卡片 -->
     <el-row :gutter="16" style="margin-bottom:16px">
       <el-col :span="6" v-for="card in topCards" :key="card.label">
@@ -151,6 +238,80 @@
         </div>
       </el-col>
     </el-row>
+
+    <!-- Thesis 生命周期 -->
+    <div class="stat-card" style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+        <h3 style="margin:0;font-size:16px">Thesis 生命周期</h3>
+        <el-tag size="small" type="info">按标的聚合</el-tag>
+        <span style="font-size:13px;color:#909399">
+          跟踪每条投资假设的证据、A股映射、触发/失效和执行状态
+        </span>
+      </div>
+      <el-table :data="thesisRows" size="small" stripe max-height="420">
+        <el-table-column label="标的" width="150" fixed>
+          <template #default="{ row }">
+            <div style="font-weight:600">{{ row.name || '—' }}</div>
+            <div style="font-size:12px;color:#909399">{{ row.code }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag :type="thesisStatusTag(row.status)" size="small">
+              {{ thesisStatusText(row.status) }}
+            </el-tag>
+            <div style="font-size:12px;color:#909399;margin-top:4px">
+              {{ row.latest_date || '—' }} · {{ typeText(row.latest_type) }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="证据 / 卡点" width="170">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.6">
+              <el-tag size="small" :type="evidenceTag(row.thesis?.evidence_level)">
+                {{ row.thesis?.evidence_level || '未标注' }}
+              </el-tag>
+              <div style="margin-top:4px;color:#606266">{{ row.thesis?.bottleneck_type || '未标注卡点' }}</div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="核心 thesis / A股映射" min-width="280">
+          <template #default="{ row }">
+            <div style="font-size:13px;line-height:1.6;color:#303133">
+              {{ row.thesis?.text || row.latest_reason || '—' }}
+            </div>
+            <div v-if="row.thesis?.beneficiary_path" style="font-size:12px;color:#606266;line-height:1.6;margin-top:4px">
+              映射：{{ row.thesis.beneficiary_path }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="触发 / 失效" min-width="240">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.6">
+              <div><span style="color:#409eff">触发：</span>{{ row.trigger_condition || '—' }}</div>
+              <div><span style="color:#f56c6c">失效：</span>{{ row.invalidate_condition || row.thesis?.counter_evidence || '—' }}</div>
+              <div style="color:#909399">
+                目标 {{ row.target_price?.toFixed?.(2) ?? '—' }} / 止损 {{ row.stop_loss?.toFixed?.(2) ?? '—' }}
+              </div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="待补齐" width="160">
+          <template #default="{ row }">
+            <div v-if="row.open_questions?.length" style="display:flex;gap:4px;flex-wrap:wrap">
+              <el-tag v-for="q in row.open_questions" :key="q" size="small" type="warning">
+                {{ q }}
+              </el-tag>
+            </div>
+            <span v-else style="color:#67c23a;font-size:12px">结构完整</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="事件数" width="80" align="right">
+          <template #default="{ row }">{{ row.event_count || 0 }}</template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!thesisRows.length" description="暂无 thesis 生命周期数据" :image-size="60" />
+    </div>
 
     <!-- 按 rec_type 拆分 -->
     <div class="stat-card" style="margin-bottom:16px">
@@ -172,17 +333,17 @@
             <span style="color:#909399">{{ row.done_10d }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="平均 1d" width="100" align="right">
-          <template #default="{ row }"><PnlCell :value="row.avg_pnl?.['1d']" /></template>
+        <el-table-column label="决策收益 1d" width="110" align="right">
+          <template #default="{ row }"><PnlCell :value="row.avg_decision_return?.['1d']" /></template>
         </el-table-column>
-        <el-table-column label="平均 3d" width="100" align="right">
-          <template #default="{ row }"><PnlCell :value="row.avg_pnl?.['3d']" /></template>
+        <el-table-column label="决策收益 3d" width="110" align="right">
+          <template #default="{ row }"><PnlCell :value="row.avg_decision_return?.['3d']" /></template>
         </el-table-column>
-        <el-table-column label="平均 5d" width="100" align="right">
-          <template #default="{ row }"><PnlCell :value="row.avg_pnl?.['5d']" /></template>
+        <el-table-column label="决策收益 5d" width="110" align="right">
+          <template #default="{ row }"><PnlCell :value="row.avg_decision_return?.['5d']" /></template>
         </el-table-column>
-        <el-table-column label="平均 10d" width="100" align="right">
-          <template #default="{ row }"><PnlCell :value="row.avg_pnl?.['10d']" /></template>
+        <el-table-column label="决策收益 10d" width="120" align="right">
+          <template #default="{ row }"><PnlCell :value="row.avg_decision_return?.['10d']" /></template>
         </el-table-column>
         <el-table-column label="10d 胜率" width="110" align="right">
           <template #default="{ row }">
@@ -228,8 +389,8 @@
             <el-table-column prop="total" label="总数" width="80" align="right" />
             <el-table-column prop="pending" label="待触发" width="80" align="right" />
             <el-table-column prop="done_10d" label="已完成" width="80" align="right" />
-            <el-table-column label="平均 10d 收益" width="130" align="right">
-              <template #default="{ row }"><PnlCell :value="row.avg_pnl_10d" /></template>
+            <el-table-column label="平均 10d 决策收益" width="150" align="right">
+              <template #default="{ row }"><PnlCell :value="row.avg_decision_return_10d" /></template>
             </el-table-column>
             <el-table-column label="10d 胜率" width="110" align="right">
               <template #default="{ row }">
@@ -259,8 +420,8 @@
             </el-table-column>
             <el-table-column prop="total" label="样本" width="70" align="right" />
             <el-table-column prop="pending" label="待" width="55" align="right" />
-            <el-table-column label="平均 10d" width="100" align="right">
-              <template #default="{ row }"><PnlCell :value="row.avg_pnl_10d" /></template>
+            <el-table-column label="决策收益 10d" width="115" align="right">
+              <template #default="{ row }"><PnlCell :value="row.avg_decision_return_10d" /></template>
             </el-table-column>
             <el-table-column label="胜率" width="80" align="right">
               <template #default="{ row }">
@@ -425,6 +586,116 @@
       <el-empty v-if="!reviewHistRows.length" description="暂无持仓追踪 AI 评估复盘数据" :image-size="60" />
     </div>
 
+    <!-- 卖出后复盘 -->
+    <div class="stat-card" style="margin-bottom:16px">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+        <h3 style="margin:0;font-size:16px">卖出后复盘</h3>
+        <el-select v-model="postExitSource" size="small" style="width:130px" @change="loadPostExit">
+          <el-option label="持仓完整周期" value="tracker_closed" />
+          <el-option label="持仓部分减仓" value="tracker_reduce" />
+          <el-option label="持仓全部事件" value="tracker_all" />
+          <el-option label="全部来源" value="all" />
+          <el-option label="实盘运营" value="live_trade" />
+        </el-select>
+        <el-select v-model="postExitVerdict" size="small" style="width:130px" @change="loadPostExit">
+          <el-option label="全部结论" value="all" />
+          <el-option label="卖出有效" value="exit_effective" />
+          <el-option label="止损过紧" value="stop_too_tight" />
+          <el-option label="卖出过早" value="sold_too_early" />
+          <el-option label="中性" value="neutral" />
+          <el-option label="待数据" value="pending_data" />
+        </el-select>
+        <el-tooltip placement="bottom"
+          content="实际卖出后继续跟踪 1/3/5/10 个交易日：卖后上涨代表可能卖早，卖后继续下跌代表卖出有效。用于复核止损线是否过紧。">
+          <el-icon style="color:#909399;cursor:help"><InfoFilled /></el-icon>
+        </el-tooltip>
+      </div>
+
+      <el-row :gutter="12" style="margin-bottom:12px">
+        <el-col :span="6" v-for="card in postExitCards" :key="card.label">
+          <div style="background:#fafafa;border:1px solid #ebeef5;border-radius:6px;padding:10px 14px">
+            <div style="font-size:13px;color:#909399;margin-bottom:6px">{{ card.label }}</div>
+            <div style="font-size:20px;font-weight:700" :style="{ color: card.color }">{{ card.value }}</div>
+            <div style="font-size:12px;color:#909399;margin-top:4px">{{ card.sub }}</div>
+          </div>
+        </el-col>
+      </el-row>
+
+      <el-table :data="postExitRows" size="small" stripe max-height="460">
+        <el-table-column prop="exit_date" label="卖出日" width="105" />
+        <el-table-column label="来源" width="100">
+          <template #default="{ row }">{{ postExitSourceText(row.source) }}</template>
+        </el-table-column>
+        <el-table-column label="标的" width="145">
+          <template #default="{ row }">
+            <div style="font-weight:600">{{ row.name || '—' }}</div>
+            <div style="font-size:12px;color:#909399">{{ row.code }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="类型" width="85">
+          <template #default="{ row }">{{ exitTypeText(row.exit_type) }}</template>
+        </el-table-column>
+        <el-table-column label="卖出价" width="85" align="right">
+          <template #default="{ row }">{{ row.exit_price?.toFixed?.(2) ?? '—' }}</template>
+        </el-table-column>
+        <el-table-column label="目标 / 止损" width="120" align="right">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.4">
+              <span style="color:#67c23a">{{ row.target_price?.toFixed?.(2) ?? '—' }}</span>
+              <span style="color:#909399"> / </span>
+              <span style="color:#f56c6c">{{ row.stop_loss?.toFixed?.(2) ?? '—' }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="卖后 1d / 5d / 10d" width="165" align="right">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.5">
+              <PnlCell :value="row.post_exit_pnl_1d" />
+              <span style="color:#909399"> / </span>
+              <PnlCell :value="row.post_exit_pnl_5d" />
+              <span style="color:#909399"> / </span>
+              <PnlCell :value="row.post_exit_pnl_10d" />
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="超额 5d / 10d" width="125" align="right">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.5">
+              <PnlCell :value="row.excess_5d" />
+              <span style="color:#909399"> / </span>
+              <PnlCell :value="row.excess_10d" />
+              <div style="color:#909399;font-size:11px">{{ row.benchmark_name || '基准缺失' }}</div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="卖后最高/最低" width="145" align="right">
+          <template #default="{ row }">
+            <div style="font-size:12px;line-height:1.4">
+              <span style="color:#f56c6c">{{ row.post_exit_max_gain_pct !== null ? '+' + row.post_exit_max_gain_pct + '%' : '—' }}</span>
+              <span style="color:#909399"> / </span>
+              <span style="color:#67c23a">{{ row.post_exit_max_loss_pct !== null ? row.post_exit_max_loss_pct + '%' : '—' }}</span>
+              <div style="color:#909399;font-size:11px">{{ envelopeSourceText(row.envelope_source) }}</div>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="结论" width="105" align="center">
+          <template #default="{ row }">
+            <el-tooltip placement="top" :content="row.verdict_reason || row.note || '—'">
+              <el-tag :type="postExitVerdictTag(row.verdict)" size="small">
+                {{ postExitVerdictText(row.verdict) }}
+              </el-tag>
+            </el-tooltip>
+          </template>
+        </el-table-column>
+        <el-table-column label="卖出理由" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">
+            <span style="font-size:12px;color:#606266">{{ row.exit_reason || '—' }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!postExitRows.length" description="暂无卖出后复盘数据" :image-size="60" />
+    </div>
+
     <!-- 最近明细 -->
     <div class="stat-card">
       <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
@@ -481,6 +752,13 @@
         <el-table-column label="5d" width="80" align="right">
           <template #default="{ row }"><PnlCell :value="row.pnl_5d" /></template>
         </el-table-column>
+        <el-table-column label="5d超额" width="90" align="right">
+          <template #default="{ row }">
+            <el-tooltip :content="`${row.benchmark_name || '基准'} · ${row.benchmark_quality || '待回填'}`">
+              <span><PnlCell :value="row.excess_5d" /></span>
+            </el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="10d" width="80" align="right">
           <template #default="{ row }"><PnlCell :value="row.pnl_10d" /></template>
         </el-table-column>
@@ -512,8 +790,8 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { InfoFilled, Refresh, MagicStick } from '@element-plus/icons-vue'
 import {
-  getOutcomeSummary, getOutcomeBySector, getOutcomeByModel, getOutcomeRecent,
-  getReviewHistory,
+  getOutcomeSummary, getOutcomeConfidence, getOutcomeBySector, getOutcomeByModel, getOutcomeRecent,
+  getOutcomeTheses, getReviewHistory, getPostExitSummary, getPostExitRecent,
   triggerPhaseC, listRetrospects, getLatestRetrospect,
 } from '@/api'
 
@@ -535,11 +813,15 @@ const router = useRouter()
 const days = ref(30)
 const loading = ref(false)
 const summary = ref<any>(null)
+const confidence = ref<any>({ cohorts: [], versions: [] })
+const confidenceVersion = ref('all')
+const confidenceVersionOptions = ref<any[]>([])
 const sectorRecType = ref('buy')
 const sectorRows = ref<any[]>([])
 const modelRows = ref<any[]>([])
 const recentRecType = ref('buy')
 const recentRows = ref<any[]>([])
+const thesisRows = ref<any[]>([])
 
 // 持仓追踪 AI 评估复盘
 const reviewHistType = ref('all')
@@ -550,6 +832,18 @@ const reviewHistTypeSummary = ref<any>({
   reduce: { total_records: 0, unique_codes: 0, avg_pnl_5d: null, avg_pnl_10d: null },
   sell:   { total_records: 0, unique_codes: 0, avg_pnl_5d: null, avg_pnl_10d: null },
 })
+const postExitSource = ref('tracker_closed')
+const postExitVerdict = ref('all')
+const postExitSummary = ref<any>({
+  total: 0,
+  done_10d: 0,
+  by_verdict: {},
+  avg_exit_regret_pct: null,
+  avg_loss_avoided_pct: null,
+  avg_post_exit_pnl_5d: null,
+  avg_post_exit_pnl_10d: null,
+})
+const postExitRows = ref<any[]>([])
 
 const reviewHistCards = computed(() => {
   const s = reviewHistTypeSummary.value
@@ -564,6 +858,38 @@ const reviewHistCards = computed(() => {
     mk('继续持有', 'info',    'hold'),
     mk('建议减仓', 'warning', 'reduce'),
     mk('建议卖出', 'success', 'sell'),
+  ]
+})
+
+const postExitCards = computed(() => {
+  const s = postExitSummary.value || {}
+  const by = s.by_verdict || {}
+  return [
+    {
+      label: postExitSource.value === 'tracker_reduce' ? '部分减仓事件' : '完整平仓周期',
+      value: s.total ?? 0,
+      sub: `完整 ${s.by_source?.tracker_closed ?? 0} · 减仓 ${s.by_source?.tracker_reduce ?? 0}`,
+      color: '#303133',
+    },
+    {
+      label: '平均卖飞幅度',
+      value: formatPnl(s.avg_exit_regret_pct),
+      sub: `卖后最高涨幅均值`,
+      color: pnlColor(s.avg_exit_regret_pct),
+    },
+    {
+      label: '平均避损幅度',
+      value: s.avg_loss_avoided_pct !== null && s.avg_loss_avoided_pct !== undefined
+        ? `${s.avg_loss_avoided_pct}%` : '—',
+      sub: `卖后继续下跌幅度`,
+      color: '#67c23a',
+    },
+    {
+      label: '需复核',
+      value: (by.stop_too_tight ?? 0) + (by.sold_too_early ?? 0),
+      sub: `止损过紧 ${by.stop_too_tight ?? 0} · 卖早 ${by.sold_too_early ?? 0}`,
+      color: '#e6a23c',
+    },
   ]
 })
 
@@ -627,10 +953,10 @@ const topCards = computed(() => {
       color: '#303133',
     },
     {
-      label: '10d 平均收益',
-      value: formatPnl(o.avg_pnl?.['10d']),
-      sub: `1d: ${formatPnl(o.avg_pnl?.['1d'])} · 5d: ${formatPnl(o.avg_pnl?.['5d'])}`,
-      color: pnlColor(o.avg_pnl?.['10d']),
+      label: '10d 平均决策收益',
+      value: formatPnl(o.avg_decision_return?.['10d']),
+      sub: `1d: ${formatPnl(o.avg_decision_return?.['1d'])} · 5d: ${formatPnl(o.avg_decision_return?.['5d'])}`,
+      color: pnlColor(o.avg_decision_return?.['10d']),
     },
     {
       label: '10d 胜率',
@@ -668,6 +994,90 @@ function typeTag(t: string): any {
 function typeText(t: string): string {
   return { buy: '买入', sell: '卖出', reduce: '减仓', hold: '持有', overall: '总体' }[t] || t
 }
+function postExitSourceText(s: string): string {
+  return { tracker_closed: '持仓追踪平仓', tracker_reduce: '持仓追踪减仓', live_trade: '实盘运营' }[s] || s || '—'
+}
+
+function envelopeSourceText(s: string): string {
+  return {
+    daily_high_low: '日内高低价',
+    daily_high_low_mixed: '高低价+收盘补齐',
+    close_only: '仅收盘口径',
+  }[s] || '待行情'
+}
+function exitTypeText(t: string): string {
+  return {
+    stop_loss: '止损',
+    take_profit: '止盈',
+    sell_signal: '卖出',
+    manual_sell: '手动卖出',
+    partial_reduce: '分批减仓',
+  }[t] || t || '—'
+}
+function postExitVerdictText(v: string): string {
+  return {
+    exit_effective: '卖出有效',
+    stop_too_tight: '止损过紧',
+    sold_too_early: '卖出过早',
+    neutral: '中性',
+    pending_data: '待数据',
+  }[v] || v || '—'
+}
+function postExitVerdictTag(v: string): any {
+  return {
+    exit_effective: 'success',
+    stop_too_tight: 'warning',
+    sold_too_early: 'danger',
+    neutral: 'info',
+    pending_data: 'info',
+  }[v] || 'info'
+}
+function thesisStatusText(s: string): string {
+  return {
+    watching: '待触发',
+    executed: '已执行',
+    holding: '持仓验证',
+    risk_down: '风险降级',
+    exit_signal: '退出信号',
+    skipped: '已跳过',
+    signal: '信号',
+  }[s] || s || '—'
+}
+function thesisStatusTag(s: string): any {
+  return {
+    watching: 'warning',
+    executed: 'success',
+    holding: 'info',
+    risk_down: 'warning',
+    exit_signal: 'danger',
+    skipped: 'info',
+    signal: 'info',
+  }[s] || 'info'
+}
+function evidenceTag(level: string): any {
+  if (level === 'S1') return 'success'
+  if (level === 'S2') return 'warning'
+  if (level === 'S3') return 'info'
+  return 'info'
+}
+
+function evidenceLevelText(level: string): string {
+  return {
+    credible: '证据较充分',
+    developing: '证据积累中',
+    early: '早期样本',
+    insufficient: '证据不足',
+  }[level] || '证据不足'
+}
+
+function evidenceLevelTag(level: string): any {
+  return {
+    credible: 'success',
+    developing: 'warning',
+    early: 'warning',
+    insufficient: 'danger',
+  }[level] || 'danger'
+}
 
 async function loadSummary() {
   try {
@@ -675,6 +1085,18 @@ async function loadSummary() {
     summary.value = r.data
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || '加载总体指标失败')
+  }
+}
+async function loadConfidence() {
+  try {
+    const r: any = await getOutcomeConfidence({
+      days: Math.max(days.value, 90),
+      strategy_version: confidenceVersion.value,
+    })
+    confidence.value = r.data || { cohorts: [], versions: [] }
+    confidenceVersionOptions.value = confidence.value.versions || []
+  } catch {
+    confidence.value = { cohorts: [], versions: [] }
   }
 }
 async function loadSector() {
@@ -701,6 +1123,14 @@ async function loadRecent() {
     recentRows.value = []
   }
 }
+async function loadTheses() {
+  try {
+    const r: any = await getOutcomeTheses({ days: days.value, limit: 120 })
+    thesisRows.value = r.data?.items || []
+  } catch {
+    thesisRows.value = []
+  }
+}
 async function loadReviewHistory() {
   try {
     const r: any = await getReviewHistory({
@@ -716,6 +1146,23 @@ async function loadReviewHistory() {
     }
   } catch (e: any) {
     reviewHistRows.value = []
+  }
+}
+async function loadPostExit() {
+  try {
+    const [summaryRes, recentRes]: any[] = await Promise.all([
+      getPostExitSummary({ days: days.value, source: postExitSource.value }),
+      getPostExitRecent({
+        days: days.value,
+        source: postExitSource.value,
+        verdict: postExitVerdict.value,
+        limit: 120,
+      }),
+    ])
+    postExitSummary.value = summaryRes.data || {}
+    postExitRows.value = recentRes.data || []
+  } catch {
+    postExitRows.value = []
   }
 }
 
@@ -829,8 +1276,9 @@ async function loadAll() {
   loading.value = true
   try {
     await Promise.all([
-      loadSummary(), loadSector(), loadModel(), loadRecent(),
-      loadReviewHistory(),
+      loadSummary(), loadConfidence(), loadSector(), loadModel(), loadRecent(),
+      loadTheses(),
+      loadReviewHistory(), loadPostExit(),
       loadRetrospect(), loadRetrospectList(),
     ])
   } finally {

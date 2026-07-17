@@ -45,6 +45,14 @@ async def lifespan(app: FastAPI):
         if settings.TRIGGER_MONITOR_ENABLED:
             from app.services.trigger_monitor import start_trigger_monitor
             start_trigger_monitor(settings.TRIGGER_MONITOR_INTERVAL_SEC)
+        if settings.DAILY_KLINE_SYNC_ENABLED:
+            from app.services.daily_kline_sync import start_daily_kline_sync
+            start_daily_kline_sync(
+                check_interval_sec=settings.DAILY_KLINE_SYNC_CHECK_SEC,
+                retry_interval_sec=settings.DAILY_KLINE_SYNC_RETRY_SEC,
+                run_after=settings.DAILY_KLINE_SYNC_AFTER,
+                workers=settings.DAILY_KLINE_SYNC_WORKERS,
+            )
     finally:
         db.close()
 
@@ -53,6 +61,9 @@ async def lifespan(app: FastAPI):
     if settings.TRIGGER_MONITOR_ENABLED:
         from app.services.trigger_monitor import stop_trigger_monitor
         stop_trigger_monitor()
+    if settings.DAILY_KLINE_SYNC_ENABLED:
+        from app.services.daily_kline_sync import stop_daily_kline_sync
+        stop_daily_kline_sync()
 
 
 app = FastAPI(

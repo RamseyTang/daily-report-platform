@@ -14,6 +14,7 @@ os.environ["ADMIN_TOKEN"] = TEST_ADMIN_TOKEN
 os.environ.setdefault("BEARER_TOKEN", "test-bearer")
 os.environ.setdefault("BASE_URL", "https://example.test/v1")
 os.environ.setdefault("MODEL_NAME", "test-model")
+os.environ["DAILY_KLINE_SYNC_ENABLED"] = "0"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), "daily_report_test.db")

@@ -52,10 +52,21 @@ class CninfoCollector:
     def __init__(self):
         self.session = no_proxy_session()
         self.session.headers.update(HEADERS)
+        self.last_announcement_meta: Dict[str, Any] = {
+            "complete": True,
+            "pages_fetched": 0,
+            "pages_expected": 0,
+            "stop_reason": "not_started",
+            "partitions": [],
+        }
 
     # ──────────────────────────────────────────────────────────
-    def collect_news(self) -> List[Dict[str, Any]]:
-        """采集今日巨潮快讯 + 公告列表。
+    def collect_news(
+        self,
+        window_start: datetime = None,
+        window_end: datetime = None,
+    ) -> List[Dict[str, Any]]:
+        """采集当前快讯，并按增量时间窗补充公告列表。
 
         老逻辑是 quickNews 只要返回少量数据就直接 return，导致完整公告分页被跳过。
         现在两路都采，最后按标题/链接合并；如果公告接口异常，quickNews 仍可兜底。
@@ -67,7 +78,7 @@ class CninfoCollector:
                 logger.info("  [巨潮] 快讯已有数据，继续补充公告列表")
             else:
                 logger.info("  [巨潮] 快讯接口无数据，降级到公告列表")
-            announcements = self._collect_announcements_today()
+            announcements = self._collect_announcements_today(window_start, window_end)
         merged = self._merge_news(quick_news + announcements)
         logger.info(
             f"  [巨潮] 合并后 {len(merged)} 条"
@@ -195,8 +206,13 @@ class CninfoCollector:
             return []
 
     # ──────────────────────────────────────────────────────────
-    def _collect_announcements_today(self, pages: int = None) -> List[Dict]:
-        """今日全量公告（POST分页）
+    def _collect_announcements_today(
+        self,
+        window_start: datetime = None,
+        window_end: datetime = None,
+        pages: int = None,
+    ) -> List[Dict]:
+        """时间窗内全量公告（POST分页）。
 
         巨潮该接口实际最大稳定 pageSize 是 30；传 50 会出现“每页都返回第一页”
         的异常表现，导致翻到 pages 上限但去重后只有 30 条。
@@ -208,38 +224,63 @@ class CninfoCollector:
         page_size = min(_env_int("CNINFO_ANNOUNCEMENT_PAGE_SIZE", 30), 30)
         news = []
         url  = f"{self.BASE}/new/hisAnnouncement/query"
-        today = _today_str()  # P1-5：每次调用都动态求值
-        reached_cap = False
-        empty_pages = 0
+        window_end = window_end or datetime.now()
+        window_start = window_start or window_end
+        begin_date = window_start.strftime("%Y-%m-%d")
+        end_date = window_end.strftime("%Y-%m-%d")
         seen = set()
-        for page in range(1, pages + 1):
-            try:
+        retry_limit = max(1, _env_int("CNINFO_PAGE_RETRY", 3))
+
+        def collect_partition(column: str, plate: str, label: str) -> Dict[str, Any]:
+            empty_pages = 0
+            total_pages_seen = 0
+            pages_fetched = 0
+            retries = 0
+            stop_reason = "page_cap"
+            complete = False
+            for page in range(1, pages + 1):
                 data = {
                     "pageNum": page, "pageSize": page_size,
-                    "column": "szse", "tabName": "fulltext",
-                    "plate": "", "stock": "", "searchkey": "",
+                    "column": column, "tabName": "fulltext",
+                    "plate": plate, "stock": "", "searchkey": "",
                     "secid": "", "category": "", "trade": "",
-                    "seDate": f"{today}~{today}",
+                    "seDate": f"{begin_date}~{end_date}",
                     "sortName": "time", "sortType": "desc",
                     "isHLtitle": True,
                 }
-                resp     = self.session.post(url, data=data, timeout=12)
-                payload = resp.json()
+                payload = None
+                for attempt in range(retry_limit):
+                    try:
+                        resp = self.session.post(url, data=data, timeout=12)
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            break
+                    except Exception as e:
+                        retries += 1
+                        if attempt + 1 >= retry_limit:
+                            logger.warning("  [巨潮公告 %s p%s] 失败: %s", label, page, e)
+                        else:
+                            time.sleep(0.3 * (attempt + 1))
+                if not isinstance(payload, dict):
+                    stop_reason = "request_failed"
+                    break
                 ann_list = payload.get("announcements", [])
                 try:
                     total_pages = int(payload.get("totalpages") or 0)
                 except Exception:
                     total_pages = 0
+                total_pages_seen = max(total_pages_seen, total_pages)
                 has_more = payload.get("hasMore")
                 if not ann_list:
                     empty_pages += 1
                     if empty_pages >= 2:
+                        stop_reason = "empty_pages"
+                        complete = not total_pages_seen or page >= total_pages_seen
                         break
                     time.sleep(0.2)
                     continue
                 empty_pages = 0
-                if page == pages and (has_more is True or (total_pages and page < total_pages)):
-                    reached_cap = True
+                pages_fetched += 1
                 page_new = 0
                 for ann in ann_list:
                     title = str(ann.get("announcementTitle", "")).strip()
@@ -256,7 +297,7 @@ class CninfoCollector:
                     try:
                         ptime = datetime.fromtimestamp(int(ts) / 1000).strftime("%Y-%m-%d %H:%M:%S")
                     except Exception:
-                        ptime = today + " 00:00:00"
+                        ptime = end_date + " 00:00:00"
                     news.append({
                         "title":    f"【公告】{ann.get('secName','')}({ann.get('secCode','')}): {title}",
                         "content":  title,
@@ -266,20 +307,91 @@ class CninfoCollector:
                                     + str(ann.get("announcementId", "")),
                     })
                 if page > 1 and page_new == 0:
-                    logger.warning(
-                        f"  [巨潮公告] p{page} 与前页重复，提前停止（pageSize={page_size}，"
-                        f"totalpages={total_pages or '未知'}）"
-                    )
-                    break
+                    # 巨潮偶尔会把上一页重复返回。重新请求同一页；仍重复才判为不完整，
+                    # 后续由沪/深/北分区采集补齐，避免无限循环。
+                    recovered = False
+                    for attempt in range(1, retry_limit):
+                        retries += 1
+                        time.sleep(0.3 * attempt)
+                        retry_payload = self.session.post(url, data=data, timeout=12).json()
+                        retry_items = retry_payload.get("announcements", []) if isinstance(retry_payload, dict) else []
+                        retry_new = 0
+                        for ann in retry_items:
+                            dedup_key = str(ann.get("announcementId") or "").strip()
+                            if not dedup_key:
+                                dedup_key = f"{ann.get('secCode','')}:{ann.get('announcementTitle','')}"
+                            if dedup_key in seen:
+                                continue
+                            title = str(ann.get("announcementTitle", "")).strip()
+                            if not title:
+                                continue
+                            seen.add(dedup_key)
+                            retry_new += 1
+                            ts = ann.get("announcementTime", 0)
+                            try:
+                                ptime = datetime.fromtimestamp(int(ts) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+                            except Exception:
+                                ptime = end_date + " 00:00:00"
+                            news.append({
+                                "title": f"【公告】{ann.get('secName','')}({ann.get('secCode','')}): {title}",
+                                "content": title,
+                                "pub_time": ptime,
+                                "source": "巨潮公告",
+                                "url": self.BASE + "/new/disclosure/detail?announcementId=" + str(ann.get("announcementId", "")),
+                            })
+                        if retry_new:
+                            recovered = True
+                            break
+                    if not recovered:
+                        stop_reason = "repeated_page"
+                        logger.warning(
+                            "  [巨潮公告 %s] p%s 重试后仍重复（pageSize=%s，totalpages=%s）",
+                            label, page, page_size, total_pages or "未知",
+                        )
+                        break
                 if total_pages and page >= total_pages:
+                    stop_reason = "total_pages"
+                    complete = True
                     break
                 if has_more is False:
+                    stop_reason = "has_more_false"
+                    complete = True
                     break
                 time.sleep(0.15)
-            except Exception as e:
-                logger.warning(f"  [巨潮公告 p{page}] 失败: {e}")
-                break
+            else:
+                complete = not total_pages_seen or pages >= total_pages_seen
+            return {
+                "label": label,
+                "column": column,
+                "plate": plate,
+                "complete": complete,
+                "pages_fetched": pages_fetched,
+                "pages_expected": total_pages_seen,
+                "stop_reason": stop_reason,
+                "retries": retries,
+            }
+
+        primary = collect_partition("szse", "", "全市场")
+        partitions = [primary]
+        if not primary["complete"] and os.getenv("CNINFO_SEGMENT_RECOVERY", "1").lower() not in ("0", "false", "no", "off"):
+            logger.warning("  [巨潮公告] 全市场分页不完整，改按沪/深/北分区补采")
+            partitions.extend([
+                collect_partition("szse", "sz", "深市"),
+                collect_partition("sse", "sh", "沪市"),
+                collect_partition("bse", "bj", "北交所"),
+            ])
+
+        recovery = partitions[1:]
+        recovered_complete = bool(recovery) and all(p["complete"] for p in recovery)
+        complete = primary["complete"] or recovered_complete
+        self.last_announcement_meta = {
+            "complete": complete,
+            "pages_fetched": sum(p["pages_fetched"] for p in partitions),
+            "pages_expected": primary["pages_expected"],
+            "stop_reason": "partition_recovery" if recovered_complete and not primary["complete"] else primary["stop_reason"],
+            "partitions": partitions,
+        }
         logger.info(f"  [巨潮公告] 采集 {len(news)} 条")
-        if reached_cap:
-            logger.warning(f"  [巨潮公告] 达到分页上限 pages={pages}，当天公告可能仍未取完")
+        if not complete:
+            logger.warning("  [巨潮公告] 采集仍不完整: %s", self.last_announcement_meta)
         return news

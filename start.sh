@@ -1,7 +1,7 @@
 #!/bin/bash
 # A股每日资讯投资报告平台 - 一键启动脚本
-# 前端: http://localhost:5173（局域网: http://<本机IP>:5173）
-# 后端: http://localhost:8000（局域网: http://<本机IP>:8000）
+# 前端: http://localhost:5173（手机端建议通过远程桌面访问 Mac 浏览器）
+# 后端: http://localhost:8000
 # API Docs: http://localhost:8000/docs
 
 set -u
@@ -73,14 +73,17 @@ source .venv/bin/activate
 pip install -q -r requirements.txt 2>/dev/null
 
 # ── 启动后端 ──
-# 默认开放局域网访问。若只想本机访问：BIND_HOST=127.0.0.1 ./start.sh
-BIND_HOST="${BIND_HOST:-0.0.0.0}"
+# 默认仅本机访问；需要传统局域网访问时必须显式传 BIND_HOST=0.0.0.0。
+BIND_HOST="${BIND_HOST:-127.0.0.1}"
 export TRIGGER_MONITOR_ENABLED="${TRIGGER_MONITOR_ENABLED:-1}"
 export TRIGGER_MONITOR_INTERVAL_SEC="${TRIGGER_MONITOR_INTERVAL_SEC:-60}"
+export DAILY_KLINE_SYNC_ENABLED="${DAILY_KLINE_SYNC_ENABLED:-1}"
+export DAILY_KLINE_SYNC_AFTER="${DAILY_KLINE_SYNC_AFTER:-15:30}"
 if [ "$BIND_HOST" = "0.0.0.0" ]; then
     echo "[!] BIND_HOST=0.0.0.0：服务暴露在局域网，请确保 ADMIN_TOKEN 已设置"
 fi
 echo "[*] 盘中待触发监控: TRIGGER_MONITOR_ENABLED=$TRIGGER_MONITOR_ENABLED interval=${TRIGGER_MONITOR_INTERVAL_SEC}s"
+echo "[*] 收盘日K增量同步: DAILY_KLINE_SYNC_ENABLED=$DAILY_KLINE_SYNC_ENABLED after=$DAILY_KLINE_SYNC_AFTER"
 echo "[*] 启动后端 (绑定 $BIND_HOST:8000)..."
 uvicorn app.main:app --host "$BIND_HOST" --port 8000 --reload &
 BACKEND_PID=$!
@@ -127,6 +130,12 @@ FRONTEND_PID=$!
 echo "$FRONTEND_PID" > "../$FRONTEND_PID_FILE"
 cd ..
 
+if [ "$BIND_HOST" = "127.0.0.1" ] || [ "$BIND_HOST" = "localhost" ]; then
+    ACCESS_LINE="  访问范围: 仅本机（手机端请通过远程桌面访问 Mac 浏览器）"
+else
+    ACCESS_LINE="  手机/局域网: http://$LAN_IP:5173"
+fi
+
 cat <<EOF
 
 =========================================
@@ -134,7 +143,7 @@ cat <<EOF
   前端: http://localhost:5173
   后端: http://localhost:8000
   文档: http://localhost:8000/docs
-  手机/局域网: http://$LAN_IP:5173
+$ACCESS_LINE
   按 Ctrl+C 停止所有服务
 =========================================
 

@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
 import os
 import time
@@ -20,6 +20,309 @@ def test_news_cache_respects_ttl(tmp_path, monkeypatch):
     os.utime(path, (now, now))
     assert news_collector._load_cache("测试源", ttl_seconds=60) == [{"title": "old"}]
     assert news_collector._load_cache("测试源", ttl_seconds=0) == []
+
+
+def test_industry_map_keeps_partial_local_cache(tmp_path, monkeypatch):
+    from app.utils.legacy_bridge import init_legacy_path
+    from legacy.collectors import stock_universe
+
+    init_legacy_path()
+    import config
+
+    (tmp_path / "stock_industry.json").write_text(
+        json.dumps({"600048": {"sector": "房地产"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(stock_universe, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "TUSHARE_TOKEN", "", raising=False)
+    with stock_universe._INDUSTRY_MEM_LOCK:
+        stock_universe._INDUSTRY_MEM.update(key="", data={})
+
+    result = stock_universe.StockUniverse()._load_industry_map()
+
+    assert result["600048"] == "房地产"
+
+
+def test_news_collector_marks_enabled_empty_source_unhealthy(tmp_path, monkeypatch):
+    from legacy.collectors import news_collector
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import config
+
+    monkeypatch.setattr(news_collector, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(news_collector, "_SOURCE_HEALTH_FILE", str(tmp_path / "health.json"))
+    for key in list(config.NEWS_SOURCES):
+        monkeypatch.setitem(config.NEWS_SOURCES, key, False)
+    monkeypatch.setitem(config.NEWS_SOURCES, "ths_news", True)
+    collector = news_collector.NewsCollector()
+    monkeypatch.setattr(collector, "_collect_ths_news", lambda: [])
+
+    assert collector.collect() == []
+    row = next(x for x in collector.last_health["channels"] if x["name"] == "同花顺快讯")
+    assert row["status"] == "empty"
+    assert collector.last_health["summary"]["has_warnings"] is True
+
+
+def test_newest_price_uses_timestamp_not_source_priority(app_module):
+    from app.services.market_data import newest_price
+
+    picked = newest_price(
+        {"price": 10.0, "as_of": "2026-07-14 10:00:00", "source": "tracker"},
+        {"price": 10.3, "as_of": "2026-07-14 14:59:00", "source": "snapshot"},
+    )
+
+    assert picked["price"] == 10.3
+    assert picked["source"] == "snapshot"
+
+
+def test_history_cache_refetches_when_last_bar_is_stale(tmp_path, monkeypatch):
+    from datetime import date
+    from legacy.collectors import stock_universe
+
+    monkeypatch.setattr(stock_universe, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(stock_universe, "_today_num", lambda: "20260714")
+    monkeypatch.setattr(stock_universe, "_required_history_date", lambda: date(2026, 7, 14))
+    cache = tmp_path / "hist_000001_20260714.json"
+    cache.write_text(json.dumps([{"date": "2026-07-09", "close": 10.0}]), encoding="utf-8")
+
+    universe = stock_universe.StockUniverse()
+    monkeypatch.setattr(universe, "_history_from_adata", lambda code, days: [])
+    monkeypatch.setattr(universe, "_history_from_akshare", lambda code, days: [])
+    monkeypatch.setattr(
+        universe,
+        "_history_from_tencent",
+        lambda code, days: [{"date": "2026-07-14", "close": 10.5}],
+    )
+
+    history = universe.get_price_history("000001", days=90, use_cache=True)
+
+    assert history[-1]["date"] == "2026-07-14"
+
+
+def test_kline_localizer_rejects_stale_remote_history(app_module, monkeypatch):
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    from collectors.stock_universe import StockUniverse
+    from app.services.pattern_scan_service import _fetch_history_for_stock
+
+    monkeypatch.setattr(
+        StockUniverse,
+        "get_price_history",
+        lambda self, code, days, use_cache=True: [{"date": "2026-07-09", "close": 10.0}],
+    )
+    stock, history, error = _fetch_history_for_stock(
+        {"code": "000001", "_required_date": date(2026, 7, 14)},
+        45,
+    )
+
+    assert stock["code"] == "000001"
+    assert history == []
+    assert "目标 2026-07-14" in error
+
+
+def test_daily_kline_sync_waits_until_close(app_module, monkeypatch):
+    from app.services import daily_kline_sync
+
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "_coverage",
+        lambda db, target=None: {
+            "target_date": target,
+            "latest_kline_date": date(2026, 7, 13),
+            "latest_snapshot_date": date(2026, 7, 13),
+            "total": 2,
+            "covered": 1,
+            "missing": 1,
+            "stale": True,
+        },
+    )
+    monkeypatch.setattr(daily_kline_sync, "_expected_target_date", lambda: date(2026, 7, 14))
+    monkeypatch.setattr(daily_kline_sync, "local_today", lambda: date(2026, 7, 14))
+    monkeypatch.setattr(daily_kline_sync, "local_now", lambda: datetime(2026, 7, 14, 15, 0))
+
+    status = daily_kline_sync.run_daily_kline_sync_once(run_after="15:30")
+
+    assert status["status"] == "waiting_close"
+    assert status["missing"] == 1
+
+
+def test_daily_kline_sync_rechecks_only_missing_coverage(app_module, monkeypatch):
+    from app.services import daily_kline_sync
+
+    coverages = iter([
+        {
+            "target_date": date(2026, 7, 14),
+            "latest_kline_date": date(2026, 7, 13),
+            "latest_snapshot_date": date(2026, 7, 13),
+            "total": 2,
+            "covered": 1,
+            "missing": 1,
+            "stale": True,
+        },
+        {
+            "target_date": date(2026, 7, 14),
+            "latest_kline_date": date(2026, 7, 14),
+            "latest_snapshot_date": date(2026, 7, 13),
+            "total": 2,
+            "covered": 2,
+            "missing": 0,
+            "stale": False,
+        },
+    ])
+    calls = []
+    monkeypatch.setattr(daily_kline_sync, "_coverage", lambda db, target=None: next(coverages))
+    monkeypatch.setattr(daily_kline_sync, "_expected_target_date", lambda: date(2026, 7, 14))
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "ensure_local_klines_for_scan",
+        lambda db, **kwargs: calls.append(kwargs) or {"fetched": 1},
+    )
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "_sync_tushare_daily",
+        lambda db, target: {"received": 2, "stored": 1},
+    )
+
+    status = daily_kline_sync.run_daily_kline_sync_once(force=True, workers=99)
+
+    assert status["status"] == "completed"
+    assert status["missing"] == 0
+    assert calls[0]["max_stocks"] == 0
+    assert calls[0]["workers"] == 16
+    assert calls[0]["required_date"] == date(2026, 7, 14)
+    assert calls[0]["include_st"] is True
+    assert calls[0]["require_traded"] is True
+
+
+def test_daily_kline_sync_universe_includes_traded_st_only(app_module, db):
+    from app.models.snapshot import StockSnapshot
+    from app.services.pattern_scan_service import _load_snapshot_stocks
+
+    target = date(2098, 12, 31)
+    rows = [
+        StockSnapshot(date=target, code="000001", name="普通股票", price=10, volume=100, is_final=True),
+        StockSnapshot(date=target, code="000002", name="ST 测试", price=5, volume=100, is_final=True),
+        StockSnapshot(date=target, code="000003", name="停牌股票", price=8, volume=0, is_final=True),
+    ]
+    db.add_all(rows)
+    db.commit()
+    try:
+        latest, stocks = _load_snapshot_stocks(db, include_st=True, require_traded=True)
+        assert latest == target
+        assert {item["code"] for item in stocks} == {"000001", "000002"}
+    finally:
+        for row in rows:
+            db.delete(row)
+        db.commit()
+
+
+def test_daily_kline_bulk_tushare_only_fills_missing_rows(app_module, db, monkeypatch):
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services import daily_kline_sync
+
+    target = date(2097, 12, 31)
+    snapshots = [
+        StockSnapshot(date=target, code="000011", name="已有", price=10, volume=100, is_final=True),
+        StockSnapshot(date=target, code="000012", name="缺失", price=20, volume=200, is_final=True),
+    ]
+    existing = StockKline(
+        code="000011", name="已有", date=target, year=target.year,
+        open=9, high=11, low=8, close=10, volume=100, source="keep_existing",
+    )
+    db.add_all([*snapshots, existing])
+    db.commit()
+    monkeypatch.setattr(daily_kline_sync, "_fetch_tushare_daily", lambda day: [
+        {"ts_code": "000011.SZ", "open": 99, "high": 99, "low": 99, "close": 99, "vol": 1},
+        {"ts_code": "000012.SZ", "open": 19, "high": 21, "low": 18, "close": 20, "vol": 200},
+    ])
+    try:
+        result = daily_kline_sync._sync_tushare_daily(db, target)
+        kept = db.query(StockKline).filter_by(code="000011", date=target).one()
+        added = db.query(StockKline).filter_by(code="000012", date=target).one()
+        assert result == {"received": 2, "stored": 1}
+        assert kept.close == 10
+        assert kept.source == "keep_existing"
+        assert added.close == 20
+        assert added.source == "tushare_daily"
+    finally:
+        db.query(StockKline).filter(StockKline.date == target).delete(synchronize_session=False)
+        db.query(StockSnapshot).filter(StockSnapshot.date == target).delete(synchronize_session=False)
+        db.commit()
+
+
+def test_daily_kline_bulk_tushare_does_not_require_same_day_snapshot(app_module, db, monkeypatch):
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services import daily_kline_sync
+
+    snapshot_day = date(2097, 12, 29)
+    target = date(2097, 12, 30)
+    db.add(StockSnapshot(
+        date=snapshot_day,
+        code="000013",
+        name="前日股票",
+        price=10,
+        volume=100,
+        is_final=True,
+    ))
+    db.commit()
+    monkeypatch.setattr(daily_kline_sync, "_fetch_tushare_daily", lambda day: [
+        {"ts_code": "000013.SZ", "open": 10, "high": 11, "low": 9, "close": 10.5, "vol": 200},
+    ])
+    try:
+        result = daily_kline_sync._sync_tushare_daily(db, target)
+        added = db.query(StockKline).filter_by(code="000013", date=target).one()
+        assert result == {"received": 1, "stored": 1}
+        assert added.name == "前日股票"
+        assert added.close == 10.5
+    finally:
+        db.query(StockKline).filter(StockKline.date == target).delete(synchronize_session=False)
+        db.query(StockSnapshot).filter(StockSnapshot.date == snapshot_day).delete(synchronize_session=False)
+        db.commit()
+
+
+def test_daily_kline_expected_target_uses_latest_trading_day_on_weekend(app_module, monkeypatch):
+    from app.services import daily_kline_sync
+
+    monkeypatch.setattr(daily_kline_sync, "local_today", lambda: date(2026, 7, 19))
+    monkeypatch.setattr(daily_kline_sync, "is_trading_day_safe", lambda day: False)
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "latest_trading_day_on_or_before",
+        lambda day: date(2026, 7, 17),
+    )
+
+    assert daily_kline_sync._expected_target_date() == date(2026, 7, 17)
+
+
+def test_sina_history_uses_json_endpoint(app_module, monkeypatch):
+    from collectors import stock_universe
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return [{
+                "day": "2026-07-14", "open": "10", "high": "11",
+                "low": "9", "close": "10.5", "volume": "123",
+            }]
+
+    class Session:
+        def get(self, url, **kwargs):
+            assert "getKLineData" in url
+            assert kwargs["params"]["symbol"] == "sz000001"
+            return Response()
+
+    monkeypatch.setattr(stock_universe, "no_proxy_session", lambda: Session())
+    history = stock_universe.StockUniverse()._history_from_sina("000001", 45)
+
+    assert history[0]["date"] == "2026-07-14"
+    assert history[0]["close"] == 10.5
+    assert history[0]["_source"] == "sina_unadjusted"
 
 
 def test_no_proxy_call_forces_requests_sessions_direct(monkeypatch):
@@ -55,6 +358,16 @@ def test_news_pub_time_parser_uses_real_string_lengths():
     assert _parse_news_timestamp("2026-05-25 11:23") > 0
     assert _parse_news_timestamp("2026-05-25") > 0
     assert _parse_news_timestamp("bad-time") == 0
+
+
+def test_news_window_keeps_weekend_gap_without_fixed_24_hour_cutoff():
+    from legacy.collectors.news_collector import _is_in_collection_window
+
+    start = datetime(2026, 7, 10, 16, 0)
+    end = datetime(2026, 7, 13, 17, 0)
+
+    assert _is_in_collection_window("2026-07-10 19:10:41", start, end)
+    assert not _is_in_collection_window("2026-07-10 15:59:59", start, end)
 
 
 def test_low_value_prefilter_filters_routine_announcements():
@@ -93,6 +406,23 @@ def test_news_duplicate_merge_keeps_source_confirmation():
     assert base["url"] == duplicate["url"]
 
 
+def test_news_source_evidence_classification_is_conservative():
+    from legacy.collectors.news_collector import _source_evidence_metadata
+
+    assert _source_evidence_metadata("上交所") == {
+        "source_type": "official_filing",
+        "trust_level": "primary",
+    }
+    assert _source_evidence_metadata("TradingEasy研报") == {
+        "source_type": "third_party_research",
+        "trust_level": "secondary",
+    }
+    assert _source_evidence_metadata("财联社") == {
+        "source_type": "market_news",
+        "trust_level": "secondary",
+    }
+
+
 def test_stage_news_cache_ttl_invalidates_dependent_outputs(tmp_path):
     from app.services.pipeline.cache import StageCache
     from app.services.pipeline_service import (
@@ -120,6 +450,34 @@ def test_stage_news_cache_ttl_invalidates_dependent_outputs(tmp_path):
     assert not ai_cache.exists()
 
 
+def test_pipeline_news_window_starts_from_previous_run_with_overlap(app_module, db):
+    from app.models.analysis import AnalysisRun
+    from app.services.pipeline_service import _news_collection_window
+
+    previous = AnalysisRun(
+        run_date=date(2099, 1, 3),
+        status="completed",
+        started_at=datetime(2099, 1, 3, 16, 30),
+    )
+    current = AnalysisRun(
+        run_date=date(2099, 1, 4),
+        status="running",
+        started_at=datetime(2099, 1, 4, 17, 0),
+    )
+    db.add_all([previous, current])
+    db.commit()
+    try:
+        start, end = _news_collection_window(
+            db, current, now=datetime(2099, 1, 4, 17, 5)
+        )
+        assert start == datetime(2099, 1, 3, 16, 0)
+        assert end == datetime(2099, 1, 4, 17, 5)
+    finally:
+        db.delete(current)
+        db.delete(previous)
+        db.commit()
+
+
 def test_stage_news_cache_negative_ttl_disables_stale_check(tmp_path):
     from app.services.pipeline.cache import StageCache
     from app.services.pipeline_service import _is_news_stage_cache_stale
@@ -141,6 +499,119 @@ def test_stage_news_cache_without_timestamp_falls_back_to_file_mtime(tmp_path):
     os.utime(path, (1000, 1000))
 
     assert _is_news_stage_cache_stale(cache, now_ts=5000, ttl_seconds=3600)
+
+
+def test_latest_trading_day_on_or_before_weekend(monkeypatch):
+    from app.utils import trading_dates
+
+    monkeypatch.setattr(
+        trading_dates,
+        "is_trading_day_safe",
+        lambda day=None: (day or date.today()).weekday() < 5,
+    )
+
+    assert trading_dates.latest_trading_day_on_or_before(date(2026, 6, 14)) == date(2026, 6, 12)
+    assert trading_dates.latest_trading_day_on_or_before(date(2026, 6, 12)) == date(2026, 6, 12)
+
+
+def test_local_kline_completion_requires_latest_date_and_enough_rows(app_module, db):
+    from app.models.kline import StockKline
+    from app.services.pattern_scan_service import _codes_with_local_year_klines
+
+    db.query(StockKline).filter(StockKline.code.in_(["KLINE1", "KLINE2", "KLINE3"])).delete()
+    latest = date(2026, 6, 12)
+    rows = [
+        StockKline(code="KLINE1", name="过少", date=latest, year=2026, close=10.0),
+        StockKline(code="KLINE2", name="过旧", date=date(2026, 6, 3), year=2026, close=10.0),
+    ]
+    for i in range(35):
+        rows.append(
+            StockKline(
+                code="KLINE3",
+                name="完整",
+                date=date(2026, 4, 1) + timedelta(days=i),
+                year=2026,
+                close=10.0 + i,
+            )
+        )
+    rows[-1].date = latest
+    db.add_all(rows)
+    db.commit()
+
+    complete = _codes_with_local_year_klines(
+        db,
+        ["KLINE1", "KLINE2", "KLINE3"],
+        2026,
+        latest_date=latest,
+        min_rows=35,
+    )
+
+    assert complete == {"KLINE3"}
+
+
+def test_local_kline_freshness_reports_stale_coverage(app_module, db):
+    from app.models.kline import StockKline
+    from app.services.pattern_scan_service import _local_kline_freshness
+
+    codes = ["FRESH1", "FRESH2", "FRESH3"]
+    db.query(StockKline).filter(StockKline.code.in_(codes)).delete()
+    latest = date(2026, 6, 12)
+    db.add_all([
+        StockKline(code="FRESH1", name="新", date=latest, year=2026, close=10.0),
+        StockKline(code="FRESH2", name="旧", date=date(2026, 6, 11), year=2026, close=9.0),
+    ])
+    db.commit()
+
+    freshness = _local_kline_freshness(db, codes, latest, target_year=2026)
+
+    assert freshness["local_kline_up_to_date"] == 1
+    assert freshness["local_kline_stale_count"] == 2
+    assert freshness["local_kline_coverage_pct"] == 33.3
+    assert freshness["local_kline_latest_date"] == "2026-06-12"
+    assert "本地K线仅 1/3" in freshness["kline_warning"]
+
+
+def test_factor_history_marks_local_kline_close_tail(app_module, db):
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services.factor_service import _compute_technical, _history_from_db
+
+    code = "TAIL01"
+    target = date(2026, 6, 26)
+    db.query(StockKline).filter(StockKline.code == code).delete()
+    db.query(StockSnapshot).filter(StockSnapshot.code == code).delete()
+    start = date(2026, 4, 20)
+    for i in range(45):
+        day = start + timedelta(days=i)
+        db.add(StockKline(
+            code=code,
+            name="尾部补齐",
+            date=day,
+            year=day.year,
+            open=10 + i * 0.1,
+            high=10.2 + i * 0.1,
+            low=9.8 + i * 0.1,
+            close=10 + i * 0.1,
+            volume=1000 + i,
+        ))
+    for day, price in ((date(2026, 6, 24), 15.0), (target, 15.5)):
+        db.add(StockSnapshot(
+            code=code,
+            name="尾部补齐",
+            date=day,
+            price=price,
+            change_pct=1.0,
+            volume=2000,
+        ))
+    db.commit()
+
+    history, source = _history_from_db(db, code, target_date=target, limit=90)
+    technical = _compute_technical(history, source=source)
+
+    assert source == "ohlc_local_close_tail"
+    assert history[-1]["date"] == str(target)
+    assert technical["macd"] is not None
+    assert technical["kdj_k"] is None
 
 
 def test_clear_date_cache_files_removes_daily_news_and_run_cache(tmp_path, monkeypatch):
@@ -222,13 +693,37 @@ def test_cninfo_collect_news_merges_quick_news_and_announcements(monkeypatch):
     monkeypatch.setattr(collector, "_try_quick_news", lambda: [
         {"title": "快讯1", "url": "https://example.com/quick1", "source": "巨潮快讯"},
     ])
-    monkeypatch.setattr(collector, "_collect_announcements_today", lambda: [
+    monkeypatch.setattr(collector, "_collect_announcements_today", lambda *_: [
         {"title": "公告1", "url": "https://example.com/ann1", "source": "巨潮公告"},
     ])
 
     rows = collector.collect_news()
 
     assert [r["title"] for r in rows] == ["快讯1", "公告1"]
+
+
+def test_cninfo_announcements_use_incremental_date_range(monkeypatch):
+    from legacy.collectors.cninfo_collector import CninfoCollector
+
+    collector = CninfoCollector()
+    request_data = {}
+
+    class Resp:
+        def json(self):
+            return {"announcements": [], "totalpages": 1, "hasMore": False}
+
+    def fake_post(url, data, timeout):
+        request_data.update(data)
+        return Resp()
+
+    monkeypatch.setattr(collector.session, "post", fake_post)
+    collector._collect_announcements_today(
+        datetime(2026, 7, 10, 16, 0),
+        datetime(2026, 7, 13, 17, 0),
+        pages=1,
+    )
+
+    assert request_data["seDate"] == "2026-07-10~2026-07-13"
 
 
 def test_cninfo_announcements_use_page_size_30_and_stop_at_totalpages(monkeypatch):
@@ -298,8 +793,57 @@ def test_cninfo_announcements_stop_when_pages_repeat(monkeypatch):
 
     rows = collector._collect_announcements_today(pages=100)
 
-    assert pages_seen == [1, 2]
+    assert pages_seen[:4] == [1, 2, 2, 2]
     assert len(rows) == 1
+    assert collector.last_announcement_meta["complete"] is False
+    assert collector.last_announcement_meta["stop_reason"] == "repeated_page"
+
+
+def test_cninfo_announcements_recover_by_market_partition(monkeypatch):
+    from legacy.collectors import cninfo_collector
+    from legacy.collectors.cninfo_collector import CninfoCollector
+
+    collector = CninfoCollector()
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def json(self):
+            plate = self.data["plate"]
+            page = self.data["pageNum"]
+            if not plate:
+                item_id = "same" if page > 1 else "root"
+                return {
+                    "announcements": [{
+                        "announcementId": item_id,
+                        "announcementTitle": item_id,
+                        "secCode": "000001",
+                        "announcementTime": 1771776000000,
+                    }],
+                    "totalpages": 7,
+                    "hasMore": True,
+                }
+            return {
+                "announcements": [{
+                    "announcementId": f"{plate}-1",
+                    "announcementTitle": f"{plate}公告",
+                    "secCode": "000001",
+                    "announcementTime": 1771776000000,
+                }],
+                "totalpages": 1,
+                "hasMore": False,
+            }
+
+    monkeypatch.setattr(collector.session, "post", lambda url, data, timeout: Resp(data))
+    monkeypatch.setattr(cninfo_collector.time, "sleep", lambda _: None)
+
+    rows = collector._collect_announcements_today(pages=100)
+
+    assert collector.last_announcement_meta["complete"] is True
+    assert collector.last_announcement_meta["stop_reason"] == "partition_recovery"
+    assert {p["label"] for p in collector.last_announcement_meta["partitions"]} == {"全市场", "深市", "沪市", "北交所"}
+    assert len(rows) == 5
 
 
 def test_adata_snapshot_parser_normalizes_codes_and_filters_st(monkeypatch):
@@ -382,7 +926,49 @@ def test_adata_snapshot_rejects_partial_coverage(monkeypatch):
     assert universe._snapshot_from_adata() == {}
 
 
-def test_price_history_tries_adata_after_tencent(tmp_path, monkeypatch):
+def test_market_snapshot_rejects_partial_source_and_tries_next(tmp_path, monkeypatch):
+    from legacy.collectors import stock_universe
+    from legacy.collectors.stock_universe import StockUniverse
+
+    monkeypatch.setattr(stock_universe, "DATA_DIR", str(tmp_path))
+    universe = StockUniverse()
+    stocks = [{"code": f"{i:06d}", "name": f"股票{i}"} for i in range(5000)]
+    calls = []
+
+    def partial():
+        calls.append("partial")
+        return {f"{i:06d}": {"name": f"股票{i}", "price": 10.0} for i in range(3000)}
+
+    def full_enough():
+        calls.append("full")
+        return {f"{i:06d}": {"name": f"股票{i}", "price": 10.0} for i in range(4600)}
+
+    monkeypatch.setattr(universe, "get_all_stocks", lambda use_cache=True: stocks)
+    monkeypatch.setattr(universe, "_snapshot_from_sina", partial)
+    monkeypatch.setattr(universe, "_snapshot_from_tencent", full_enough)
+    monkeypatch.setattr(universe, "_snapshot_from_adata", lambda: (_ for _ in ()).throw(AssertionError("不应继续调用")))
+    monkeypatch.setattr(universe, "_snapshot_from_em_all", lambda: {})
+    monkeypatch.setattr(universe, "_snapshot_from_em_split", lambda: {})
+
+    snapshot = universe.get_market_snapshot(use_cache=False)
+
+    assert calls == ["partial", "full"]
+    assert len(snapshot) == 4600
+
+
+def test_akshare_collector_fallback_does_not_emit_fake_market_values():
+    from legacy.collectors.akshare_collector import AkshareCollector
+
+    collector = AkshareCollector()
+
+    assert collector._fallback("indices") == {}
+    assert collector._fallback("margin") == {}
+    assert collector._fallback("north_south") == {}
+    assert collector._fallback("commodities") == {}
+    assert collector._fallback("forex") == {}
+
+
+def test_price_history_tries_sina_after_tencent(tmp_path, monkeypatch):
     from legacy.collectors import stock_universe
     from legacy.collectors.stock_universe import StockUniverse
 
@@ -394,8 +980,8 @@ def test_price_history_tries_adata_after_tencent(tmp_path, monkeypatch):
         calls.append("tencent")
         return []
 
-    def fake_adata(code, days):
-        calls.append("adata")
+    def fake_sina(code, days):
+        calls.append("sina")
         return [{
             "date": "2026-01-02",
             "open": 9.0,
@@ -406,8 +992,8 @@ def test_price_history_tries_adata_after_tencent(tmp_path, monkeypatch):
             "change_pct": 1.0,
         }]
 
-    def fake_sina(code, days):
-        raise AssertionError("AData 命中后不应继续调用新浪兜底")
+    def fake_adata(code, days):
+        raise AssertionError("新浪命中后不应继续调用 AData 兜底")
 
     monkeypatch.setattr(universe, "_history_from_tencent", fake_tencent)
     monkeypatch.setattr(universe, "_history_from_adata", fake_adata)
@@ -415,7 +1001,7 @@ def test_price_history_tries_adata_after_tencent(tmp_path, monkeypatch):
 
     history = universe.get_price_history("000001", days=90, use_cache=False)
 
-    assert calls == ["tencent", "adata"]
+    assert calls == ["tencent", "sina"]
     assert history[0]["close"] == 10.0
 
 
@@ -491,6 +1077,63 @@ def test_save_snapshots_updates_existing_rows(app_module, db):
     assert rows[0].pe == 9.0
 
 
+def test_save_snapshots_preserves_intraday_cache_provenance(app_module, db):
+    from app.models.snapshot import StockSnapshot
+    from app.services.pipeline.persistence import _save_snapshots
+
+    d = date(2026, 7, 16)
+    db.query(StockSnapshot).filter_by(date=d, code="QUOTE1").delete()
+    _save_snapshots(db, {"QUOTE1": {
+        "name": "旧缓存", "price": 10, "volume": 100,
+        "quote_at": "2026-07-16T13:00:00",
+        "captured_at": "2026-07-16T13:00:05",
+        "quote_source": "snapshot_file_cache",
+        "market_phase": "intraday",
+        "is_final": False,
+    }}, target_date=d)
+
+    row = db.query(StockSnapshot).filter_by(date=d, code="QUOTE1").one()
+    assert row.quote_at == datetime(2026, 7, 16, 13, 0)
+    assert row.captured_at == datetime(2026, 7, 16, 13, 0, 5)
+    assert row.is_final is False
+    assert row.source == "snapshot_file_cache"
+
+
+def test_tencent_snapshot_parses_valuation_fields(monkeypatch):
+    from legacy.collectors import stock_universe
+
+    fields = [""] * 88
+    fields[1], fields[2], fields[3] = "保利发展", "600048", "4.97"
+    fields[6], fields[32], fields[38] = "100", "1.22", "1.27"
+    fields[39], fields[41], fields[42] = "-326.41", "5.00", "4.87"
+    fields[45], fields[46] = "594.93", "0.31"
+
+    class Response:
+        text = f'v_sh600048="{"~".join(fields)}";'
+
+    class Session:
+        def get(self, *args, **kwargs):
+            return Response()
+
+    universe = stock_universe.StockUniverse()
+    monkeypatch.setattr(stock_universe, "no_proxy_session", lambda: Session())
+    monkeypatch.setattr(stock_universe.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(universe, "get_all_stocks", lambda use_cache=True: [{"code": "600048"}])
+
+    row = universe._snapshot_from_tencent()["600048"]
+    assert row["pe"] == -326.41
+    assert row["pb"] == 0.31
+
+
+def test_snapshot_industry_enrichment_uses_market_wide_map(monkeypatch):
+    from legacy.collectors.stock_universe import StockUniverse
+
+    universe = StockUniverse()
+    monkeypatch.setattr(universe, "_load_industry_map", lambda: {"600048": "全国地产"})
+    snapshot = universe._enrich_snapshot_industry({"600048": {"name": "保利发展"}})
+    assert snapshot["600048"]["industry"] == "全国地产"
+
+
 def test_factor_map_computes_local_technical_indicators(app_module, db):
     from app.models.factor import StockFactor
     from app.models.snapshot import StockSnapshot
@@ -534,7 +1177,9 @@ def test_factor_map_computes_local_technical_indicators(app_module, db):
     assert f["macd_hist"] is not None
     assert f["technical_score"] > 50
     assert f["valuation_score"] > 50
+    assert f["data_confidence"] < 80
     assert "技近" in factor_brief(f)
+    assert "信" in factor_brief(f)
     assert f["kdj_k"] is None
     row = db.query(StockFactor).filter_by(date=target, code="000001").first()
     assert row is not None
@@ -555,6 +1200,34 @@ def test_factor_brief_marks_missing_money_and_finance(app_module):
     assert "质缺" in brief
     assert "资50" not in brief
     assert "质50" not in brief
+
+
+def test_existing_sparse_factor_confidence_is_corrected_on_read(app_module, db):
+    from app.models.factor import StockFactor
+    from app.services.factor_service import build_factor_map, factor_brief
+
+    db.query(StockFactor).filter(StockFactor.code == "CONF01").delete()
+    target = date(2026, 6, 18)
+    db.add(StockFactor(
+        date=target,
+        code="CONF01",
+        name="旧因子",
+        price=10.0,
+        technical_score=60,
+        money_flow_score=50,
+        quality_score=50,
+        composite_score=55,
+        data_quality="sparse",
+        data_confidence=100,
+        flags_json='["money_flow_missing", "finance_missing", "valuation_partial"]',
+    ))
+    db.commit()
+
+    factors = build_factor_map(db, ["CONF01"], target_date=target, allow_remote=False)
+    factor = factors["CONF01"]
+
+    assert factor["data_confidence"] == 60.0
+    assert "信60" in factor_brief(factor)
 
 
 def test_scoring_weights_compute_backend_score(app_module, monkeypatch):
@@ -713,7 +1386,7 @@ def test_call_api_can_raise_on_non_empty_length_output(app_module, monkeypatch):
         raise AssertionError("finish_reason=length should trigger split/retry signal")
 
 
-def test_candidate_filter_treats_zero_valuation_as_missing(app_module):
+def test_candidate_filter_keeps_risky_valuation_as_auditable_penalty(app_module):
     from app.utils.legacy_bridge import init_legacy_path
     init_legacy_path()
     from tracker.stock_recommender import StockRecommender
@@ -725,11 +1398,66 @@ def test_candidate_filter_treats_zero_valuation_as_missing(app_module):
         "000003": {"name": "高PE", "price": 10, "mkt_cap": 80, "pe": 120, "pb": 1.2},
     }
 
-    codes = rec.select_candidate_codes(snapshot, [{"title": "银行利好", "brief": ""}])
+    details = rec.select_candidate_details(snapshot, [{"title": "高PE签订重大订单", "brief": ""}])
+    by_code = {item["code"]: item for item in details}
 
-    assert "000001" not in codes
-    assert "000002" in codes
-    assert "000003" not in codes
+    assert set(by_code) == {"000001", "000002", "000003"}
+    assert "pe_missing" in by_code["000001"]["valuation_flags"]
+    assert "pb_missing" in by_code["000001"]["valuation_flags"]
+    assert "high_pe" in by_code["000003"]["valuation_flags"]
+
+
+def test_candidate_ranking_prioritizes_direct_news_and_forced_codes(app_module):
+    from app.utils.legacy_bridge import init_legacy_path
+    init_legacy_path()
+    from tracker.stock_recommender import StockRecommender
+
+    rec = StockRecommender()
+    snapshot = {
+        "000001": {"name": "普通大盘", "price": 10, "mkt_cap": 2000, "pe": 10, "pb": 1},
+        "000002": {"name": "订单科技", "price": 10, "mkt_cap": 80, "pe": 120, "pb": 9},
+        "000003": {"name": "当前持仓", "price": 10, "mkt_cap": 10, "pe": 0, "pb": 0},
+    }
+    details = rec.select_candidate_details(
+        snapshot,
+        [{"title": "订单科技签订重大订单", "brief": "业绩可验证", "score": 9.2}],
+        forced_codes=["000003"],
+    )
+
+    assert details[0]["code"] == "000003"
+    assert details[1]["code"] == "000002"
+    assert details[1]["mkt_cap_yi"] < details[2]["mkt_cap_yi"]
+
+
+def test_candidate_pool_preserves_size_diversity_and_global_rank_order(app_module):
+    from app.utils.legacy_bridge import init_legacy_path
+    init_legacy_path()
+    from tracker.stock_recommender import StockRecommender
+
+    rec = StockRecommender()
+    snapshot = {}
+    for idx, cap in enumerate(([50] * 60) + ([200] * 60) + ([1000] * 60)):
+        snapshot[f"{idx:06d}"] = {
+            "name": f"候选{idx}",
+            "price": 10,
+            "change_pct": (idx % 5) * 0.5,
+            "turnover": 2,
+            "mkt_cap": cap,
+            "pe": 20,
+            "pb": 2,
+        }
+
+    details = rec.select_candidate_details(snapshot, [])
+    bucket_counts = {
+        bucket: sum(1 for item in details if item["size_bucket"] == bucket)
+        for bucket in ("small", "mid", "large")
+    }
+
+    assert len(details) == rec.MAX_STOCKS_IN_PROMPT
+    assert all(count >= 20 for count in bucket_counts.values())
+    assert [item["score"] for item in details] == sorted(
+        (item["score"] for item in details), reverse=True
+    )
 
 
 def test_ai_usage_budget_and_record(tmp_path, monkeypatch):

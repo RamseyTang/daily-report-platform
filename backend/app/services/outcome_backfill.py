@@ -20,12 +20,14 @@ from datetime import date, datetime, timedelta
 from typing import Optional, List
 
 from sqlalchemy.orm import Session
-from sqlalchemy import asc
+from sqlalchemy import asc, or_
 
 from app.database import SessionLocal
 from app.models.position import Position
 from app.models.recommendation_outcome import RecommendationOutcome
-from app.models.snapshot import StockSnapshot
+from app.models.snapshot import DailyIndex, StockSnapshot
+from app.utils.trading_dates import is_trading_day_safe, next_trading_day_safe
+from app.utils.time_utils import local_now, local_today
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +53,10 @@ def _trading_dates_after(db: Session, code: str, rec_date: date, max_count: int 
         db.query(StockSnapshot.date)
           .filter(StockSnapshot.code == code, StockSnapshot.date > rec_date)
           .order_by(asc(StockSnapshot.date))
-          .limit(max_count)
+          .limit(max_count * 3)
           .all()
     )
-    return [r[0] for r in rows]
+    return [r[0] for r in rows if is_trading_day_safe(r[0])][:max_count]
 
 
 def _price_on(db: Session, code: str, target_date: date) -> Optional[float]:
@@ -71,16 +73,60 @@ def _price_on(db: Session, code: str, target_date: date) -> Optional[float]:
         return None
 
 
+def _benchmark_name_for_code(code: str) -> str:
+    code = str(code or "").strip()
+    if code.startswith(("300", "301")):
+        return "创业板指"
+    if code.startswith(("000", "001", "002", "003")):
+        return "深证成指"
+    return "上证指数"
+
+
+def _benchmark_return(
+    db: Session,
+    index_name: str,
+    start_date: date,
+    end_date: date,
+) -> tuple[Optional[float], str]:
+    """Return benchmark close return and reject visibly broken index series."""
+    rows = (
+        db.query(DailyIndex)
+          .filter(DailyIndex.index_name == index_name)
+          .filter(DailyIndex.date >= start_date, DailyIndex.date <= end_date)
+          .order_by(asc(DailyIndex.date))
+          .all()
+    )
+    by_date = {row.date: row for row in rows}
+    start = by_date.get(start_date)
+    end = by_date.get(end_date)
+    if not start or not end or not start.price or not end.price:
+        return None, "missing"
+
+    # Compare close-to-close implied moves with the stored daily change. This
+    # catches placeholder/index-scale jumps without silently producing absurd
+    # excess returns (for example 3280 followed by 4100 on adjacent sessions).
+    for previous, current in zip(rows, rows[1:]):
+        if not previous.price or not current.price or current.change_pct is None:
+            continue
+        implied = (float(current.price) - float(previous.price)) / float(previous.price) * 100.0
+        reported = float(current.change_pct)
+        if abs(implied) >= 8.0 and abs(implied - reported) >= 5.0:
+            return None, "anomalous"
+
+    value = (float(end.price) - float(start.price)) / float(start.price) * 100.0
+    return round(value, 2), "verified"
+
+
 def _envelope(db: Session, code: str, start_date: date, end_date: date) -> tuple:
     """返回 [start, end] 区间内最高/最低收盘价。"""
     rows = (
-        db.query(StockSnapshot.price)
+        db.query(StockSnapshot.date, StockSnapshot.price)
           .filter(StockSnapshot.code == code,
                   StockSnapshot.date > start_date,
                   StockSnapshot.date <= end_date)
           .all()
     )
-    prices = [float(r[0]) for r in rows if r[0] is not None]
+    prices = [float(r[1]) for r in rows if r[1] is not None and is_trading_day_safe(r[0])]
     if not prices:
         return None, None
     return max(prices), min(prices)
@@ -92,11 +138,14 @@ def _clear_trade_metrics(oc: RecommendationOutcome, note: str = None) -> bool:
     for attr in (
         "pnl_1d", "pnl_3d", "pnl_5d", "pnl_10d",
         "price_1d", "price_3d", "price_5d", "price_10d",
+        "benchmark_1d", "benchmark_3d", "benchmark_5d", "benchmark_10d",
+        "excess_1d", "excess_3d", "excess_5d", "excess_10d",
         "max_gain_pct", "max_loss_pct",
     ):
         updated |= _set_if_changed(oc, attr, None)
     updated |= _set_if_changed(oc, "hit_target", False)
     updated |= _set_if_changed(oc, "hit_stop", False)
+    updated |= _set_if_changed(oc, "benchmark_quality", None)
     if note is not None:
         updated |= _set_if_changed(oc, "note", note)
     return updated
@@ -151,7 +200,21 @@ def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Op
         if not oc.execution_status:
             updated |= _set_if_changed(oc, "execution_status", "signal")
             updated |= _set_if_changed(oc, "execution_source", "signal_review")
-        return oc.rec_date, oc.entry_price, updated, False
+        effective_date = oc.effective_date or oc.rec_date
+        if not is_trading_day_safe(effective_date):
+            effective_date = next_trading_day_safe(effective_date)
+        updated |= _set_if_changed(oc, "effective_date", effective_date)
+        if effective_date > (oc.market_data_date or oc.rec_date):
+            effective_price = _price_on(db, oc.code, effective_date)
+            if effective_price is None or effective_price <= 0:
+                updated |= _set_if_changed(oc, "evaluation_price_source", "next_session_pending")
+                return None, None, updated, True
+            updated |= _set_if_changed(oc, "execution_date", effective_date)
+            updated |= _set_if_changed(oc, "execution_price", effective_price)
+            updated |= _set_if_changed(oc, "evaluation_price_source", "effective_close_snapshot")
+            return effective_date, effective_price, updated, False
+        updated |= _set_if_changed(oc, "evaluation_price_source", "signal_snapshot")
+        return effective_date, oc.entry_price, updated, False
 
     if oc.execution_status == "skipped" or str(oc.candidate_status or "").startswith("skipped"):
         updated = _clear_trade_metrics(
@@ -159,6 +222,8 @@ def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Op
             f"skipped_execution: {oc.skip_reason or oc.candidate_status or 'buy 推荐未进入待触发池'}",
         )
         updated |= _set_if_changed(oc, "execution_status", "skipped")
+        updated |= _set_if_changed(oc, "effective_date", None)
+        updated |= _set_if_changed(oc, "evaluation_price_source", "skipped")
         return None, None, updated, True
 
     if oc.execution_status == "executed" and oc.execution_date and oc.execution_price and oc.execution_price > 0:
@@ -203,14 +268,14 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
         # entry_price=0 或字段缺失：标记 note 后跳过，避免反复扫描
         if not oc.note:
             oc.note = f"skip: missing fields (entry_price={oc.entry_price}, code={oc.code})"
-            oc.last_calc_at = datetime.now()
+            oc.last_calc_at = local_now()
             return True
         return False
 
     start_date, entry, updated, deferred = _resolve_execution_basis(db, oc)
     if deferred:
         if updated:
-            oc.last_calc_at = datetime.now()
+            oc.last_calc_at = local_now()
         return updated
 
     if entry <= 0:
@@ -221,30 +286,63 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
     if not trading_dates:
         # 还没出第 1 个交易日就别动
         if updated:
-            oc.last_calc_at = datetime.now()
+            oc.last_calc_at = local_now()
         return updated
 
+    benchmark_name = oc.benchmark_name or _benchmark_name_for_code(oc.code)
+    updated |= _set_if_changed(oc, "benchmark_name", benchmark_name)
+    benchmark_qualities = []
+
     for n in WINDOWS:
-        # 已经回填过就跳过
-        if getattr(oc, f"pnl_{n}d") is not None:
-            continue
         if len(trading_dates) < n:
             # 第 n 个交易日还没到
             continue
         target_date = trading_dates[n - 1]
-        price = _price_on(db, oc.code, target_date)
-        if price is None or price <= 0:
+        pnl_attr = f"pnl_{n}d"
+        benchmark_attr = f"benchmark_{n}d"
+        excess_attr = f"excess_{n}d"
+
+        if getattr(oc, pnl_attr) is None:
+            price = _price_on(db, oc.code, target_date)
+            if price is not None and price > 0:
+                pnl_pct = round((price - entry) / entry * 100.0, 2)
+                updated |= _set_if_changed(oc, f"price_{n}d", price)
+                updated |= _set_if_changed(oc, pnl_attr, pnl_pct)
+
+        pnl_pct = getattr(oc, pnl_attr)
+        if pnl_pct is None:
             continue
-        pnl_pct = round((price - entry) / entry * 100.0, 2)
-        setattr(oc, f"price_{n}d", price)
-        setattr(oc, f"pnl_{n}d", pnl_pct)
-        updated = True
+        if getattr(oc, benchmark_attr) is None:
+            benchmark_pct, quality = _benchmark_return(
+                db, benchmark_name, start_date, target_date,
+            )
+            benchmark_qualities.append(quality)
+            if benchmark_pct is not None:
+                updated |= _set_if_changed(oc, benchmark_attr, benchmark_pct)
+
+        benchmark_pct = getattr(oc, benchmark_attr)
+        if benchmark_pct is not None:
+            direction = -1.0 if oc.rec_type in ("sell", "reduce") else 1.0
+            excess_pct = round(direction * (float(pnl_pct) - float(benchmark_pct)), 2)
+            updated |= _set_if_changed(oc, excess_attr, excess_pct)
+
+    if benchmark_qualities:
+        if "anomalous" in benchmark_qualities:
+            quality = "anomalous"
+        elif "verified" in benchmark_qualities and "missing" in benchmark_qualities:
+            quality = "partial"
+        elif "verified" in benchmark_qualities:
+            quality = "verified"
+        else:
+            quality = "missing"
+        updated |= _set_if_changed(oc, "benchmark_quality", quality)
 
     # 命中 target / stop / 包络收益：基于"目前能看到的最远窗口"实时更新
     # 避免等满 10 个交易日才标记（早期触及目标价/止损都应及时反映）
     last_window_date = trading_dates[min(len(trading_dates), 10) - 1]
     hi, lo = _envelope(db, oc.code, start_date, last_window_date)
     if hi is not None and lo is not None:
+        updated |= _set_if_changed(oc, "envelope_source", "snapshot_close")
         new_max_gain = round((hi - entry) / entry * 100.0, 2)
         new_max_loss = round((lo - entry) / entry * 100.0, 2)
         # 包络只允许向极端值方向扩张（防止后续数据回撤覆盖历史最高/最低）
@@ -262,7 +360,7 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
             updated = True
 
     if updated:
-        oc.last_calc_at = datetime.now()
+        oc.last_calc_at = local_now()
     return updated
 
 
@@ -281,13 +379,20 @@ def run_for_today(db: Session = None, max_age_days: int = 30) -> dict:
         db = SessionLocal()
         own_db = True
 
-    cutoff_date = date.today() - timedelta(days=max_age_days)
+    cutoff_date = local_today() - timedelta(days=max_age_days)
 
     try:
+        recent_window = or_(
+            RecommendationOutcome.rec_date >= cutoff_date,
+            RecommendationOutcome.execution_date >= cutoff_date,
+        )
         targets = (
             db.query(RecommendationOutcome)
-              .filter(RecommendationOutcome.rec_date >= cutoff_date)
-              .filter(RecommendationOutcome.pnl_10d.is_(None))
+              .filter(recent_window)
+              .filter(or_(
+                  RecommendationOutcome.pnl_10d.is_(None),
+                  RecommendationOutcome.benchmark_10d.is_(None),
+              ))
               .all()
         )
         scanned = len(targets)
@@ -305,7 +410,7 @@ def run_for_today(db: Session = None, max_age_days: int = 30) -> dict:
         # 统计已完成（pnl_10d 不为空）的总量
         fully_done = (
             db.query(RecommendationOutcome)
-              .filter(RecommendationOutcome.rec_date >= cutoff_date)
+              .filter(recent_window)
               .filter(RecommendationOutcome.pnl_10d.isnot(None))
               .count()
         )

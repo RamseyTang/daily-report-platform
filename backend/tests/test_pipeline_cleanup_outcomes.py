@@ -55,3 +55,34 @@ def test_delete_run_deletes_outcomes(client, db, auth_headers):
 
     assert resp.status_code == 200
     assert db.query(RecommendationOutcome).filter_by(run_id=run.id).count() == 0
+
+
+def test_delete_run_keeps_shared_market_snapshot_used_by_other_run(client, db, auth_headers):
+    from app.models.analysis import AnalysisRun
+    from app.models.snapshot import DailyIndex, StockSnapshot
+
+    review_date = date(2026, 6, 12)
+    friday_run = AnalysisRun(
+        run_date=review_date,
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="friday",
+    )
+    weekend_run = AnalysisRun(
+        run_date=date(2026, 6, 14),
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="weekend",
+    )
+    db.add_all([friday_run, weekend_run])
+    db.flush()
+    db.add(DailyIndex(date=review_date, index_name="上证指数", price=3000.0, change_pct=1.0))
+    db.add(StockSnapshot(date=review_date, code="600000", name="浦发银行", price=10.0, change_pct=1.0))
+    db.commit()
+
+    resp = client.delete(f"/api/pipeline/runs/{weekend_run.id}", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert db.query(AnalysisRun).filter_by(id=friday_run.id).count() == 1
+    assert db.query(StockSnapshot).filter_by(date=review_date, code="600000").count() == 1
+    assert db.query(DailyIndex).filter_by(date=review_date, index_name="上证指数").count() == 1

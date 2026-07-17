@@ -149,17 +149,23 @@ def generate_report():
     review_result  = {}
     if open_positions:
         review_result = recommender.review_positions(review_input_positions, analyzed_news, snapshot)
-        # 自动执行卖出建议（高紧迫度的）
+        # 卖出建议统一进入待卖池，避免旧 CLI 绕过分钟确认和周期保护。
         for sell in review_result.get("sell_recommendations", []):
             if sell.get("urgency") == "high":
                 pos_id = next(
                     (p["id"] for p in open_positions if p["code"] == sell.get("code")), None
                 )
                 if pos_id:
-                    tracker.close_position(
-                        pos_id,
-                        exit_price=sell.get("exit_price", 0),
+                    tracker.add_to_pending_sells(
+                        position_id=pos_id,
+                        code=sell.get("code", ""),
+                        name=sell.get("name", ""),
+                        exit_price=snapshot.get(sell.get("code", ""), {}).get("price", 0),
                         exit_reason=sell.get("exit_reason", "AI推荐止损"),
+                        urgency=sell.get("urgency", "high"),
+                        trigger_condition=sell.get("trigger_condition", ""),
+                        execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+                        exit_reason_category=sell.get("exit_reason_category", ""),
                     )
 
     # 5c. 生成新的买入推荐（一次API）
@@ -220,6 +226,8 @@ def generate_report():
                     invalidate_condition=rec.get("invalidate_condition", ""),
                     catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                     max_active_days=rec.get("max_active_days", 21) or 21,
+                    candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+                    holding_plan=rec,
                 )
                 logger.info(f"  [加仓候选] {rec.get('name', code)}({code}) 已进入待触发池")
             continue   # 加仓不走下面的开仓逻辑
@@ -251,6 +259,8 @@ def generate_report():
             invalidate_condition=rec.get("invalidate_condition", ""),
             catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
             max_active_days=rec.get("max_active_days", 21) or 21,
+            candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+            holding_plan=rec,
         )
         if today_is_trading:
             logger.info(f"  [买入候选] {rec.get('name', code)}({code}) 已进入待触发池，不立即开仓")

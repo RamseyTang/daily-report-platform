@@ -83,3 +83,91 @@ def test_v1_migration_adds_advice_columns(app_module):
     cols = {c["name"] for c in insp.get_columns("live_advices")}
     assert "verified_conditions" in cols
     assert "invalidated_conditions" in cols
+
+
+def test_source_evidence_and_post_exit_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    insp = inspect(engine)
+    news_cols = {c["name"] for c in insp.get_columns("analyzed_news")}
+    post_exit_cols = {c["name"] for c in insp.get_columns("post_exit_outcomes")}
+
+    assert {"source_type", "trust_level", "merged_sources", "source_count"} <= news_cols
+    assert "envelope_source" in post_exit_cols
+
+
+def test_v16_strategy_and_benchmark_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    insp = inspect(engine)
+    run_cols = {c["name"] for c in insp.get_columns("analysis_runs")}
+    outcome_cols = {c["name"] for c in insp.get_columns("recommendation_outcomes")}
+
+    assert "strategy_version" in run_cols
+    assert {
+        "strategy_version", "benchmark_name", "benchmark_quality",
+        "benchmark_1d", "benchmark_3d", "benchmark_5d", "benchmark_10d",
+        "excess_1d", "excess_3d", "excess_5d", "excess_10d",
+    } <= outcome_cols
+
+
+def test_v17_tracker_weighted_performance_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    cols = {c["name"] for c in inspect(engine).get_columns("positions")}
+    assert {
+        "simple_exit_pnl", "initial_position_pct", "closed_position_weight_pct",
+        "realized_account_contribution_pct", "performance_confidence", "performance_basis",
+    } <= cols
+
+
+def test_v18_tracker_entry_attribution_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    cols = {c["name"] for c in inspect(engine).get_columns("positions")}
+    assert {"evidence_level", "entry_trigger_type", "strategy_version"} <= cols
+
+
+def test_v19_post_exit_benchmark_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    cols = {c["name"] for c in inspect(engine).get_columns("post_exit_outcomes")}
+    assert {
+        "benchmark_name", "benchmark_quality", "benchmark_5d", "benchmark_10d",
+        "excess_5d", "excess_10d",
+    } <= cols
+
+
+def test_v20_market_time_contract_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    insp = inspect(engine)
+    snapshot_cols = {c["name"] for c in insp.get_columns("stock_snapshots")}
+    analysis_cols = {c["name"] for c in insp.get_columns("stock_analyses")}
+    outcome_cols = {c["name"] for c in insp.get_columns("recommendation_outcomes")}
+
+    assert {"quote_at", "captured_at", "source", "market_phase", "is_final"} <= snapshot_cols
+    assert {"market_snapshot_date", "quote_at", "price_source", "factor_date", "news_window_end"} <= analysis_cols
+    assert {"market_data_date", "effective_date", "evaluation_price_source", "envelope_source"} <= outcome_cols
+
+
+def test_v22_holding_horizon_columns_exist(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    insp = inspect(engine)
+    position_cols = {c["name"] for c in insp.get_columns("positions")}
+    candidate_cols = {c["name"] for c in insp.get_columns("live_trigger_candidates")}
+    assert {
+        "horizon", "planned_min_trading_days", "planned_max_trading_days",
+        "review_interval_trading_days", "hard_stop_loss", "soft_stop_loss",
+        "thesis_invalidation", "max_total_position_pct", "exit_reason_category",
+        "actual_trading_days", "premature_exit",
+    } <= position_cols
+    assert "candidate_valid_days" in candidate_cols

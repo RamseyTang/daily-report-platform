@@ -1,8 +1,8 @@
 """股票快照和市场指数模型"""
 
-from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, UniqueConstraint
-from sqlalchemy.sql import func
+from sqlalchemy import Boolean, Column, Integer, BigInteger, String, Date, Float, DateTime, UniqueConstraint
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class StockSnapshot(Base):
@@ -27,7 +27,12 @@ class StockSnapshot(Base):
     pb = Column(Float)
     high_52w = Column(Float)
     low_52w = Column(Float)
-    created_at = Column(DateTime, server_default=func.now())
+    quote_at = Column(DateTime)
+    captured_at = Column(DateTime, default=local_now)
+    source = Column(String(50), default="")
+    market_phase = Column(String(20), default="unknown")
+    is_final = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=local_now)
 
     __table_args__ = (UniqueConstraint("date", "code", name="uix_snapshot_date_code"),)
 
@@ -42,5 +47,10 @@ class DailyIndex(Base):
     change_pct = Column(Float)
     volume = Column(BigInteger)
     amount = Column(Float)
+    quote_at = Column(DateTime)
+    captured_at = Column(DateTime, default=local_now)
+    source = Column(String(50), default="")
+    market_phase = Column(String(20), default="unknown")
+    is_final = Column(Boolean, default=False)
 
     __table_args__ = (UniqueConstraint("date", "index_name", name="uix_index_date_name"),)

@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import json
-from datetime import date, datetime, time as dt_time
+from datetime import date, datetime, time as dt_time, timedelta
 from math import floor
 from typing import Any, Dict, Iterable, Optional
 
@@ -25,6 +25,7 @@ from app.database import SessionLocal
 from app.models.live_trading import (
     LiveAccount,
     LiveHolding,
+    LiveQuoteSample,
     LiveTrade,
     LiveTriggerCandidate,
 )
@@ -34,6 +35,12 @@ from app.models.factor import StockFactor
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.time_utils import local_now, local_now_iso, local_today
+from app.utils.trading_dates import (
+    is_trading_day_safe,
+    next_trading_day_safe,
+    trading_days_between_safe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +53,16 @@ DEFAULT_MAX_CHASE_PCT = 8.0
 DEFAULT_VOLUME_RATIO = 1.5
 DEFAULT_STOP_LOSS_CONFIRM_TICKS = 2
 DEFAULT_STOP_LOSS_VOLUME_RATIO = 1.5
+
+
+def is_live_candidate_active(row: LiveTriggerCandidate) -> bool:
+    """Single source of truth for candidates that may still be monitored/executed."""
+    if str(row.status or "") not in ACTIVE_LIVE_STATUSES:
+        return False
+    if str(row.lifecycle_status or "") in {"archived", "invalidated", "expired", "triggered"}:
+        return False
+    max_days = int(_f(row.candidate_valid_days or row.max_active_days, 21) or 21)
+    return max_days <= 0 or _age_days(row.created_at) < max_days
 
 _NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
@@ -132,7 +149,14 @@ def _reset_quote_fetch_failures() -> None:
         _quote_fail_state["last_warn_at"] = 0.0
 
 
-def _record_quote_history(code: str, quote: Dict[str, Any], *, now_ts: float | None = None) -> None:
+def _record_quote_history(
+    code: str,
+    quote: Dict[str, Any],
+    *,
+    db: Session | None = None,
+    name: str = "",
+    now_ts: float | None = None,
+) -> None:
     """记录候选股轮询价格，用本地轨迹替代不稳定的免费分钟 K 接口。"""
     clean = str(code or "").strip()
     price = _f(quote.get("price"))
@@ -143,12 +167,62 @@ def _record_quote_history(code: str, quote: Dict[str, Any], *, now_ts: float | N
     rows.append((float(now_ts), price))
     cutoff = float(now_ts) - _QUOTE_HISTORY_MAX_SECS
     _QUOTE_HISTORY[clean] = [(ts, p) for ts, p in rows if ts >= cutoff]
+    if db is not None:
+        db.add(LiveQuoteSample(
+            code=clean,
+            name=name or str(quote.get("name") or ""),
+            price=price,
+            change_pct=_f(quote.get("change_pct")),
+            volume=_f(quote.get("volume")),
+            source=str(quote.get("source") or "trigger_monitor")[:30],
+            sampled_at=datetime.fromtimestamp(float(now_ts)),
+        ))
+
+
+def _quote_history_rows(
+    code: str,
+    *,
+    db: Session | None = None,
+    now_ts: float | None = None,
+    window_secs: int = _QUOTE_HISTORY_MAX_SECS,
+) -> list[tuple[float, float]]:
+    clean = str(code or "").strip()
+    if not clean:
+        return []
+    now_ts = time.time() if now_ts is None else now_ts
+    cutoff = float(now_ts) - max(1, int(window_secs or _QUOTE_HISTORY_MAX_SECS))
+    rows = [(ts, p) for ts, p in _QUOTE_HISTORY.get(clean, []) if ts >= cutoff]
+    if db is not None:
+        cutoff_dt = datetime.fromtimestamp(cutoff)
+        for item in (
+            db.query(LiveQuoteSample)
+            .filter(LiveQuoteSample.code == clean, LiveQuoteSample.sampled_at >= cutoff_dt)
+            .order_by(LiveQuoteSample.sampled_at.asc(), LiveQuoteSample.id.asc())
+            .all()
+        ):
+            if item.sampled_at and item.price and item.price > 0:
+                rows.append((item.sampled_at.timestamp(), float(item.price)))
+    # 同一秒多来源样本只保留最后一个，避免内存+DB 当前价重复影响最早时间判断。
+    dedup: dict[int, tuple[float, float]] = {}
+    for ts, price in rows:
+        dedup[int(ts)] = (float(ts), float(price))
+    return sorted(dedup.values(), key=lambda x: x[0])
+
+
+def _cleanup_quote_samples(db: Session, *, keep_hours: int = 24) -> int:
+    cutoff = local_now() - timedelta(hours=max(1, int(keep_hours or 24)))
+    return (
+        db.query(LiveQuoteSample)
+        .filter(LiveQuoteSample.sampled_at < cutoff)
+        .delete(synchronize_session=False)
+    )
 
 
 def _minute_hold_confirmation(
     rule: Dict[str, Any],
     quote: Dict[str, Any],
     *,
+    db: Session | None = None,
     now_ts: float | None = None,
 ) -> tuple[bool, str, bool] | None:
     """解析“5/15分钟不破/企稳”类确认条件。
@@ -173,7 +247,7 @@ def _minute_hold_confirmation(
         return False, "分钟确认缺少股票代码", True
     now_ts = time.time() if now_ts is None else now_ts
     window = max(minutes) * 60
-    rows = [(ts, p) for ts, p in _QUOTE_HISTORY.get(code, []) if now_ts - ts <= window]
+    rows = _quote_history_rows(code, db=db, now_ts=now_ts, window_secs=window)
     if not rows:
         return False, f"分钟确认样本不足：尚无 {max(minutes)} 分钟价格轨迹", True
     oldest_ts = min(ts for ts, _ in rows)
@@ -198,10 +272,14 @@ def _minute_hold_confirmation(
 
 
 def _today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return local_today().strftime("%Y-%m-%d")
 
 
 def _parse_date(value: Any) -> Optional[date]:
+    # datetime 是 date 的子类，必须先降成纯 date，否则交易日比较会出现
+    # date <= datetime 的 TypeError，导致整轮候选监控中断。
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     text = str(value or "").strip()
@@ -213,9 +291,21 @@ def _parse_date(value: Any) -> Optional[date]:
         return None
 
 
+def _parse_datetime(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
 def _age_days(value: Any) -> int:
     d = _parse_date(value)
-    return (date.today() - d).days if d else 0
+    return trading_days_between_safe(d, local_today()) if d else 0
 
 
 def _parse_position_pct(text: str, default: float = 5.0) -> float:
@@ -239,7 +329,7 @@ def _trading_status() -> tuple[bool, str]:
 
 def _is_near_market_close(now: Optional[datetime] = None) -> bool:
     """A 股尾盘确认窗口：默认 14:50 后，避免临近收盘仍跌破止损却继续拖延。"""
-    now = now or datetime.now()
+    now = now or local_now()
     t = now.time()
     return dt_time(14, 50) <= t <= dt_time(15, 10)
 
@@ -264,7 +354,7 @@ def _parse_tencent_quote_text(text: str) -> Dict[str, Dict[str, Any]]:
             "change_pct": _f(fields[32]),
             "volume": _f(fields[6]),
             "turnover": _f(fields[38]) if len(fields) > 38 else 0.0,
-            "ts": datetime.now().isoformat(timespec="seconds"),
+            "ts": local_now_iso(),
             "quote_source": "tencent",
         }
     return quotes
@@ -296,7 +386,7 @@ def _parse_sina_quote_text(text: str) -> Dict[str, Dict[str, Any]]:
             "ts": (
                 f"{fields[30]} {fields[31]}".strip()
                 if len(fields) > 31 and fields[30] and fields[31]
-                else datetime.now().isoformat(timespec="seconds")
+                else local_now_iso()
             ),
             "quote_source": "sina",
         }
@@ -370,7 +460,7 @@ def _volume_ratio(db: Session, code: str, current_volume: float) -> float:
         db.query(StockSnapshot.volume)
         .filter(
             StockSnapshot.code == code,
-            StockSnapshot.date < date.today(),
+            StockSnapshot.date < local_today(),
             StockSnapshot.volume.isnot(None),
             StockSnapshot.volume > 0,
         )
@@ -687,6 +777,7 @@ def _confirmation_satisfied(
     rule: Dict[str, Any],
     quote: Dict[str, Any],
     *,
+    db: Session | None = None,
     volume_ratio: float,
     factor: Optional[dict],
 ) -> tuple[bool, str, bool]:
@@ -699,7 +790,7 @@ def _confirmation_satisfied(
             return False, f"量比 {volume_ratio:.2f}x < {threshold:.2f}x，确认不足", True
     if not confirm_condition:
         return False, "缺少可机器确认的企稳条件", False
-    minute_hold = _minute_hold_confirmation(rule, quote)
+    minute_hold = _minute_hold_confirmation(rule, quote, db=db)
     if minute_hold is not None:
         return minute_hold
     hit, reason, parsed = _condition_hit(
@@ -716,6 +807,7 @@ def _evaluate_structured_trigger_rule(
     rule: Dict[str, Any],
     quote: Dict[str, Any],
     *,
+    db: Session | None = None,
     volume_ratio: float,
     factor: Optional[dict] = None,
 ) -> tuple[bool, str, bool]:
@@ -744,6 +836,7 @@ def _evaluate_structured_trigger_rule(
             hit, reason, parsed = _confirmation_satisfied(
                 rule,
                 quote,
+                db=db,
                 volume_ratio=volume_ratio,
                 factor=factor,
             )
@@ -772,6 +865,7 @@ def _evaluate_structured_trigger_rule(
             hit, reason, parsed = _confirmation_satisfied(
                 rule,
                 quote,
+                db=db,
                 volume_ratio=volume_ratio,
                 factor=factor,
             )
@@ -800,6 +894,7 @@ def evaluate_trigger_candidate(
     item: Dict[str, Any],
     quote: Dict[str, Any],
     *,
+    db: Session | None = None,
     volume_ratio: float = 0.0,
     factor: Optional[dict] = None,
     max_chase_pct: float = DEFAULT_MAX_CHASE_PCT,
@@ -810,7 +905,7 @@ def evaluate_trigger_candidate(
     ref_price = _f(item.get("ref_price"))
     target_price = _f(item.get("target_price"))
     stop_loss = _f(item.get("stop_loss"))
-    max_days = int(_f(item.get("max_active_days"), 21) or 21)
+    max_days = int(_f(item.get("candidate_valid_days") or item.get("max_active_days"), 21) or 21)
     age_days = _age_days(item.get("added_date") or item.get("created_at") or item.get("recommend_date"))
     rule = normalize_trigger_rule(item)
     if rule:
@@ -831,8 +926,20 @@ def evaluate_trigger_candidate(
         "lifecycle_reason": "",
     }
 
+    def _missing_entry_confirmation() -> Optional[Dict[str, Any]]:
+        evidence = str(item.get("evidence_level") or "").upper()
+        if evidence in {"S1", "S2", "S3"} and volume_ratio <= 0:
+            reason = f"{evidence} 候选已到价，但缺少成交量基准，暂不自动买入"
+            return {
+                **base,
+                "reason": reason,
+                "lifecycle_status": "blocked",
+                "lifecycle_reason": reason,
+            }
+        return None
+
     if max_days > 0 and age_days >= max_days:
-        reason = f"超过有效期 {max_days} 天未触发"
+        reason = f"超过有效期 {max_days} 个交易日未触发"
         return {**base, "action": "archive", "reason": reason, "lifecycle_status": "archived", "lifecycle_reason": reason}
 
     if stop_loss > 0 and price <= stop_loss:
@@ -844,12 +951,15 @@ def evaluate_trigger_candidate(
         return {**base, "action": "archive", "reason": reason, "lifecycle_status": "archived", "lifecycle_reason": reason}
 
     if ref_price > 0 and price > ref_price * (1 + effective_max_chase_pct / 100):
-        reason = f"较参考价 {ref_price:.2f} 上涨超过追价上限 {effective_max_chase_pct:.1f}%"
+        reason = (
+            f"较参考价 {ref_price:.2f} 上涨超过追价上限 {effective_max_chase_pct:.1f}%，"
+            "进入冷却观察，等待回踩后重新评估"
+        )
         return {
             **base,
-            "action": "archive",
+            "action": "pending",
             "reason": reason,
-            "lifecycle_status": "archived",
+            "lifecycle_status": "price_deviated",
             "lifecycle_reason": reason,
         }
 
@@ -867,10 +977,14 @@ def evaluate_trigger_candidate(
     structured_hit, structured_reason, structured_parsed = _evaluate_structured_trigger_rule(
         rule,
         quote,
+        db=db,
         volume_ratio=volume_ratio,
         factor=factor,
     )
     if structured_hit:
+        blocked = _missing_entry_confirmation()
+        if blocked:
+            return blocked
         reason = f"触发条件满足：{structured_reason}"
         return {**base, "action": "trigger", "reason": reason, "lifecycle_status": "triggered", "lifecycle_reason": reason}
     if structured_parsed:
@@ -887,6 +1001,9 @@ def evaluate_trigger_candidate(
         mode="trigger",
     )
     if trigger_hit:
+        blocked = _missing_entry_confirmation()
+        if blocked:
+            return blocked
         reason = f"触发条件满足：{trigger_reason}"
         return {**base, "action": "trigger", "reason": reason, "lifecycle_status": "triggered", "lifecycle_reason": reason}
 
@@ -957,7 +1074,7 @@ def _evaluate_auto_stop_loss_candidate(
             update = {
                 "stop_guard_hits": 0,
                 "stop_guard_last_price": price,
-                "stop_guard_last_check": datetime.now().isoformat(timespec="seconds"),
+                "stop_guard_last_check": local_now_iso(),
                 "stop_guard_last_reason": f"现价 {price:.2f} 回到止损 {stop_price:.2f} 上方，确认计数清零",
             }
         return {
@@ -974,7 +1091,7 @@ def _evaluate_auto_stop_loss_candidate(
     update = {
         "stop_guard_hits": hits,
         "stop_guard_last_price": price,
-        "stop_guard_last_check": datetime.now().isoformat(timespec="seconds"),
+        "stop_guard_last_check": local_now_iso(),
     }
 
     trigger_reason = ""
@@ -1018,7 +1135,7 @@ def evaluate_pending_sell_candidate(
     """评估待卖项是否达到参考卖价/触发条件。"""
     price = _f(quote.get("price"))
     change_pct = _f(quote.get("change_pct"))
-    max_days = int(_f(item.get("max_active_days"), 21) or 21)
+    max_days = int(_f(item.get("candidate_valid_days") or item.get("max_active_days"), 21) or 21)
     age_days = _age_days(item.get("added_date"))
     base = {
         "action": "pending",
@@ -1032,8 +1149,17 @@ def evaluate_pending_sell_candidate(
     if auto_stop is not None:
         return auto_stop
 
+    if item.get("execute_on_next_quote"):
+        if price > 0:
+            return {
+                **base,
+                "action": "trigger",
+                "reason": f"下一有效行情退出：现价 {price:.2f}",
+            }
+        return {**base, "reason": "下一有效行情退出：现价缺失，等待刷新"}
+
     if max_days > 0 and age_days >= max_days:
-        return {**base, "reason": f"超过待卖有效期 {max_days} 天，需人工复核"}
+        return {**base, "reason": f"超过待卖有效期 {max_days} 个交易日，需人工复核"}
 
     trigger_condition = str(item.get("trigger_condition") or "").strip()
     if not trigger_condition:
@@ -1049,10 +1175,41 @@ def evaluate_pending_sell_candidate(
         mode="trigger",
     )
     if hit:
+        if item.get("early_exit_guard"):
+            confirmations = list(dict.fromkeys(item.get("exit_guard_confirm_dates") or []))
+            required = max(2, int(_f(item.get("required_close_confirmations"), 2) or 2))
+            today = local_today().isoformat()
+            if not _is_near_market_close():
+                return {
+                    **base,
+                    "reason": f"中长期提前退出保护：条件已满足，等待尾盘确认（{len(confirmations)}/{required}）",
+                }
+            if today not in confirmations:
+                confirmations.append(today)
+            update = {"exit_guard_confirm_dates": confirmations[-required:]}
+            if len(confirmations) < required:
+                return {
+                    **base,
+                    "reason": f"中长期提前退出保护：尾盘确认 {len(confirmations)}/{required}，下一交易日继续确认",
+                    "pending_update": update,
+                }
+            return {
+                **base,
+                "action": "trigger",
+                "reason": f"待卖条件连续 {required} 个交易日尾盘确认：{reason}",
+                "pending_update": update,
+            }
         return {**base, "action": "trigger", "reason": f"待卖条件满足：{reason}"}
     if parsed:
-        return {**base, "reason": f"待卖未触发：{reason}"}
-    return {**base, "reason": reason or f"待卖条件暂无法机器判定：{trigger_condition[:60]}"}
+        update = {"exit_guard_confirm_dates": []} if item.get("exit_guard_confirm_dates") else {}
+        return {**base, "reason": f"待卖未触发：{reason}", "pending_update": update}
+    reason = reason or f"待卖条件暂无法机器判定：{trigger_condition[:60]}"
+    return {
+        **base,
+        "reason": reason,
+        "notify_warning": not bool(item.get("unparseable_notified")),
+        "pending_update": {"unparseable_notified": True},
+    }
 
 
 def _upsert_position_from_tracker(db: Session, pos: Dict[str, Any]) -> None:
@@ -1073,15 +1230,27 @@ def _upsert_position_from_tracker(db: Session, pos: Dict[str, Any]) -> None:
         "target_price": _f(pos.get("target_price")),
         "stop_loss": _f(pos.get("stop_loss")),
         "position_size": pos.get("position_size", ""),
+        "initial_position_pct": _f(pos.get("initial_position_pct")),
         "holding_type": pos.get("holding_type", ""),
+        "horizon": pos.get("horizon", ""),
+        "planned_min_trading_days": int(_f(pos.get("planned_min_trading_days"))),
+        "planned_max_trading_days": int(_f(pos.get("planned_max_trading_days"))),
+        "review_interval_trading_days": int(_f(pos.get("review_interval_trading_days"))),
+        "hard_stop_loss": _f(pos.get("hard_stop_loss") or pos.get("stop_loss")),
+        "soft_stop_loss": _f(pos.get("soft_stop_loss")),
+        "thesis_invalidation": pos.get("thesis_invalidation", ""),
+        "max_total_position_pct": _f(pos.get("max_total_position_pct")),
         "status": "open",
         "current_price": _f(pos.get("current_price")),
         "highest_price": _f(pos.get("highest_price")),
         "unrealized_pnl": _f(pos.get("unrealized_pnl")),
         "days_held": int(_f(pos.get("days_held"))),
-        "last_updated": date.today(),
+        "last_updated": local_today(),
         "sector": "其他",
         "source_watchlist_item_id": pos.get("source_watchlist_item_id", ""),
+        "evidence_level": pos.get("evidence_level", ""),
+        "entry_trigger_type": pos.get("entry_trigger_type", ""),
+        "strategy_version": pos.get("strategy_version", ""),
     }
     if existing:
         for key, value in payload.items():
@@ -1126,18 +1295,43 @@ def _sync_tracker_position_state(db: Session, tracker, position_id: str) -> None
         "target_price": _f(closed.get("target_price")),
         "stop_loss": _f(closed.get("stop_loss")),
         "position_size": closed.get("position_size", ""),
+        "initial_position_pct": _f(closed.get("initial_position_pct")),
         "holding_type": closed.get("holding_type", ""),
+        "horizon": closed.get("horizon", ""),
+        "planned_min_trading_days": int(_f(closed.get("planned_min_trading_days"))),
+        "planned_max_trading_days": int(_f(closed.get("planned_max_trading_days"))),
+        "review_interval_trading_days": int(_f(closed.get("review_interval_trading_days"))),
+        "hard_stop_loss": _f(closed.get("hard_stop_loss") or closed.get("stop_loss")),
+        "soft_stop_loss": _f(closed.get("soft_stop_loss")),
+        "thesis_invalidation": closed.get("thesis_invalidation", ""),
+        "max_total_position_pct": _f(closed.get("max_total_position_pct")),
         "status": "closed",
         "current_price": _f(closed.get("current_price") or closed.get("exit_price")),
         "highest_price": _f(closed.get("highest_price")),
         "unrealized_pnl": _f(closed.get("unrealized_pnl")),
         "days_held": int(_f(closed.get("days_held"))),
-        "last_updated": _parse_date(closed.get("last_updated")) or date.today(),
+        "last_updated": _parse_date(closed.get("last_updated")) or local_today(),
         "exit_price": _f(closed.get("exit_price")),
         "exit_date": _parse_date(closed.get("exit_date")),
         "exit_reason": closed.get("exit_reason", ""),
+        "exit_reason_category": closed.get("exit_reason_category", ""),
+        "actual_trading_days": int(_f(closed.get("actual_trading_days") or closed.get("days_held"))),
+        "premature_exit": bool(closed.get("premature_exit")),
         "realized_pnl": _f(closed.get("realized_pnl")),
+        "simple_exit_pnl": (
+            _f(closed.get("simple_exit_pnl")) if closed.get("simple_exit_pnl") is not None else None
+        ),
+        "closed_position_weight_pct": _f(closed.get("closed_position_weight_pct")),
+        "realized_account_contribution_pct": (
+            _f(closed.get("realized_account_contribution_pct"))
+            if closed.get("realized_account_contribution_pct") is not None else None
+        ),
+        "performance_confidence": closed.get("performance_confidence", ""),
+        "performance_basis": closed.get("performance_basis", ""),
         "source_watchlist_item_id": closed.get("source_watchlist_item_id", ""),
+        "evidence_level": closed.get("evidence_level", ""),
+        "entry_trigger_type": closed.get("entry_trigger_type", ""),
+        "strategy_version": closed.get("strategy_version", ""),
     }
     raw_notes = closed.get("add_position_notes")
     try:
@@ -1177,7 +1371,7 @@ def _link_outcome_to_tracker_execution(
     if not rows:
         return 0
 
-    exec_date = date.today()
+    exec_date = local_today()
     exec_price = _f(price)
     position_id = ""
     if result.get("type") == "add":
@@ -1342,6 +1536,9 @@ def upsert_live_trigger_candidate(
     row.lifecycle_status = watch_item.get("lifecycle_status") or "watching"
     row.lifecycle_reason = watch_item.get("lifecycle_reason", "")
     row.max_active_days = int(_f(watch_item.get("max_active_days"), 21) or 21)
+    row.candidate_valid_days = int(
+        _f(watch_item.get("candidate_valid_days") or watch_item.get("max_active_days"), 21) or 21
+    )
     if row.status not in ACTIVE_LIVE_STATUSES:
         row.status = "pending"
     db.flush()
@@ -1387,7 +1584,7 @@ def _execute_live_buy(
         candidate.lifecycle_status = "blocked"
         candidate.lifecycle_reason = candidate.archive_reason
         candidate.last_price = price
-        candidate.last_checked_at = datetime.now()
+        candidate.last_checked_at = local_now()
         return None
 
     amount = round(price * quantity, 2)
@@ -1400,6 +1597,8 @@ def _execute_live_buy(
         holding.avg_cost = (holding.avg_cost * holding.quantity + amount) / new_qty
         holding.quantity = new_qty
         holding.current_price = price
+        holding.current_price_at = _parse_datetime(quote.get("ts")) or local_now()
+        holding.current_price_source = str(quote.get("quote_source") or "trigger_monitor")
         holding.name = candidate.name or holding.name
     else:
         db.add(LiveHolding(
@@ -1409,6 +1608,8 @@ def _execute_live_buy(
             quantity=quantity,
             avg_cost=price,
             current_price=price,
+            current_price_at=_parse_datetime(quote.get("ts")) or local_now(),
+            current_price_source=str(quote.get("quote_source") or "trigger_monitor"),
         ))
 
     acc.cash_balance = round(acc.cash_balance - amount, 2)
@@ -1432,9 +1633,9 @@ def _execute_live_buy(
     candidate.lifecycle_reason = reason
     candidate.last_price = price
     candidate.last_change_pct = _f(quote.get("change_pct"))
-    candidate.last_checked_at = datetime.now()
+    candidate.last_checked_at = local_now()
     candidate.trigger_reason = reason
-    candidate.triggered_at = datetime.now()
+    candidate.triggered_at = local_now()
     candidate.live_trade_id = trade.id
     return trade
 
@@ -1457,6 +1658,91 @@ def _notify_title(base_title: str, stock_names: list[str] | None = None) -> str:
     return f"{base_title}：{suffix}"
 
 
+def _urgency_label(value: Any, *, default: str = "medium") -> str:
+    raw = str(value or default).strip().lower()
+    labels = {
+        "high": "紧急",
+        "urgent": "紧急",
+        "紧急": "紧急",
+        "高": "紧急",
+        "medium": "较急",
+        "normal": "较急",
+        "较急": "较急",
+        "中": "较急",
+        "low": "普通",
+        "普通": "普通",
+        "低": "普通",
+    }
+    return labels.get(raw, "较急")
+
+
+def _price_text(value: Any) -> str:
+    price = _f(value)
+    return f"{price:.2f}" if price > 0 else "未设"
+
+
+def _signal_price_labels(action: str) -> tuple[str, str]:
+    if "买入" in action:
+        return "买入价", "目标价"
+    if "确认" in action:
+        return "当前价", "目标卖出价"
+    return "卖出价", "目标卖出价"
+
+
+def _signal_title(
+    *,
+    scope: str,
+    action: str,
+    name: str,
+    code: str,
+    signal_price: Any,
+    target_price: Any,
+    urgency: Any,
+) -> str:
+    """钉钉通知栏可直接读懂的单标的标题。"""
+    signal_label, target_label = _signal_price_labels(action)
+    return (
+        f"【{_urgency_label(urgency)}·{scope}{action}】"
+        f"{name or code}({code}) "
+        f"{signal_label}{_price_text(signal_price)} "
+        f"{target_label}{_price_text(target_price)}"
+    )
+
+
+def _signal_lines(
+    *,
+    scope: str,
+    action: str,
+    name: str,
+    code: str,
+    signal_price: Any,
+    target_price: Any,
+    urgency: Any,
+    reason: str,
+    reference_price: Any = 0,
+    position_target_price: Any = 0,
+    quantity: Any = 0,
+) -> list[str]:
+    urgency_text = _urgency_label(urgency)
+    signal_label, target_label = _signal_price_labels(action)
+    lines = [
+        f"### {urgency_text} · {scope}{action}",
+        f"> 股票：**{name or code}（{code}）**",
+        f"> {signal_label}：**{_price_text(signal_price)}**",
+        f"> {target_label}：**{_price_text(target_price)}**",
+        f"> 紧迫度：**{urgency_text}**",
+        f"> 时间：{local_now().strftime('%Y-%m-%d %H:%M:%S')}",
+    ]
+    if _f(reference_price) > 0:
+        lines.append(f"> 原参考价：{_price_text(reference_price)}")
+    if _f(position_target_price) > 0 and abs(_f(position_target_price) - _f(target_price)) > 0.0001:
+        lines.append(f"> 持仓收益目标价：{_price_text(position_target_price)}")
+    if _f(quantity) > 0:
+        lines.append(f"> 数量：{int(_f(quantity))} 股")
+    lines.extend(["", f"- 触发原因：{reason or '盘中条件满足'}"])
+    return lines
+
+
 def _notify_trigger(db: Session, title: str, lines: list[str], *, stock_names: list[str] | None = None) -> None:
     try:
         init_legacy_path()
@@ -1475,10 +1761,27 @@ def _notify_trigger(db: Session, title: str, lines: list[str], *, stock_names: l
 def run_trigger_monitor_once(
     db: Session,
     *,
+    require_trading_day: bool = True,
     require_trading_hours: bool = True,
     quotes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """执行一轮盘中触发检查。tests 可传 quotes 避免真实网络。"""
+    today = local_today()
+    if require_trading_day and not is_trading_day_safe(today):
+        next_td = next_trading_day_safe(today)
+        return {
+            "skipped": True,
+            "reason": f"非交易日：今日不执行盘中触发成交，下一交易日 {next_td} 继续监控",
+            "checked": 0,
+            "pending_sell_checked": 0,
+            "pending_sell_triggered": 0,
+            "tracker_triggered": 0,
+            "live_triggered": 0,
+            "archived": 0,
+            "blocked": 0,
+            "quote_count": 0,
+        }
+
     in_hours, status_text = _trading_status()
     if require_trading_hours and not in_hours:
         return {
@@ -1522,10 +1825,9 @@ def run_trigger_monitor_once(
     quote_map = quotes if quotes is not None else fetch_candidate_quotes(codes)
     tracker = None
     checked = pending_sell_checked = pending_sell_triggered = archived = tracker_triggered = live_triggered = blocked = 0
-    notify_lines: list[str] = []
-    warning_lines: list[str] = []
-    notify_stock_names: list[str] = []
-    warning_stock_names: list[str] = []
+    notify_events: list[Dict[str, Any]] = []
+    warning_events: list[Dict[str, Any]] = []
+    tracker_open_by_id = position_repo.open_id_index()
 
     for item in tracker_items:
         code = str(item.get("code") or "").strip()
@@ -1533,7 +1835,7 @@ def run_trigger_monitor_once(
         if not quote:
             continue
         checked += 1
-        _record_quote_history(code, quote)
+        _record_quote_history(code, quote, db=db, name=str(item.get("name") or ""))
         vr = _volume_ratio(db, code, _f(quote.get("volume")))
         if tracker is None:
             init_legacy_path()
@@ -1541,7 +1843,7 @@ def run_trigger_monitor_once(
 
             tracker = PositionTracker()
         factor = _latest_factor(db, code)
-        decision = evaluate_trigger_candidate(item, quote, volume_ratio=vr, factor=factor)
+        decision = evaluate_trigger_candidate(item, quote, db=db, volume_ratio=vr, factor=factor)
         tracker.mark_watchlist_checked(
             item.get("id", ""),
             price=decision["price"],
@@ -1597,17 +1899,24 @@ def run_trigger_monitor_once(
                     result=result,
                     price=decision["price"],
                 )
-                notify_lines.append(
-                    f"- 持仓追踪买入：{item.get('name')}({code}) @{decision['price']:.2f}，{decision['reason']}"
-                )
-                notify_stock_names.append(str(item.get("name") or code))
+                notify_events.append({
+                    "scope": "追踪",
+                    "action": "买入",
+                    "name": item.get("name") or code,
+                    "code": code,
+                    "signal_price": decision["price"],
+                    "target_price": item.get("target_price"),
+                    "reference_price": item.get("ref_price"),
+                    "urgency": item.get("urgency") or "medium",
+                    "reason": decision["reason"],
+                })
 
     for item in pending_sells:
         code = str(item.get("code") or "").strip()
         quote = quote_map.get(code)
         if not quote:
             continue
-        _record_quote_history(code, quote)
+        _record_quote_history(code, quote, db=db, name=str(item.get("name") or ""))
         if tracker is None:
             init_legacy_path()
             from tracker.position_tracker import PositionTracker
@@ -1633,11 +1942,19 @@ def run_trigger_monitor_once(
         ):
             pending_sell_checked += 1
         if decision.get("notify_warning"):
-            warning_lines.append(
-                f"- 持仓追踪止损确认：{item.get('name')}({code}) "
-                f"@{decision['price']:.2f}，{decision['reason']}"
-            )
-            warning_stock_names.append(str(item.get("name") or code))
+            linked_position = tracker_open_by_id.get(item.get("position_id")) or {}
+            warning_events.append({
+                "scope": "追踪",
+                "action": "卖出确认",
+                "name": item.get("name") or code,
+                "code": code,
+                "signal_price": decision["price"],
+                "target_price": item.get("exit_price"),
+                "reference_price": item.get("exit_price"),
+                "position_target_price": linked_position.get("target_price"),
+                "urgency": item.get("urgency") or "high",
+                "reason": decision["reason"],
+            })
         if decision["action"] != "trigger":
             continue
         result = tracker.trigger_pending_sell_item(
@@ -1653,17 +1970,26 @@ def run_trigger_monitor_once(
             action_label = "止损卖出"
         else:
             action_label = "减仓" if item.get("is_reduce") else "卖出"
-        notify_lines.append(
-            f"- 持仓追踪{action_label}：{item.get('name')}({code}) @{decision['price']:.2f}，{decision['reason']}"
-        )
-        notify_stock_names.append(str(item.get("name") or code))
+        linked_position = tracker_open_by_id.get(item.get("position_id")) or {}
+        notify_events.append({
+            "scope": "追踪",
+            "action": action_label,
+            "name": item.get("name") or code,
+            "code": code,
+            "signal_price": decision["price"],
+            "target_price": item.get("exit_price"),
+            "reference_price": item.get("exit_price"),
+            "position_target_price": linked_position.get("target_price"),
+            "urgency": item.get("urgency") or ("high" if _is_auto_stop_loss_item(item) else "medium"),
+            "reason": decision["reason"],
+        })
 
     tracker_item_by_id = {str(w.get("id") or ""): w for w in tracker_items}
     for candidate in live_candidates:
         quote = quote_map.get(candidate.code)
         if not quote:
             continue
-        _record_quote_history(candidate.code, quote)
+        _record_quote_history(candidate.code, quote, db=db, name=str(candidate.name or ""))
         item = {
             "code": candidate.code,
             "name": candidate.name,
@@ -1674,17 +2000,18 @@ def run_trigger_monitor_once(
             "invalidate_condition": candidate.invalidate_condition,
             "trigger_rule": _json_loads_maybe(candidate.trigger_rule_json, default={}) or {},
             "max_active_days": candidate.max_active_days,
+            "candidate_valid_days": candidate.candidate_valid_days,
             "created_at": candidate.created_at,
         }
         if candidate.tracker_item_id and candidate.tracker_item_id in tracker_item_by_id:
             item.update(tracker_item_by_id[candidate.tracker_item_id])
         vr = _volume_ratio(db, candidate.code, _f(quote.get("volume")))
         factor = _latest_factor(db, candidate.code)
-        decision = evaluate_trigger_candidate(item, quote, volume_ratio=vr, factor=factor)
+        decision = evaluate_trigger_candidate(item, quote, db=db, volume_ratio=vr, factor=factor)
         candidate.last_price = decision["price"]
         candidate.last_change_pct = decision["change_pct"]
         candidate.last_volume_ratio = decision["volume_ratio"]
-        candidate.last_checked_at = datetime.now()
+        candidate.last_checked_at = local_now()
         candidate.trigger_rule_json = _json_dumps_compact(decision.get("trigger_rule") or {})
         candidate.lifecycle_status = decision.get("lifecycle_status") or "watching"
         candidate.lifecycle_reason = decision.get("lifecycle_reason") or decision.get("reason") or ""
@@ -1701,7 +2028,7 @@ def run_trigger_monitor_once(
             candidate.archive_reason = decision["reason"]
             candidate.lifecycle_status = "archived"
             candidate.lifecycle_reason = decision["reason"]
-            candidate.archived_at = datetime.now()
+            candidate.archived_at = local_now()
             _mark_outcome_archived(
                 db,
                 code=candidate.code,
@@ -1715,28 +2042,43 @@ def run_trigger_monitor_once(
             if trade:
                 _link_outcome_to_live_trade(db, candidate=candidate, trade=trade)
                 live_triggered += 1
-                notify_lines.append(
-                    f"- 实盘模拟买入：{candidate.name}({candidate.code}) "
-                    f"{trade.quantity}股 @{trade.price:.2f}，{decision['reason']}"
-                )
-                notify_stock_names.append(str(candidate.name or candidate.code))
+                notify_events.append({
+                    "scope": "实盘模拟",
+                    "action": "买入",
+                    "name": candidate.name or candidate.code,
+                    "code": candidate.code,
+                    "signal_price": trade.price,
+                    "target_price": candidate.target_price,
+                    "reference_price": candidate.ref_price,
+                    "quantity": trade.quantity,
+                    "urgency": item.get("urgency") or "medium",
+                    "reason": decision["reason"],
+                })
             else:
                 blocked += 1
 
+    try:
+        _cleanup_quote_samples(db, keep_hours=24)
+    except Exception as e:
+        logger.debug("[trigger-monitor] 清理旧行情采样失败（忽略）: %s", e)
     db.commit()
-    if warning_lines:
+    for event in warning_events:
         _notify_trigger(
             db,
-            "持仓追踪止损确认中",
-            ["### 持仓追踪止损确认中", f"> 时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", *warning_lines],
-            stock_names=warning_stock_names,
+            _signal_title(**{
+                key: event[key]
+                for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
+            }),
+            _signal_lines(**event),
         )
-    if notify_lines:
+    for event in notify_events:
         _notify_trigger(
             db,
-            "盘中待触发候选已执行",
-            ["### 盘中待触发候选已执行", f"> 时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", *notify_lines],
-            stock_names=notify_stock_names,
+            _signal_title(**{
+                key: event[key]
+                for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
+            }),
+            _signal_lines(**event),
         )
 
     return {
@@ -1775,7 +2117,7 @@ def start_trigger_monitor(interval_sec: Optional[int] = None) -> Dict[str, Any]:
             try:
                 summary = run_trigger_monitor_once(db, require_trading_hours=True)
                 with _state_lock:
-                    _state["last_run_at"] = datetime.now().isoformat(timespec="seconds")
+                    _state["last_run_at"] = local_now_iso()
                     _state["last_summary"] = summary
                     _state["last_error"] = ""
             except Exception as e:

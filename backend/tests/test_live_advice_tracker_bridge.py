@@ -31,7 +31,7 @@ def test_build_tracker_today_context_extracts_relevant_overlap_and_buy_candidate
     _reset_bridge_tables(db)
     positions_file = tmp_path / "positions.json"
 
-    run = AnalysisRun(id=9001, run_date=date.today(), status="completed", trigger="test")
+    run = AnalysisRun(id=9001, run_date=date(2026, 6, 12), status="completed", trigger="test")
     positions_file.write_text(json.dumps({
         "open": [],
         "watchlist": [{
@@ -122,12 +122,70 @@ def test_build_tracker_today_context_extracts_relevant_overlap_and_buy_candidate
     assert "hold 命中持有(600003)" in text
     assert "未命中卖出(600002)" not in text
     assert "候选股(300001)" in text
-    assert "可执行当前价21.80" in text
+    assert "可执行当前价21.50" in text
     assert "当前价/入场参考价" not in text
     assert "建议减仓价9.80" in text
     assert "当前价12.30" in text
     assert "放量突破 18 元" in text
     assert "首选候选池" in text
+
+
+def test_tracker_context_weekend_run_uses_latest_trading_snapshot(app_module, db, tmp_path, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.models.snapshot import StockSnapshot
+    from app.models.stock_analysis import Recommendation
+    from app.repositories import position_repo
+    from app.services import tracker_context
+
+    _reset_bridge_tables(db)
+
+    run = AnalysisRun(
+        id=9005,
+        run_date=date(2026, 6, 14),
+        market_snapshot_date=date(2026, 6, 12),
+        status="completed",
+        trigger="weekend-test",
+    )
+    positions_file = tmp_path / "positions.json"
+    positions_file.write_text(json.dumps({
+        "open": [],
+        "watchlist": [{
+            "id": "watch_603986_weekend",
+            "code": "603986",
+            "name": "兆易创新",
+            "ref_price": 500.0,
+            "reason": "周末新闻强化存储主线",
+            "trigger_condition": "放量突破",
+            "recommend_date": str(run.run_date),
+            "run_id": run.id,
+            "status": "watching",
+        }],
+        "pending_sells": [],
+        "closed": [],
+        "history_stats": {},
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
+
+    db.add(run)
+    db.add(StockSnapshot(date=date(2026, 6, 12), code="603986", name="兆易创新", price=514.18, change_pct=2.3))
+    db.add(Recommendation(
+        run_id=run.id,
+        rec_type="buy",
+        code="603986",
+        name="兆易创新",
+        rec_json=json.dumps({
+            "code": "603986",
+            "name": "兆易创新",
+            "reason": "周末新闻强化存储主线",
+            "trigger_condition": "放量突破",
+        }, ensure_ascii=False),
+    ))
+    db.commit()
+
+    text = tracker_context.build_tracker_today_context(db, live_holdings=[], run_id=run.id)
+
+    assert "兆易创新(603986)" in text
+    assert "可执行当前价514.18" in text
 
 
 def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_path, monkeypatch):
@@ -140,7 +198,7 @@ def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_
 
     _reset_bridge_tables(db)
 
-    run = AnalysisRun(id=9002, run_date=date.today(), status="completed", trigger="test")
+    run = AnalysisRun(id=9002, run_date=date(2026, 6, 12), status="completed", trigger="test")
     positions_file = tmp_path / "positions.json"
     positions_file.write_text(json.dumps({
         "open": [],
@@ -229,7 +287,7 @@ def test_build_advice_prompt_adds_executable_news_trade_candidates(app_module, d
 
     _reset_bridge_tables(db)
 
-    run = AnalysisRun(id=9003, run_date=date.today(), status="completed", trigger="test")
+    run = AnalysisRun(id=9003, run_date=date(2026, 6, 12), status="completed", trigger="test")
     acc = LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=90000)
     db.add_all([run, acc])
     db.add_all([
@@ -269,6 +327,50 @@ def test_build_advice_prompt_adds_executable_news_trade_candidates(app_module, d
     assert "澜起科技(688008)：可执行当前价265.50" in prompt
     assert "凤形股份(002760)" not in prompt
     assert "这不等于全局行情数据缺失" not in prompt
+
+
+def test_weekend_run_uses_latest_trading_day_snapshot_for_prices(app_module, db, monkeypatch):
+    from app.api import live_trading
+    from app.models.analysis import AnalysisRun, AnalyzedNews
+    from app.models.live_trading import LiveAccount
+    from app.models.snapshot import StockSnapshot
+
+    _reset_bridge_tables(db)
+
+    run = AnalysisRun(
+        id=9004,
+        run_date=date(2026, 6, 14),
+        market_snapshot_date=date(2026, 6, 12),
+        status="completed",
+        trigger="weekend-test",
+    )
+    acc = LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=90000)
+    db.add_all([run, acc])
+    db.add(StockSnapshot(
+        date=date(2026, 6, 12),
+        code="603986",
+        name="兆易创新",
+        price=514.18,
+        change_pct=2.3,
+    ))
+    db.add(AnalyzedNews(
+        run_id=run.id,
+        title="存储芯片景气改善",
+        score=9.1,
+        sector="AI/科技",
+        sentiment="利好",
+        brief="存储链利好",
+        operation="关注A股存储龙头兆易创新",
+    ))
+    db.commit()
+
+    prices = live_trading._snapshot_prices_for_run(db, run, ["603986"])
+    payload = live_trading._account_payload(db, acc)
+    prompt, ctx = live_trading._build_advice_prompt(db, acc, payload, run_id=run.id)
+
+    assert prices["603986"] == 514.18
+    assert ctx["run_id"] == run.id
+    assert "兆易创新(603986)：可执行当前价514.18" in prompt
 
 
 def test_build_advice_prompt_honors_explicit_run_id(app_module, db, tmp_path, monkeypatch):

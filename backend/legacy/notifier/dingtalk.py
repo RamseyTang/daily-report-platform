@@ -43,6 +43,13 @@ def _f(v, default: float = 0.0) -> float:
         m = _re.search(r"-?\d+(\.\d+)?", str(v or ""))
         return float(m.group()) if m else default
 
+
+def _clip(v: Any, limit: int = 140) -> str:
+    text = str(v or "").strip().replace("\n", " ")
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)] + "…"
+
 logger = logging.getLogger(__name__)
 
 
@@ -156,7 +163,11 @@ class DingTalkNotifier:
             if (r.get("candidate_status") or "accepted") == "accepted"
         ]
         if recs:
-            msg2 = self._build_recommendations_msg(recs, rec_result, date_str)
+            msg2 = self._build_recommendations_msg(
+                recs, rec_result, date_str,
+                is_td=is_trading_day,
+                next_td=next_trading_day,
+            )
             delivered = self._send_markdown(f"📈 {date_str} 待触发候选", msg2)
             if delivered:
                 sent += delivered
@@ -233,15 +244,18 @@ class DingTalkNotifier:
             target = op.get("target", "") or op.get("sector", "") or op.get("name", "")
             logic = (
                 op.get("logic", "")
+                or op.get("beneficiary_path", "")
+                or op.get("bottleneck_type", "")
                 or op.get("market_direction", "")
                 or op.get("reason", "")
                 or op.get("content", "")
-                or op.get("operation", "")
+                or "—"
             )
             suggestion = (
                 op.get("suggestion", "")
                 or op.get("advice", "")
                 or op.get("operation", "")
+                or "—"
             )
             lines.append(
                 f"| {emoji} {direction} "
@@ -253,10 +267,23 @@ class DingTalkNotifier:
         return "\n".join(lines)
 
     def _build_recommendations_msg(
-        self, recs: List[Dict], rec_result: Dict, date_str: str
+        self,
+        recs: List[Dict],
+        rec_result: Dict,
+        date_str: str,
+        is_td: bool = True,
+        next_td: str = "",
     ) -> str:
         lines = [f"## 📈 今日待触发买入候选 | {date_str}\n"]
-        lines.append(f"共筛出 **{len(recs)}** 只候选，以下标的不会立即买入，需满足触发条件后才转入持仓/实盘模拟：\n")
+        if is_td:
+            lines.append("> 🟢 今日交易日：以下标的仍不会立即买入，盘中满足触发条件后才转入持仓/实盘模拟。\n")
+        else:
+            next_info = f"下一交易日 **{next_td}** " if next_td else "下一交易日 "
+            lines.append(
+                f"> 🔴 今日非交易日：候选只进入待触发池，**不会成交**；"
+                f"{next_info}开盘后继续盘中监控。\n"
+            )
+        lines.append(f"共筛出 **{len(recs)}** 只候选，以下标的需满足触发条件后才转入持仓/实盘模拟：\n")
 
         for i, rec in enumerate(recs, 1):
             code   = rec.get("code", "")
@@ -269,6 +296,14 @@ class DingTalkNotifier:
             reason = rec.get("reason", "")
             cat    = rec.get("catalyst", "")
             risk   = rec.get("risk", "")
+            trigger = rec.get("trigger_condition", "")
+            invalidate = rec.get("invalidate_condition", "")
+            rule = rec.get("trigger_rule") if isinstance(rec.get("trigger_rule"), dict) else {}
+            thesis = rec.get("serenity_thesis") if isinstance(rec.get("serenity_thesis"), dict) else {}
+            evidence = thesis.get("evidence_level") or rec.get("evidence_level", "")
+            bottleneck = thesis.get("bottleneck_type") or rec.get("bottleneck_type", "")
+            beneficiary = thesis.get("beneficiary_path") or rec.get("beneficiary_path", "")
+            counter = thesis.get("counter_evidence") or rec.get("counter_evidence", "")
 
             upside   = f"+{(target-price)/price*100:.1f}%" if price else "N/A"
             downside = f"-{(price-stop)/price*100:.1f}%" if price else "N/A"
@@ -281,11 +316,39 @@ class DingTalkNotifier:
                          f"**目标：** {target:.2f}（{upside}）  "
                          f"**止损：** {stop:.2f}（{downside}）")
             lines.append(f"- {pos_emoji} **仓位：** {pos}  **周期：** {hold}")
-            lines.append(f"- 📝 **推荐逻辑：** {reason}")
+            lines.append(f"- 🧭 **触发计划：** {_clip(trigger) or '等待盘中确认'}")
+            if rule:
+                rule_bits = []
+                if rule.get("trigger_type"):
+                    rule_bits.append(f"类型={rule.get('trigger_type')}")
+                if rule.get("breakout_price"):
+                    rule_bits.append(f"突破={_f(rule.get('breakout_price')):.2f}")
+                if rule.get("price_min") or rule.get("price_max"):
+                    rule_bits.append(
+                        f"回踩={_f(rule.get('price_min')):.2f}-{_f(rule.get('price_max')):.2f}"
+                    )
+                if rule.get("min_volume_ratio"):
+                    rule_bits.append(f"量比≥{rule.get('min_volume_ratio')}")
+                if rule.get("confirm_condition"):
+                    rule_bits.append(f"确认={_clip(rule.get('confirm_condition'), 60)}")
+                if rule_bits:
+                    lines.append(f"- 🔎 **机器规则：** {'；'.join(rule_bits)}")
+            if invalidate:
+                lines.append(f"- 🛑 **失效条件：** {_clip(invalidate)}")
+            if evidence or bottleneck:
+                lines.append(
+                    f"- 🧪 **证据/卡点：** "
+                    f"{evidence or '未标注'} / {bottleneck or '未标注'}"
+                )
+            if beneficiary:
+                lines.append(f"- 🔗 **A股映射：** {_clip(beneficiary)}")
+            if counter:
+                lines.append(f"- ❌ **反证：** {_clip(counter)}")
+            lines.append(f"- 📝 **推荐逻辑：** {_clip(reason, 180)}")
             if cat:
-                lines.append(f"- ⚡ **催化剂：** {cat}")
+                lines.append(f"- ⚡ **催化剂：** {_clip(cat)}")
             if risk:
-                lines.append(f"- ⚠️ **风险：** {risk}")
+                lines.append(f"- ⚠️ **风险：** {_clip(risk)}")
             lines.append("")
 
         return "\n".join(lines)

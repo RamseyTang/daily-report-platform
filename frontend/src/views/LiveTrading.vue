@@ -211,7 +211,14 @@
                   </el-tag>
                 </template>
               </el-table-column>
-              <el-table-column prop="last_checked_at" label="最近检查" width="170" />
+              <el-table-column label="最近检查" width="190">
+                <template #default="{ row }">
+                  <div>{{ row.last_checked_at || '-' }}</div>
+                  <div v-if="row.monitor_note" style="font-size:11px;color:#e6a23c;margin-top:2px">
+                    {{ row.monitor_note }}
+                  </div>
+                </template>
+              </el-table-column>
               <el-table-column prop="trigger_reason" label="触发/归档原因" min-width="180" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.lifecycle_reason || row.trigger_reason || row.archive_reason || '-' }}</template>
               </el-table-column>

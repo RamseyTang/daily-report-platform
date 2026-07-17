@@ -141,6 +141,8 @@ def _fetch_industry_akshare(code: str) -> tuple:
     返回 (sector, error_str)。比同花顺/新浪的 HTML 解析快得多、更稳。"""
     if not code:
         return "", "空代码"
+    if str(os.getenv("INDUSTRY_AKSHARE_ENABLED", "")).strip().lower() not in {"1", "true", "yes", "on"}:
+        return "", "akshare 行业源未启用"
     try:
         init_legacy_path()
         import akshare as ak

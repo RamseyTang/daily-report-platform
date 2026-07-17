@@ -15,8 +15,8 @@ buy 推荐进入待触发池时先记录为 pending，只有匹配到真实建�
 from sqlalchemy import (
     Column, Integer, String, Float, Date, DateTime, Boolean, Text,
 )
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class RecommendationOutcome(Base):
@@ -31,6 +31,9 @@ class RecommendationOutcome(Base):
     name     = Column(String(50))
     rec_type = Column(String(20), index=True)         # buy / sell / hold / reduce
     rec_date = Column(Date, index=True)               # 推荐当日
+    market_data_date = Column(Date)
+    effective_date = Column(Date)
+    evaluation_price_source = Column(String(50))
 
     # ── 推荐时的关键参数（冻结快照，便于将来归因）──
     entry_price  = Column(Float)
@@ -55,6 +58,19 @@ class RecommendationOutcome(Base):
     model_name      = Column(String(80))
     high_threshold  = Column(Float)
     mid_threshold   = Column(Float)
+    strategy_version = Column(String(120), index=True)
+
+    # ── 市场基准与超额收益（与 pnl 窗口一一对应）──
+    benchmark_name = Column(String(30))
+    benchmark_quality = Column(String(30))  # verified / partial / anomalous / missing
+    benchmark_1d = Column(Float, nullable=True)
+    benchmark_3d = Column(Float, nullable=True)
+    benchmark_5d = Column(Float, nullable=True)
+    benchmark_10d = Column(Float, nullable=True)
+    excess_1d = Column(Float, nullable=True)
+    excess_3d = Column(Float, nullable=True)
+    excess_5d = Column(Float, nullable=True)
+    excess_10d = Column(Float, nullable=True)
 
     # ── 信号源关键词（粗粒度归因，e.g. "光伏/业绩超预期"）──
     source_keywords = Column(String(200))
@@ -77,8 +93,9 @@ class RecommendationOutcome(Base):
     # ── 最大回撤 / 最大涨幅（10日窗口内的 high/low 包络）──
     max_gain_pct = Column(Float, nullable=True)
     max_loss_pct = Column(Float, nullable=True)
+    envelope_source = Column(String(30), default="snapshot_close")
 
     # ── 元数据 ──
     last_calc_at = Column(DateTime)                   # 最近一次回填时间
     note         = Column(Text)                       # 异常说明（如 entry_price=0、缺快照等）
-    created_at   = Column(DateTime, server_default=func.now())
+    created_at   = Column(DateTime, default=local_now)

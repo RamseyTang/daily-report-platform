@@ -3,8 +3,8 @@
 import json
 from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, Text, ForeignKey
 from sqlalchemy.types import TypeEngine  # noqa: F401
-from sqlalchemy.sql import func
 from app.database import Base
+from app.utils.time_utils import local_now
 
 
 class AnalysisRun(Base):
@@ -12,6 +12,9 @@ class AnalysisRun(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     run_date = Column(Date, nullable=False)
+    # 行情/指数实际落库日期。非交易日运行时，run_date 是触发日，
+    # market_snapshot_date 是最近交易日，避免后续各模块各自推断。
+    market_snapshot_date = Column(Date)
     status = Column(String(20), default="pending")
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
@@ -21,6 +24,7 @@ class AnalysisRun(Base):
     pdf_path = Column(String(500))
     error_msg = Column(Text)
     trigger = Column(String(20), default="manual")
+    strategy_version = Column(String(80))
 
 
 class AnalyzedNews(Base):
@@ -35,6 +39,10 @@ class AnalyzedNews(Base):
     title = Column(Text, nullable=False)
     content = Column(Text)
     source = Column(String(50))
+    source_type = Column(String(40))
+    trust_level = Column(String(20))
+    merged_sources = Column(Text)  # JSON list，保留跨渠道交叉验证证据
+    source_count = Column(Integer, default=1)
     pub_time = Column(DateTime)
     url = Column(Text)
     score = Column(Float, index=True)
@@ -49,7 +57,7 @@ class AnalyzedNews(Base):
     core_logic = Column(Text)
     operation = Column(Text)
     risk = Column(Text)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, default=local_now)
 
 
 class AISummary(Base):
@@ -60,7 +68,7 @@ class AISummary(Base):
     summary_json = Column(Text)  # JSON string
     risks_json = Column(Text)
     operations_json = Column(Text)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, default=local_now)
 
     def get_summary(self):
         return json.loads(self.summary_json) if self.summary_json else []

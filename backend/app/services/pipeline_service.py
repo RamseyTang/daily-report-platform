@@ -12,15 +12,18 @@ import json
 import logging
 import os
 import pickle
+import re
 import time
 from copy import deepcopy
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.utils.legacy_bridge import init_legacy_path, patch_legacy_config
 from app.utils.log_handler import set_current_run_id
+from app.utils.time_utils import local_now, local_now_iso, local_today
+from app.utils.trading_dates import latest_trading_day_on_or_before, market_snapshot_date_for_run
 from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.position import Position
@@ -54,12 +57,17 @@ from app.services.pipeline.industry import (
     _lookup_sector, _is_suspicious_sector,
 )
 from app.services.trigger_monitor import upsert_live_trigger_candidate, _mark_outcome_archived
+from app.services.market_data import snapshot_price_info_map
+from app.services.data_health import classify_candidate_data_health
+from app.services.operational_health import record_operational_health
 
 logger = logging.getLogger(__name__)
 
 _NEWS_STAGE_DEPENDENT_KEYS = (
     "raw_news",
     "raw_news_collected_at",
+    "raw_news_window_start",
+    "raw_news_window_end",
     "analyzed_news",
     "summary",
     "risks",
@@ -69,6 +77,206 @@ _NEWS_STAGE_DEPENDENT_KEYS = (
     "review_input_positions",
     "phase_a_done",
 )
+
+
+def _news_collection_window(db: Session, run: AnalysisRun, now: datetime = None) -> tuple[datetime, datetime]:
+    """Return the incremental news window for a new pipeline run."""
+    window_end = now or local_now()
+    previous_started_at = (
+        db.query(AnalysisRun.started_at)
+          .filter(AnalysisRun.id != run.id, AnalysisRun.started_at.isnot(None))
+          .order_by(desc(AnalysisRun.started_at))
+          .limit(1)
+          .scalar()
+    )
+    if previous_started_at:
+        window_start = previous_started_at - timedelta(minutes=30)
+    else:
+        window_start = window_end - timedelta(hours=72)
+    return max(window_start, window_end - timedelta(days=7)), window_end
+
+
+def _set_run_market_snapshot_date(run: AnalysisRun, market_date: date | None) -> bool:
+    """Persist the market date used by this run; return whether it changed."""
+    if not run or not market_date:
+        return False
+    if getattr(run, "market_snapshot_date", None) == market_date:
+        return False
+    run.market_snapshot_date = market_date
+    return True
+
+
+def _ensure_snapshot_persisted(db: Session, snapshot: dict, target_date: date | None) -> None:
+    """Stage cache hits must still have a complete DB copy for Phase C/outcome review."""
+    if not snapshot or not target_date:
+        return
+    codes = [str(code or "").strip() for code in snapshot.keys() if str(code or "").strip()]
+    if not codes:
+        return
+    existing_codes = {
+        code for (code,) in (
+            db.query(StockSnapshot.code)
+          .filter(StockSnapshot.date == target_date)
+              .filter(StockSnapshot.code.in_(codes))
+              .all()
+        )
+    }
+    missing_snapshot = {
+        code: data for code, data in snapshot.items()
+        if str(code or "").strip() not in existing_codes
+    }
+    if not missing_snapshot:
+        return
+    _save_snapshots(db, missing_snapshot, target_date=target_date)
+    logger.info(
+        f"[B2/8] 缓存快照已补写到数据库：date={target_date} "
+        f"missing_rows={len(missing_snapshot)} total_snapshot={len(snapshot)}"
+    )
+
+
+def _ensure_indices_persisted(db: Session, market_data: dict, target_date: date | None) -> None:
+    """Stage cache hits must still have DB indices for dashboard/Phase C context."""
+    if not market_data or not target_date:
+        return
+    raw = (market_data or {}).get("indices", {}) or {}
+    if not raw:
+        return
+    expected_names = set(raw.keys()) if isinstance(raw, dict) else {
+        str(item.get("name") or "").strip()
+        for item in raw if isinstance(item, dict) and str(item.get("name") or "").strip()
+    }
+    existing_names = {
+        name for (name,) in (
+            db.query(DailyIndex.index_name)
+              .filter(DailyIndex.date == target_date)
+              .all()
+        )
+    }
+    if expected_names and expected_names.issubset(existing_names):
+        return
+    _save_indices(db, market_data, target_date=target_date)
+    logger.info(f"[B1/8] 缓存指数已补写到数据库：date={target_date} rows={len(raw)}")
+
+
+def _snapshot_from_db(db: Session, target_date: date | None) -> dict:
+    if not target_date:
+        return {}
+    rows = db.query(StockSnapshot).filter(StockSnapshot.date == target_date).all()
+    return {
+        r.code: {
+            "name": r.name or "",
+            "price": r.price or 0,
+            "change_pct": r.change_pct or 0,
+            "volume": r.volume or 0,
+            "turnover": r.turnover or 0,
+            "mkt_cap": r.mkt_cap or 0,
+            "pe": r.pe or 0,
+            "pb": r.pb or 0,
+            "high_52w": r.high_52w or 0,
+            "low_52w": r.low_52w or 0,
+        }
+        for r in rows if r.code
+    }
+
+
+def _safe_json_list(value) -> list:
+    try:
+        parsed = json.loads(value or "[]")
+        return parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _analysis_from_db(db: Session, run_id: int) -> tuple[list, list, list, list]:
+    news_rows = (
+        db.query(AnalyzedNews)
+          .filter(AnalyzedNews.run_id == run_id)
+          .order_by(AnalyzedNews.id.asc())
+          .all()
+    )
+    analyzed_news = [{
+        "title": n.title or "",
+        "content": n.content or "",
+        "source": n.source or "",
+        "source_type": n.source_type or "",
+        "trust_level": n.trust_level or "",
+        "merged_sources": _safe_json_list(n.merged_sources),
+        "source_count": n.source_count or 1,
+        "pub_time": str(n.pub_time) if n.pub_time else "",
+        "url": n.url or "",
+        "score": n.score or 0,
+        "sector": n.sector or "",
+        "sentiment": n.sentiment or "",
+        "brief": n.brief or "",
+        "market_direction": n.market_direction or "",
+        "market_stance": n.market_stance or "",
+        "facts": n.facts or "",
+        "inference": n.inference or "",
+        "core_logic": n.core_logic or "",
+        "operation": n.operation or "",
+        "risk": n.risk or "",
+    } for n in news_rows]
+
+    summary, risks, operations = [], [], []
+    row = (
+        db.query(AISummary)
+          .filter(AISummary.run_id == run_id)
+          .order_by(desc(AISummary.id))
+          .first()
+    )
+    if row:
+        for attr, fallback in (
+            ("summary_json", summary),
+            ("risks_json", risks),
+            ("operations_json", operations),
+        ):
+            try:
+                parsed = json.loads(getattr(row, attr) or "[]")
+                if attr == "summary_json":
+                    summary = parsed if isinstance(parsed, list) else []
+                elif attr == "risks_json":
+                    risks = parsed if isinstance(parsed, list) else []
+                else:
+                    operations = parsed if isinstance(parsed, list) else []
+            except Exception:
+                if attr == "summary_json":
+                    summary = fallback
+                elif attr == "risks_json":
+                    risks = fallback
+                else:
+                    operations = fallback
+    return analyzed_news, summary, risks, operations
+
+
+def _recommendations_from_db(db: Session, run_id: int) -> tuple[dict, dict]:
+    rec_result = {"buy_recommendations": []}
+    review_result = {
+        "hold_reviews": [],
+        "sell_recommendations": [],
+        "reduce_recommendations": [],
+    }
+    rows = (
+        db.query(Recommendation)
+          .filter(Recommendation.run_id == run_id)
+          .order_by(Recommendation.id.asc())
+          .all()
+    )
+    for row in rows:
+        try:
+            payload = json.loads(row.rec_json or "{}")
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if row.rec_type == "buy":
+            rec_result["buy_recommendations"].append(payload)
+        elif row.rec_type == "hold":
+            review_result["hold_reviews"].append(payload)
+        elif row.rec_type == "sell":
+            review_result["sell_recommendations"].append(payload)
+        elif row.rec_type == "reduce":
+            review_result["reduce_recommendations"].append(payload)
+    return rec_result, review_result
 
 
 def _news_stage_cache_ttl_seconds() -> int:
@@ -94,6 +302,21 @@ def _trigger_rule_from_rec(rec: dict) -> dict:
         out.setdefault("version", 1)
         out.setdefault("source", "ai_fields")
     return out
+
+
+def _evidence_level_from_rec(rec: dict) -> str:
+    if not isinstance(rec, dict):
+        return ""
+    thesis = rec.get("thesis") if isinstance(rec.get("thesis"), dict) else {}
+    serenity = rec.get("serenity_thesis") if isinstance(rec.get("serenity_thesis"), dict) else {}
+    raw = str(
+        rec.get("evidence_level")
+        or thesis.get("evidence_level")
+        or serenity.get("evidence_level")
+        or ""
+    ).upper()
+    match = re.search(r"\bS([123])\b", raw)
+    return f"S{match.group(1)}" if match else ""
 
 
 def _candidate_lifecycle_from_rec(rec: dict) -> tuple[str, str]:
@@ -184,7 +407,7 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
                         row.archive_reason = reason or "综合决策复核归档"
                         row.lifecycle_status = "archived"
                         row.lifecycle_reason = row.archive_reason
-                        row.archived_at = datetime.now()
+                        row.archived_at = local_now()
                         live_candidate_id = row.id
                 _mark_outcome_archived(
                     db,
@@ -213,10 +436,18 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
             "catalyst": review.get("catalyst"),
             "catalyst_eta_days": review.get("catalyst_eta_days"),
             "max_active_days": review.get("max_active_days"),
+            "candidate_valid_days": review.get("candidate_valid_days") or review.get("max_active_days"),
             "target_price": review.get("target_price"),
             "stop_loss": review.get("stop_loss"),
             "position_size": review.get("position_size"),
             "holding_type": review.get("holding_type"),
+            "horizon": review.get("horizon"),
+            "planned_min_trading_days": review.get("planned_min_trading_days"),
+            "planned_max_trading_days": review.get("planned_max_trading_days"),
+            "review_interval_trading_days": review.get("review_interval_trading_days"),
+            "hard_stop_loss": review.get("hard_stop_loss"),
+            "soft_stop_loss": review.get("soft_stop_loss"),
+            "thesis_invalidation": review.get("thesis_invalidation"),
         }
         updated_item = tracker.update_watchlist_item(item_id, **fields)
         if updated_item:
@@ -318,13 +549,21 @@ def run_full_pipeline(
 
     run = db.get(AnalysisRun, run_id)
     run.status = "running"
-    run.started_at = run.started_at or datetime.now()
+    run.started_at = run.started_at or local_now()
     run.error_msg = None
     db.commit()
 
     # 所有阶段写入的"日期字段"统一以 run 的启动日期为准，而非 datetime.now()：
     # 跨 0 点运行时，才不会把昨天发起的分析记成今天的持仓/推荐/报告。
-    _run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
+    _run_date = run.run_date or local_today()
+    _run_date_str = _run_date.strftime("%Y-%m-%d")
+    _market_data_date = latest_trading_day_on_or_before(_run_date)
+    if _set_run_market_snapshot_date(run, _market_data_date):
+        db.commit()
+    if _market_data_date != _run_date:
+        logger.info(
+            f"[calendar] run_date={_run_date} 是非交易日，行情/指数落库日期使用最近交易日 {_market_data_date}"
+        )
     try:
         from app.services.manual_ai_service import get_ai_mode
         pipeline_ai_mode = get_ai_mode(db, "pipeline_main")
@@ -371,15 +610,34 @@ def run_full_pipeline(
 
         if stage_cache.has("raw_news"):
             raw_news = stage_cache.get("raw_news")
+            news_source_health = stage_cache.get("news_source_health", {})
+            if news_source_health:
+                record_operational_health("news_sources", news_source_health, run_id=run.id)
+                _pipeline_state.update(news_source_health=news_source_health)
             _pipeline_state.update(current_step="采集新闻资讯", progress=10)
             logger.info(f"[A1/8] 缓存命中：复用 {len(raw_news)} 条新闻，跳过采集")
         else:
             _pipeline_state.update(current_step="采集新闻资讯", progress=10)
-            logger.info("[A1/8] 采集新闻资讯...")
-            raw_news = NewsCollector().collect()
+            news_window_start, news_window_end = _news_collection_window(db, run)
+            logger.info(
+                "[A1/8] 采集新闻资讯... 增量窗口 %s -> %s",
+                news_window_start.strftime("%Y-%m-%d %H:%M:%S"),
+                news_window_end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            news_collector = NewsCollector()
+            raw_news = news_collector.collect(
+                window_start=news_window_start,
+                window_end=news_window_end,
+            )
+            news_source_health = news_collector.last_health
             logger.info(f"  原始资讯: {len(raw_news)} 条")
             stage_cache.set("raw_news", raw_news)
+            stage_cache.set("news_source_health", news_source_health)
+            record_operational_health("news_sources", news_source_health, run_id=run.id)
+            _pipeline_state.update(news_source_health=news_source_health)
             stage_cache.set("raw_news_collected_at", time.time())
+            stage_cache.set("raw_news_window_start", news_window_start.isoformat(timespec="seconds"))
+            stage_cache.set("raw_news_window_end", news_window_end.isoformat(timespec="seconds"))
 
         # ── Step 4a: AI 评分（不依赖行情数据，只依赖新闻文本） ──
         if stage_cache.has("analyzed_news"):
@@ -402,7 +660,7 @@ def run_full_pipeline(
                         "stage_cache_path": stage_cache.path,
                         "raw_news_count": len(raw_news),
                     },
-                    input_json=build_pipeline_scoring_input(run.id, raw_news),
+                    input_json=build_pipeline_scoring_input(run.id, raw_news, db=db),
                 )
                 message = f"新闻采集完成，等待手动 AI 新闻打分（task#{task.id}）"
                 logger.info(f"[A2/8] {message}")
@@ -455,7 +713,7 @@ def run_full_pipeline(
                 "high_value": len(high_value),
                 "mid_value":  len(mid_value),
                 "total_news": len(analyzed_news),
-                "at": datetime.now().isoformat(timespec="seconds"),
+                    "at": local_now_iso(),
             }, ensure_ascii=False)
             db.commit()
             stage_cache.set("phase_a_done", True)
@@ -478,28 +736,36 @@ def run_full_pipeline(
         if stage_cache.has("market_data") and stage_cache.has("macro_data"):
             market_data = stage_cache.get("market_data")
             macro_data = stage_cache.get("macro_data")
+            record_operational_health("macro", macro_data, run_id=run.id)
+            record_operational_health("market_data", market_data, run_id=run.id)
             _pipeline_state.update(current_step="采集行情与宏观数据", progress=58)
             logger.info("[B1/8] 缓存命中：复用行情与宏观数据")
+            _ensure_indices_persisted(db, market_data, _market_data_date)
         else:
             _pipeline_state.update(current_step="采集行情与宏观数据", progress=55)
             logger.info("[B1/8] 采集行情与宏观数据...")
             market_data = AkshareCollector().collect()
             macro_data = MacroCollector().collect()
-            _save_indices(db, market_data, target_date=run.run_date)
+            _save_indices(db, market_data, target_date=_market_data_date)
             stage_cache.set("market_data", market_data)
             stage_cache.set("macro_data", macro_data)
+            record_operational_health("macro", macro_data, run_id=run.id)
+            record_operational_health("market_data", market_data, run_id=run.id)
+            stage_cache.set("market_data_date", str(_market_data_date))
 
         # ── Step 3: 全量A股快照 ──
         if stage_cache.has("snapshot"):
             snapshot = stage_cache.get("snapshot")
             _pipeline_state.update(current_step="采集全量A股快照", progress=62)
             logger.info(f"[B2/8] 缓存命中：复用 {len(snapshot)} 只股票的快照")
+            _ensure_snapshot_persisted(db, snapshot, _market_data_date)
         else:
             _pipeline_state.update(current_step="采集全量A股快照", progress=60)
             logger.info("[B2/8] 采集全量A股行情快照...")
             snapshot = StockUniverse().get_market_snapshot(use_cache=True)
             logger.info(f"  行情快照: {len(snapshot)} 只")
-            _save_snapshots(db, snapshot, target_date=run.run_date)
+            _save_snapshots(db, snapshot, target_date=_market_data_date)
+            stage_cache.set("market_data_date", str(_market_data_date))
             stage_cache.set("snapshot", snapshot)
 
         # ── Step 4b: 综合报告（summary / risks / operations，依赖行情） ──
@@ -592,7 +858,9 @@ def run_full_pipeline(
             # 复盘学习闭环：把最近 5 天的复盘反思+关注事件喂给 review/buy 两次 AI
             try:
                 from app.services.retrospect_context import build_retrospect_context
-                retrospect_ctx = build_retrospect_context(db, days=5, max_records=3)
+                retrospect_ctx = build_retrospect_context(
+                    db, days=5, max_records=3, as_of_date=_run_date
+                )
                 if retrospect_ctx:
                     logger.info(f"  [学习闭环] 注入最近复盘上下文 {len(retrospect_ctx)} 字符")
             except Exception as e:
@@ -604,14 +872,26 @@ def run_full_pipeline(
             # 结构化因子层：先用本地 DB/snapshot 给候选池和持仓补压缩分数；
             # 持仓数量通常很少，再允许远端补个股资金流/财务质量，避免大批量抓取拖慢 pipeline。
             factor_map = {}
+            candidate_codes = []
+            factor_error = ""
             try:
                 from app.services.factor_service import build_factor_map
                 open_codes = [p.get("code", "") for p in open_positions if p.get("code")]
-                candidate_codes = recommender.select_candidate_codes(snapshot, analyzed_news)
+                watch_codes = [
+                    w.get("code", "")
+                    for w in tracker.get_watchlist()
+                    if w.get("code")
+                ]
+                forced_codes = list(dict.fromkeys(open_codes + watch_codes))
+                candidate_codes = recommender.select_candidate_codes(
+                    snapshot,
+                    analyzed_news,
+                    forced_codes=forced_codes,
+                )
                 factor_codes = list(dict.fromkeys(open_codes + candidate_codes))
                 factor_map = build_factor_map(
                     db, factor_codes, snapshot=snapshot,
-                    target_date=run.run_date or date.today(),
+                    target_date=_market_data_date,
                     allow_remote=False,
                 )
                 remote_codes = []
@@ -627,12 +907,46 @@ def run_full_pipeline(
                 if remote_codes:
                     factor_map.update(build_factor_map(
                         db, remote_codes, snapshot=snapshot,
-                        target_date=run.run_date or date.today(),
+                        target_date=_market_data_date,
                         allow_remote=True,
                     ))
+                # 因子仅对首轮入围池构建；二次排序限定在同一池中，避免最终 prompt
+                # 混入没有因子的另一批股票。
+                candidate_snapshot = {
+                    code: snapshot[code]
+                    for code in candidate_codes
+                    if code in snapshot
+                }
+                candidate_codes = recommender.select_candidate_codes(
+                    candidate_snapshot,
+                    analyzed_news,
+                    factor_map=factor_map,
+                    forced_codes=forced_codes,
+                )
                 logger.info(f"  [因子层] 已构建 {len(factor_map)} 只股票的结构化因子")
             except Exception as e:
+                factor_error = f"{type(e).__name__}: {e}"
                 logger.warning(f"  [因子层] 构建失败（降级为无因子，不影响主流程）: {e}")
+            candidate_data_health = classify_candidate_data_health({
+                "selected_count": len(candidate_codes),
+                "industry_covered": sum(
+                    1 for code in candidate_codes if (snapshot.get(code) or {}).get("industry")
+                ),
+                "valuation_covered": sum(
+                    1 for code in candidate_codes
+                    if float((snapshot.get(code) or {}).get("pe") or 0) != 0
+                    and float((snapshot.get(code) or {}).get("pb") or 0) != 0
+                ),
+                "factor_covered": sum(1 for code in candidate_codes if factor_map.get(code)),
+                "factor_full": sum(
+                    1 for code in candidate_codes
+                    if (factor_map.get(code) or {}).get("data_quality") == "full"
+                ),
+            }, error=factor_error)
+            stage_cache.set("candidate_data_health", candidate_data_health)
+            record_operational_health("candidate_factors", candidate_data_health, run_id=run.id)
+            _pipeline_state.update(candidate_data_health=candidate_data_health)
+            logger.info(f"  [候选数据覆盖] {candidate_data_health}")
             review_result = {}
             if open_positions:
                 review_result = recommender.review_positions(
@@ -675,13 +989,32 @@ def run_full_pipeline(
                         urgency=sell.get("urgency", "high"),
                         is_reduce=False,
                         trigger_condition=sell.get("trigger_condition", ""),
+                        execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+                        exit_reason_category=sell.get("exit_reason_category", ""),
                     )
 
                 # ── 减仓建议：统一进待卖区（is_reduce=True），由盘中分钟监控触发执行 ──
-                reduce_list = list(review_result.get("reduce_recommendations", []))
+                sell_codes = {
+                    str(r.get("code") or "").strip()
+                    for r in review_result.get("sell_recommendations", [])
+                    if isinstance(r, dict)
+                }
+                reduce_list = [
+                    r for r in review_result.get("reduce_recommendations", [])
+                    if isinstance(r, dict) and str(r.get("code") or "").strip() not in sell_codes
+                ]
+                explicit_reduce_codes = {
+                    str(r.get("code") or "").strip() for r in reduce_list
+                }
                 # hold_reviews 里 action 含"减仓"的也算减仓信号
                 for r in review_result.get("hold_reviews", []):
-                    if "减仓" in str(r.get("action", "")):
+                    code = str(r.get("code") or "").strip() if isinstance(r, dict) else ""
+                    if (
+                        isinstance(r, dict)
+                        and "减仓" in str(r.get("action", ""))
+                        and code not in sell_codes
+                        and code not in explicit_reduce_codes
+                    ):
                         reduce_list.append(r)
                 for rec in reduce_list:
                     code = rec.get("code", "")
@@ -703,6 +1036,8 @@ def run_full_pipeline(
                         is_reduce=True,
                         reduce_to=reduce_to,
                         trigger_condition=rec.get("trigger_condition", ""),
+                        execute_on_next_quote=bool(rec.get("execute_on_next_quote")),
+                        exit_reason_category=rec.get("exit_reason_category", ""),
                     )
 
             _pipeline_state.update(current_step="生成买入推荐", progress=75)
@@ -713,6 +1048,7 @@ def run_full_pipeline(
                 market_data=market_data,
                 retrospect_context=retrospect_ctx,
                 factor_map=factor_map,
+                candidate_codes=candidate_codes,
             )
 
             # ── 价格回填：AI schema 已不再输出 entry_price/exit_price，
@@ -793,10 +1129,14 @@ def run_full_pipeline(
                             invalidate_condition=rec.get("invalidate_condition", ""),
                             catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                             max_active_days=rec.get("max_active_days", 21) or 21,
+                            candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+                            holding_plan=rec,
                             run_id=run.id,
                             trigger_rule=_trigger_rule_from_rec(rec),
                             lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                             lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                            evidence_level=_evidence_level_from_rec(rec),
+                            strategy_version=str(run.strategy_version or ""),
                         )
                         if watch_item:
                             live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -865,10 +1205,14 @@ def run_full_pipeline(
                     invalidate_condition=rec.get("invalidate_condition", ""),
                     catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                     max_active_days=rec.get("max_active_days", 21) or 21,
+                    candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+                    holding_plan=rec,
                     run_id=run.id,
                     trigger_rule=_trigger_rule_from_rec(rec),
                     lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                     lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                    evidence_level=_evidence_level_from_rec(rec),
+                    strategy_version=str(run.strategy_version or ""),
                 )
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -884,12 +1228,12 @@ def run_full_pipeline(
             # 这样 outcome 只对真正进入待触发池的候选保持 pending；被去重/缺价跳过的推荐不参与交易盈亏。
             _save_recommendations(
                 db, run_id, rec_result, review_result,
-                rec_date=run.run_date or date.today(),
+                rec_date=run.run_date or local_today(),
                 snapshot=snapshot,
                 sector_lookup=lambda code, name: _lookup_sector(db, code, name),
             )
 
-            _sync_positions_to_db(db, tracker, review_result=review_result)
+            _sync_positions_to_db(db, tracker, review_result=review_result, sync_date=_run_date)
             stage_cache.set("rec_result", rec_result)
             stage_cache.set("review_result", review_result)
             stage_cache.set("review_input_positions", review_input_positions)
@@ -907,7 +1251,7 @@ def run_full_pipeline(
         # 先标记完成：让后续 Step 7（实盘建议）能在"高价值新闻"查询里
         # 命中本次 run（generate_live_advice 过滤 status==completed 的 run）
         run.status = "completed"
-        run.completed_at = datetime.now()
+        run.completed_at = local_now()
         run.total_news = len(analyzed_news)
         run.high_value_count = len(high_value)
         run.mid_value_count = len(mid_value)
@@ -1021,6 +1365,15 @@ def run_full_pipeline(
             )
         except Exception as e:
             logger.warning(f"  [outcome 回填] 失败（不影响流程）: {e}")
+        try:
+            from app.services import post_exit_review
+            stats = post_exit_review.run_for_today(db)
+            logger.info(
+                f"  [卖后复盘] 扫描 {stats['scanned']} / 更新 {stats['updated']} / "
+                f"10d完成 {stats['done_10d']}"
+            )
+        except Exception as e:
+            logger.warning(f"  [卖后复盘] 失败（不影响流程）: {e}")
 
         # 成功完成 → 清除本次 run 的所有缓存（阶段缓存 + AI 批次缓存）。
         # 注意：manual live advice 分支会在上面提前 return，缓存需留给最终收尾推送。
@@ -1053,11 +1406,11 @@ def run_full_pipeline(
             "done":       e.done,
             "total":      e.total,
             "reason":     e.reason,
-            "at":         datetime.now().isoformat(timespec="seconds"),
+            "at":         local_now_iso(),
         }
         run.status       = "interrupted"
         run.error_msg    = json.dumps(meta, ensure_ascii=False)
-        run.completed_at = datetime.now()
+        run.completed_at = local_now()
         db.commit()
         _pipeline_state.update(
             running=False,
@@ -1073,7 +1426,7 @@ def run_full_pipeline(
         logger.error(f"Pipeline 执行失败: {e}", exc_info=True)
         run.status = "failed"
         run.error_msg = str(e)
-        run.completed_at = datetime.now()
+        run.completed_at = local_now()
         db.commit()
         _pipeline_state.update(running=False, current_step="失败", progress=0)
         set_current_run_id(None)
@@ -1107,10 +1460,31 @@ def apply_manual_pipeline_decision(
     analyzed_news = stage_cache.get("analyzed_news", [])
     market_data = stage_cache.get("market_data", {})
     snapshot = stage_cache.get("snapshot", {})
+
+    today_is_trading = is_trading_day()
+    next_td = next_trading_day()
+    run_date = run.run_date or local_today()
+    run_date_str = run_date.strftime("%Y-%m-%d")
+    market_data_date = (
+        _parse_date(stage_cache.get("market_data_date"))
+        or market_snapshot_date_for_run(run)
+        or latest_trading_day_on_or_before(run_date)
+    )
+    _set_run_market_snapshot_date(run, market_data_date)
+    if not analyzed_news:
+        analyzed_news, _, _, _ = _analysis_from_db(db, run_id)
+        if analyzed_news:
+            logger.warning(f"[manual-ai] stage_cache 缺少 analyzed_news，已从 DB 恢复 {len(analyzed_news)} 条")
+    if not snapshot:
+        snapshot = _snapshot_from_db(db, market_data_date)
+        if snapshot:
+            logger.warning(f"[manual-ai] stage_cache 缺少 snapshot，已从 DB 恢复 {len(snapshot)} 条")
     if not analyzed_news:
         raise ValueError("缺少 analyzed_news，请先完成手动新闻评分")
     if not snapshot:
         raise ValueError("缺少 snapshot，请先让流程跑到行情快照阶段")
+    _ensure_indices_persisted(db, market_data, market_data_date)
+    _ensure_snapshot_persisted(db, snapshot, market_data_date)
 
     summary = payload.get("summary") or []
     risks = payload.get("risks") or []
@@ -1129,10 +1503,6 @@ def apply_manual_pipeline_decision(
         tracker.update_prices(snapshot)
     except Exception as e:
         logger.warning(f"[manual-ai] tracker.update_prices 失败（忽略）: {e}")
-
-    today_is_trading = is_trading_day()
-    next_td = next_trading_day()
-    run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
     open_positions = tracker.get_open_positions()
     review_input_positions = _clone_positions(open_positions)
 
@@ -1166,11 +1536,28 @@ def apply_manual_pipeline_decision(
             urgency=sell.get("urgency", "high"),
             is_reduce=False,
             trigger_condition=sell.get("trigger_condition", ""),
+            execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+            exit_reason_category=sell.get("exit_reason_category", ""),
         )
 
-    reduce_list = list(review_result.get("reduce_recommendations", []) or [])
+    sell_codes = {
+        str(r.get("code") or "").strip()
+        for r in review_result.get("sell_recommendations", []) or []
+        if isinstance(r, dict)
+    }
+    reduce_list = [
+        r for r in review_result.get("reduce_recommendations", []) or []
+        if isinstance(r, dict) and str(r.get("code") or "").strip() not in sell_codes
+    ]
+    explicit_reduce_codes = {str(r.get("code") or "").strip() for r in reduce_list}
     for r in review_result.get("hold_reviews", []) or []:
-        if isinstance(r, dict) and "减仓" in str(r.get("action", "")):
+        code = str(r.get("code") or "").strip() if isinstance(r, dict) else ""
+        if (
+            isinstance(r, dict)
+            and "减仓" in str(r.get("action", ""))
+            and code not in sell_codes
+            and code not in explicit_reduce_codes
+        ):
             reduce_list.append(r)
     for rec in reduce_list:
         if not isinstance(rec, dict):
@@ -1192,6 +1579,8 @@ def apply_manual_pipeline_decision(
             is_reduce=True,
             reduce_to=reduce_to,
             trigger_condition=rec.get("trigger_condition", ""),
+            execute_on_next_quote=bool(rec.get("execute_on_next_quote")),
+            exit_reason_category=rec.get("exit_reason_category", ""),
         )
 
     _backfill_prices_into_rec(rec_result, snapshot)
@@ -1239,6 +1628,21 @@ def apply_manual_pipeline_decision(
         if is_add:
             existing = next((p for p in tracker.get_open_positions() if p.get("code") == code), None)
             if existing:
+                existing_add_watch = next(
+                    (
+                        w for w in tracker.get_watchlist()
+                        if w.get("is_add_position")
+                        and w.get("target_position_id") == existing.get("id")
+                        and int(w.get("run_id") or 0) == run.id
+                    ),
+                    None,
+                )
+                if existing_add_watch:
+                    live_candidate = upsert_live_trigger_candidate(db, existing_add_watch, run_id=run.id)
+                    _mark_buy_candidate(
+                        rec, "accepted", watch_item=existing_add_watch, live_candidate=live_candidate,
+                    )
+                    continue
                 ref_price = _market_price(code, rec.get("entry_price") or existing.get("current_price") or 0)
                 watch_item = tracker.add_to_watchlist(
                     code=code,
@@ -1258,10 +1662,14 @@ def apply_manual_pipeline_decision(
                     invalidate_condition=rec.get("invalidate_condition", ""),
                     catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                     max_active_days=rec.get("max_active_days", 21) or 21,
+                    candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+                    holding_plan=rec,
                     run_id=run.id,
                     trigger_rule=_trigger_rule_from_rec(rec),
                     lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                     lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+                    evidence_level=_evidence_level_from_rec(rec),
+                    strategy_version=str(run.strategy_version or ""),
                 )
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -1281,6 +1689,12 @@ def apply_manual_pipeline_decision(
             None,
         )
         if existing_watch:
+            if int(existing_watch.get("run_id") or 0) == run.id:
+                live_candidate = upsert_live_trigger_candidate(db, existing_watch, run_id=run.id)
+                _mark_buy_candidate(
+                    rec, "accepted", watch_item=existing_watch, live_candidate=live_candidate,
+                )
+                continue
             _mark_buy_candidate(
                 rec,
                 "skipped_duplicate_watchlist",
@@ -1311,10 +1725,14 @@ def apply_manual_pipeline_decision(
             invalidate_condition=rec.get("invalidate_condition", ""),
             catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
             max_active_days=rec.get("max_active_days", 21) or 21,
+            candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
+            holding_plan=rec,
             run_id=run.id,
             trigger_rule=_trigger_rule_from_rec(rec),
             lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
             lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
+            evidence_level=_evidence_level_from_rec(rec),
+            strategy_version=str(run.strategy_version or ""),
         )
         if watch_item:
             live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -1338,12 +1756,12 @@ def apply_manual_pipeline_decision(
     _save_analysis(db, run_id, analyzed_news, summary, risks, operations)
     _save_recommendations(
         db, run_id, rec_result, review_result,
-        rec_date=run.run_date or date.today(),
+        rec_date=run.run_date or local_today(),
         snapshot=snapshot,
         sector_lookup=lambda code, name: _lookup_sector(db, code, name),
         model_name_override=MANUAL_OUTCOME_MODEL_NAME,
     )
-    _sync_positions_to_db(db, tracker, review_result=review_result)
+    _sync_positions_to_db(db, tracker, review_result=review_result, sync_date=run_date)
 
     stage_cache.set("summary", summary)
     stage_cache.set("risks", risks)
@@ -1368,81 +1786,81 @@ def apply_manual_pipeline_decision(
         tracker.get_open_positions(),
     )
 
-    run.status = "completed"
+    from app.services.manual_ai_service import get_ai_mode
+    manual_live_advice = get_ai_mode(db, "live_advice") == "manual"
+    run.status = "manual_waiting" if manual_live_advice else "completed"
     run.total_news = len(analyzed_news)
     run.high_value_count = len(high_value)
     run.mid_value_count = len(mid_value)
     run.pdf_path = None
+    _set_run_market_snapshot_date(run, market_data_date)
     run.error_msg = None
     db.commit()
 
     live_advice = None
-    try:
+    if manual_live_advice:
         from app.services.manual_ai_service import (
             TASK_LIVE_ADVICE,
             build_manual_state_audit,
             create_task,
-            get_ai_mode,
             get_manual_workflow_guardrails,
             get_task_schema,
+            mark_run_manual_waiting,
         )
-        if get_ai_mode(db, "live_advice") == "manual":
-            from app.services.manual_ai_service import mark_run_manual_waiting
-            from app.api.live_trading import ACCOUNT_ID, _account_payload, _build_advice_prompt
-            from app.models.live_trading import LiveAccount
-            acc = db.query(LiveAccount).filter(LiveAccount.id == ACCOUNT_ID).first()
-            if acc:
-                account_payload = _account_payload(db, acc)
-                prompt, ctx = _build_advice_prompt(db, acc, account_payload, run_id=run.id)
-                task = create_task(
-                    db,
-                    TASK_LIVE_ADVICE,
-                    run_id=run.id,
-                    input_ref={"source": "pipeline", "run_id": run.id},
-                    input_json={
-                        "source": "pipeline",
-                        "run_id": run.id,
-                        "prompt": prompt,
-                        "context": ctx,
-                        "account_payload": account_payload,
-                        "workflow_guardrails": get_manual_workflow_guardrails(TASK_LIVE_ADVICE),
-                        "state_audit": build_manual_state_audit(
-                            db,
-                            run.id,
-                            task_type=TASK_LIVE_ADVICE,
-                        ),
-                        "output_schema": get_task_schema(TASK_LIVE_ADVICE),
-                    },
-                )
-                logger.info(f"[manual-ai] 实盘建议 manual 模式，已创建 task#{task.id}")
-                mark_run_manual_waiting(
-                    db,
-                    run,
-                    task,
-                    phase="after_pipeline_decision",
-                    message=f"等待手动 AI 实盘建议（task#{task.id}）",
-                    progress=95,
-                )
-                return {
-                    "run_id": run.id,
-                    "status": "manual_waiting",
-                    "phase": "after_pipeline_decision",
-                    "manual_task_id": task.id,
-                    "manual_task_type": TASK_LIVE_ADVICE,
-                    "total_news": len(analyzed_news),
-                    "high_value": len(high_value),
-                    "mid_value": len(mid_value),
-                    "buy_count": len(rec_result.get("buy_recommendations", []) or []),
-                    "live_advice": None,
-                }
-        else:
-            from app.api.live_trading import generate_live_advice
-            live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)
+        from app.api.live_trading import ACCOUNT_ID, _account_payload, _build_advice_prompt
+        from app.models.live_trading import LiveAccount
+
+        acc = db.query(LiveAccount).filter(LiveAccount.id == ACCOUNT_ID).first()
+        if not acc:
+            raise ValueError("实盘建议为 manual 模式，但实盘账户尚未初始化")
+        account_payload = _account_payload(db, acc)
+        prompt, ctx = _build_advice_prompt(db, acc, account_payload, run_id=run.id)
+        task = create_task(
+            db,
+            TASK_LIVE_ADVICE,
+            run_id=run.id,
+            input_ref={"source": "pipeline", "run_id": run.id},
+            input_json={
+                "source": "pipeline",
+                "run_id": run.id,
+                "prompt": prompt,
+                "context": ctx,
+                "account_payload": account_payload,
+                "workflow_guardrails": get_manual_workflow_guardrails(TASK_LIVE_ADVICE),
+                "state_audit": build_manual_state_audit(db, run.id, task_type=TASK_LIVE_ADVICE),
+                "output_schema": get_task_schema(TASK_LIVE_ADVICE),
+            },
+        )
+        logger.info(f"[manual-ai] 实盘建议 manual 模式，已创建 task#{task.id}")
+        mark_run_manual_waiting(
+            db,
+            run,
+            task,
+            phase="after_pipeline_decision",
+            message=f"等待手动 AI 实盘建议（task#{task.id}）",
+            progress=95,
+        )
+        return {
+            "run_id": run.id,
+            "status": "manual_waiting",
+            "phase": "after_pipeline_decision",
+            "manual_task_id": task.id,
+            "manual_task_type": TASK_LIVE_ADVICE,
+            "total_news": len(analyzed_news),
+            "high_value": len(high_value),
+            "mid_value": len(mid_value),
+            "buy_count": len(rec_result.get("buy_recommendations", []) or []),
+            "live_advice": None,
+        }
+
+    try:
+        from app.api.live_trading import generate_live_advice
+        live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)
     except Exception as e:
-        logger.warning(f"[manual-ai] 实盘建议生成/建任务失败（不影响流程完成）: {e}")
+        logger.warning(f"[manual-ai] API 实盘建议生成失败（不影响主流程完成）: {e}")
 
     run.status = "completed"
-    run.completed_at = datetime.now()
+    run.completed_at = local_now()
     run.error_msg = None
     db.commit()
 
@@ -1472,6 +1890,11 @@ def apply_manual_pipeline_decision(
         outcome_backfill.run_for_today(db)
     except Exception as e:
         logger.warning(f"[manual-ai] outcome 回填失败（不影响流程）: {e}")
+    try:
+        from app.services import post_exit_review
+        post_exit_review.run_for_today(db)
+    except Exception as e:
+        logger.warning(f"[manual-ai] 卖后复盘回填失败（不影响流程）: {e}")
 
     try:
         stage_cache.clear()
@@ -1522,12 +1945,38 @@ def finalize_manual_pipeline_after_live_advice(
 
     stage_cache = StageCache(_stage_cache_path(run_id))
     analyzed_news = stage_cache.get("analyzed_news", [])
+    market_data = stage_cache.get("market_data", {})
     summary = stage_cache.get("summary", [])
     operations = stage_cache.get("operations", [])
     rec_result = stage_cache.get("rec_result", {})
     review_result = stage_cache.get("review_result", {})
     review_input_positions = stage_cache.get("review_input_positions", [])
     snapshot = stage_cache.get("snapshot", {})
+    run_date = run.run_date or local_today()
+    run_date_str = run_date.strftime("%Y-%m-%d")
+    market_data_date = (
+        _parse_date(stage_cache.get("market_data_date"))
+        or market_snapshot_date_for_run(run)
+        or latest_trading_day_on_or_before(run_date)
+    )
+
+    if not analyzed_news or not summary or not operations:
+        db_news, db_summary, db_risks, db_operations = _analysis_from_db(db, run_id)
+        if not analyzed_news and db_news:
+            analyzed_news = db_news
+            logger.warning(f"[manual-ai] 收尾 stage_cache 缺少 analyzed_news，已从 DB 恢复 {len(analyzed_news)} 条")
+        if not summary and db_summary:
+            summary = db_summary
+        if not operations and db_operations:
+            operations = db_operations
+    if not rec_result and not review_result:
+        rec_result, review_result = _recommendations_from_db(db, run_id)
+        if rec_result.get("buy_recommendations") or any(review_result.values()):
+            logger.warning("[manual-ai] 收尾 stage_cache 缺少推荐结果，已从 DB 恢复")
+    if not snapshot:
+        snapshot = _snapshot_from_db(db, market_data_date)
+        if snapshot:
+            logger.warning(f"[manual-ai] 收尾 stage_cache 缺少 snapshot，已从 DB 恢复 {len(snapshot)} 条")
 
     high_th = 8.0
     mid_th = 6.5
@@ -1547,19 +1996,23 @@ def finalize_manual_pipeline_after_live_advice(
             tracker.update_prices(snapshot)
     except Exception as e:
         logger.warning(f"[manual-ai] 收尾 tracker.update_prices 失败（忽略）: {e}")
+    if not review_input_positions:
+        review_input_positions = _clone_positions(tracker.get_open_positions())
 
     tracking_positions, new_tracking_positions = _build_tracking_context(
         review_input_positions,
         tracker.get_open_positions(),
     )
-    run_date_str = (run.run_date or date.today()).strftime("%Y-%m-%d")
+    _ensure_indices_persisted(db, market_data, market_data_date)
+    _ensure_snapshot_persisted(db, snapshot, market_data_date)
 
     run.status = "completed"
-    run.completed_at = datetime.now()
+    run.completed_at = local_now()
     run.total_news = len(analyzed_news) if analyzed_news else run.total_news
     run.high_value_count = len(high_value) if analyzed_news else run.high_value_count
     run.mid_value_count = len(mid_value) if analyzed_news else run.mid_value_count
     run.pdf_path = None
+    _set_run_market_snapshot_date(run, market_data_date)
     run.error_msg = None
     db.commit()
 
@@ -1589,6 +2042,11 @@ def finalize_manual_pipeline_after_live_advice(
         outcome_backfill.run_for_today(db)
     except Exception as e:
         logger.warning(f"[manual-ai] outcome 回填失败（不影响流程）: {e}")
+    try:
+        from app.services import post_exit_review
+        post_exit_review.run_for_today(db)
+    except Exception as e:
+        logger.warning(f"[manual-ai] 卖后复盘回填失败（不影响流程）: {e}")
 
     try:
         stage_cache.clear()
@@ -1665,7 +2123,13 @@ def _format_position_pct(pct: float) -> str:
     return f"累计{rounded:.1f}%"
 
 
-def _merge_reopened_same_code_positions(db: Session, tracker, open_positions: list) -> int:
+def _merge_reopened_same_code_positions(
+    db: Session,
+    tracker,
+    open_positions: list,
+    *,
+    sync_date: date | None = None,
+) -> int:
     """把同代码历史遗留 open 行并入当前 open 持仓，避免被简单打成 stale。
 
     触发条件：
@@ -1694,7 +2158,8 @@ def _merge_reopened_same_code_positions(db: Session, tracker, open_positions: li
 
     merged = 0
     tracker_dirty = False
-    today_str = date.today().strftime("%Y-%m-%d")
+    business_date = sync_date or local_today()
+    today_str = business_date.strftime("%Y-%m-%d")
     for old_row in db.query(Position).filter(Position.status.in_(["open", "stale"])).all():
         current_json = tracker_open_by_code.get(old_row.code)
         current_db = db_open_by_code.get(old_row.code)
@@ -1763,7 +2228,7 @@ def _merge_reopened_same_code_positions(db: Session, tracker, open_positions: li
         current_db.add_position_notes = json.dumps(current_json.get("add_position_notes", []), ensure_ascii=False)
 
         old_row.status = "merged"
-        old_row.last_updated = date.today()
+        old_row.last_updated = business_date
         old_row.exit_reason = f"merged_into:{current_id}"
         merged += 1
         tracker_dirty = True
@@ -1824,7 +2289,16 @@ def _restore_db_positions_into_tracker(db: Session, tracker) -> int:
             "target_price": float(row.target_price or 0),
             "stop_loss": float(row.stop_loss or 0),
             "position_size": row.position_size or "",
+            "initial_position_pct": float(row.initial_position_pct or 0),
             "holding_type": row.holding_type or "",
+            "horizon": row.horizon or "",
+            "planned_min_trading_days": int(row.planned_min_trading_days or 0),
+            "planned_max_trading_days": int(row.planned_max_trading_days or 0),
+            "review_interval_trading_days": int(row.review_interval_trading_days or 0),
+            "hard_stop_loss": float(row.hard_stop_loss or row.stop_loss or 0),
+            "soft_stop_loss": float(row.soft_stop_loss or 0),
+            "thesis_invalidation": row.thesis_invalidation or "",
+            "max_total_position_pct": float(row.max_total_position_pct or 0),
             "status": "open",
             "current_price": float(row.current_price or row.entry_price or 0),
             "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
@@ -1887,17 +2361,37 @@ def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
             "target_price": float(row.target_price or 0),
             "stop_loss": float(row.stop_loss or 0),
             "position_size": row.position_size or "",
+            "initial_position_pct": float(row.initial_position_pct or 0),
             "holding_type": row.holding_type or "",
+            "horizon": row.horizon or "",
+            "planned_min_trading_days": int(row.planned_min_trading_days or 0),
+            "planned_max_trading_days": int(row.planned_max_trading_days or 0),
+            "review_interval_trading_days": int(row.review_interval_trading_days or 0),
+            "hard_stop_loss": float(row.hard_stop_loss or row.stop_loss or 0),
+            "soft_stop_loss": float(row.soft_stop_loss or 0),
+            "thesis_invalidation": row.thesis_invalidation or "",
+            "max_total_position_pct": float(row.max_total_position_pct or 0),
             "status": "closed",
             "current_price": float(row.current_price or row.exit_price or row.entry_price or 0),
             "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
             "unrealized_pnl": float(row.unrealized_pnl or 0),
             "realized_pnl": float(row.realized_pnl or 0),
+            "simple_exit_pnl": float(row.simple_exit_pnl) if row.simple_exit_pnl is not None else None,
+            "closed_position_weight_pct": float(row.closed_position_weight_pct or 0),
+            "realized_account_contribution_pct": (
+                float(row.realized_account_contribution_pct)
+                if row.realized_account_contribution_pct is not None else None
+            ),
+            "performance_confidence": row.performance_confidence or "",
+            "performance_basis": row.performance_basis or "",
             "days_held": int(row.days_held or 0),
             "last_updated": str(row.last_updated) if row.last_updated else "",
             "exit_price": float(row.exit_price or row.current_price or 0),
             "exit_date": str(row.exit_date) if row.exit_date else "",
             "exit_reason": row.exit_reason or "",
+            "exit_reason_category": row.exit_reason_category or "",
+            "actual_trading_days": int(row.actual_trading_days or row.days_held or 0),
+            "premature_exit": bool(row.premature_exit),
             "add_position_notes": notes,
             "source_watchlist_item_id": row.source_watchlist_item_id or "",
         })
@@ -1915,8 +2409,36 @@ def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
     return restored
 
 
-def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
+def _sync_positions_to_db(
+    db: Session,
+    tracker,
+    review_result: dict = None,
+    *,
+    sync_date: date | None = None,
+):
     """同步 JSON 持仓到数据库，附带板块和仓位调整记录"""
+    business_date = sync_date or local_today()
+
+    def horizon_payload(source: dict) -> dict:
+        return {
+            "horizon": source.get("horizon", ""),
+            "planned_min_trading_days": source.get("planned_min_trading_days"),
+            "planned_max_trading_days": source.get("planned_max_trading_days"),
+            "review_interval_trading_days": source.get("review_interval_trading_days"),
+            "hard_stop_loss": source.get("hard_stop_loss") or source.get("stop_loss"),
+            "soft_stop_loss": source.get("soft_stop_loss"),
+            "thesis_invalidation": source.get("thesis_invalidation", ""),
+            "max_total_position_pct": source.get("max_total_position_pct"),
+        }
+
+    def apply_horizon(row: Position, source: dict, *, closed: bool = False) -> None:
+        for key, value in horizon_payload(source).items():
+            if value not in (None, ""):
+                setattr(row, key, value)
+        if closed:
+            row.exit_reason_category = source.get("exit_reason_category", "")
+            row.actual_trading_days = source.get("actual_trading_days") or source.get("days_held")
+            row.premature_exit = bool(source.get("premature_exit"))
 
     # —— 先做一次全局板块异常检测 ——
     # 若 >50% open 持仓共享同一 sector，说明整批都被老 bug 污染，全部强制重查
@@ -1955,18 +2477,30 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
     # 注：加仓/减仓是否落地由 tracker JSON 决定；
     # 现在买入/卖出/减仓都先进入待触发池，由 trigger_monitor 分钟监控执行。
     # 这里只把 tracker JSON 里的 add_position_notes 同步到 DB。
-    for p in tracker.get_open_positions():
+    tracker_open = tracker.get_open_positions()
+    price_info = snapshot_price_info_map(
+        db, [p.get("code") for p in tracker_open], as_of_date=business_date,
+    )
+    default_price_at = datetime.combine(business_date, datetime.min.time()).replace(hour=15)
+    for p in tracker_open:
+        meta = price_info.get(str(p.get("code") or ""), {})
+        price_at = datetime.fromisoformat(meta["as_of"]) if meta.get("as_of") else default_price_at
+        price_source = meta.get("source") or p.get("current_price_source") or "pipeline_snapshot"
         existing = db.query(Position).filter_by(id=p["id"]).first()
         if existing:
             existing.status = "open"
             existing.current_price = p.get("current_price", 0)
+            existing.current_price_at = price_at
+            existing.current_price_source = price_source
             existing.highest_price = p.get("highest_price", 0)
             existing.unrealized_pnl = p.get("unrealized_pnl", 0)
             existing.days_held = p.get("days_held", 0)
-            existing.last_updated = date.today()
+            existing.last_updated = business_date
             # 同步 position_size（可能被 apply_add/apply_reduce 更新）
             if p.get("position_size"):
                 existing.position_size = p["position_size"]
+            if p.get("initial_position_pct") is not None:
+                existing.initial_position_pct = p.get("initial_position_pct")
             # —— 入场信息回写（tracker JSON = source of truth） ——
             # 修正历史脏数据场景：fix_position_prices 等脚本改了 JSON 的 entry_price /
             # target_price 等，下次 pipeline 必须把修正同步进 DB，否则前端一直读到旧值。
@@ -1990,6 +2524,13 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
                 existing.news_title = p.get("news_title")
             if p.get("source_watchlist_item_id"):
                 existing.source_watchlist_item_id = p.get("source_watchlist_item_id")
+            if p.get("evidence_level"):
+                existing.evidence_level = p.get("evidence_level")
+            if p.get("entry_trigger_type"):
+                existing.entry_trigger_type = p.get("entry_trigger_type")
+            if p.get("strategy_version"):
+                existing.strategy_version = p.get("strategy_version")
+            apply_horizon(existing, p)
             # 同步仓位调整记录
             raw_notes = p.get("add_position_notes")
             try:
@@ -2022,15 +2563,22 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
                 target_price=p.get("target_price", 0),
                 stop_loss=p.get("stop_loss", 0),
                 position_size=p.get("position_size", ""),
+                initial_position_pct=p.get("initial_position_pct"),
                 holding_type=p.get("holding_type", ""),
+                **horizon_payload(p),
                 sector=sector,
                 status="open",
                 current_price=p.get("current_price", 0),
+                current_price_at=price_at,
+                current_price_source=price_source,
                 highest_price=p.get("highest_price", 0),
                 unrealized_pnl=p.get("unrealized_pnl", 0),
                 days_held=p.get("days_held", 0),
-                last_updated=date.today(),
+                last_updated=business_date,
                 source_watchlist_item_id=p.get("source_watchlist_item_id", ""),
+                evidence_level=p.get("evidence_level", ""),
+                entry_trigger_type=p.get("entry_trigger_type", ""),
+                strategy_version=p.get("strategy_version", ""),
             ))
 
     for p in closed_positions:
@@ -2039,9 +2587,22 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
             existing.status = "closed"
             existing.exit_price = p.get("exit_price", 0)
             existing.exit_date = _parse_date(p.get("exit_date"))
-            existing.last_updated = date.today()
+            existing.last_updated = business_date
             existing.exit_reason = p.get("exit_reason", "")
             existing.realized_pnl = p.get("realized_pnl", 0)
+            existing.simple_exit_pnl = p.get("simple_exit_pnl")
+            existing.initial_position_pct = p.get("initial_position_pct")
+            existing.closed_position_weight_pct = p.get("closed_position_weight_pct")
+            existing.realized_account_contribution_pct = p.get("realized_account_contribution_pct")
+            existing.performance_confidence = p.get("performance_confidence")
+            existing.performance_basis = p.get("performance_basis")
+            raw_notes = p.get("add_position_notes")
+            try:
+                notes_list = raw_notes if isinstance(raw_notes, list) else json.loads(raw_notes) if raw_notes else []
+            except Exception:
+                notes_list = []
+            if notes_list:
+                existing.add_position_notes = json.dumps(notes_list, ensure_ascii=False)
             # —— 入场信息回写（同 open 分支：修脏数据要能传导到 DB） ——
             if p.get("entry_price") is not None:
                 existing.entry_price = p.get("entry_price") or existing.entry_price
@@ -2055,6 +2616,13 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
                     pass
             if p.get("source_watchlist_item_id"):
                 existing.source_watchlist_item_id = p.get("source_watchlist_item_id")
+            if p.get("evidence_level"):
+                existing.evidence_level = p.get("evidence_level")
+            if p.get("entry_trigger_type"):
+                existing.entry_trigger_type = p.get("entry_trigger_type")
+            if p.get("strategy_version"):
+                existing.strategy_version = p.get("strategy_version")
+            apply_horizon(existing, p, closed=True)
         else:
             # 当天开当天关、或 CLI 时代累积的 closed 持仓，从未作为 open 入过库
             # 必须补插一条 closed 行，否则平台"股票买卖"页的胜率/总收益会对不上 JSON
@@ -2068,21 +2636,41 @@ def _sync_positions_to_db(db: Session, tracker, review_result: dict = None):
                 target_price=p.get("target_price", 0),
                 stop_loss=p.get("stop_loss", 0),
                 position_size=p.get("position_size", ""),
+                initial_position_pct=p.get("initial_position_pct"),
                 holding_type=p.get("holding_type", ""),
+                **horizon_payload(p),
                 status="closed",
                 current_price=p.get("current_price", 0),
+                current_price_at=default_price_at,
+                current_price_source=p.get("current_price_source") or "pipeline_snapshot",
                 highest_price=p.get("highest_price", 0),
                 unrealized_pnl=p.get("unrealized_pnl", 0),
                 realized_pnl=p.get("realized_pnl", 0),
+                simple_exit_pnl=p.get("simple_exit_pnl"),
+                closed_position_weight_pct=p.get("closed_position_weight_pct"),
+                realized_account_contribution_pct=p.get("realized_account_contribution_pct"),
+                performance_confidence=p.get("performance_confidence"),
+                performance_basis=p.get("performance_basis"),
                 days_held=p.get("days_held", 0),
-                last_updated=_parse_date(p.get("last_updated")) or date.today(),
+                last_updated=_parse_date(p.get("last_updated")) or business_date,
                 exit_price=p.get("exit_price", 0),
                 exit_date=_parse_date(p.get("exit_date")),
                 exit_reason=p.get("exit_reason", ""),
+                exit_reason_category=p.get("exit_reason_category", ""),
+                actual_trading_days=p.get("actual_trading_days") or p.get("days_held", 0),
+                premature_exit=bool(p.get("premature_exit")),
+                add_position_notes=json.dumps(
+                    p.get("add_position_notes") or [], ensure_ascii=False
+                ),
                 source_watchlist_item_id=p.get("source_watchlist_item_id", ""),
+                evidence_level=p.get("evidence_level", ""),
+                entry_trigger_type=p.get("entry_trigger_type", ""),
+                strategy_version=p.get("strategy_version", ""),
             ))
 
-    merged_same_code = _merge_reopened_same_code_positions(db, tracker, open_positions)
+    merged_same_code = _merge_reopened_same_code_positions(
+        db, tracker, open_positions, sync_date=business_date
+    )
     if merged_same_code:
         logger.warning(
             f"[positions-sync] 合并 {merged_same_code} 条同代码历史残留仓位到当前 open"

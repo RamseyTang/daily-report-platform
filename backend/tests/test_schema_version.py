@@ -8,7 +8,9 @@
   - 跑完 init_db 后版本号应该 == SCHEMA_HEAD
 """
 
-from sqlalchemy import text
+import pytest
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 
 def test_schema_version_table_created(app_module):
@@ -170,4 +172,368 @@ def test_v22_holding_horizon_columns_exist(app_module):
         "thesis_invalidation", "max_total_position_pct", "exit_reason_category",
         "actual_trading_days", "premature_exit",
     } <= position_cols
-    assert "candidate_valid_days" in candidate_cols
+    assert {
+        "candidate_valid_days", "is_add_position", "position_semantics_known",
+    } <= candidate_cols
+
+
+def test_v24_migration_disables_only_retired_news_sources(app_module):
+    from app.database import _get_schema_version, _migrate_runtime_columns, _set_schema_version, engine
+
+    retired = (
+        "news.cls_telegraph",
+        "news.sse_announcements",
+        "news.szse_announcements",
+    )
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE system_config SET value = 'true' WHERE key IN (:a, :b, :c)"
+            ), {"a": retired[0], "b": retired[1], "c": retired[2]})
+        _set_schema_version(23)
+        _migrate_runtime_columns()
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT key, value FROM system_config WHERE key IN (:a, :b, :c)"
+            ), {"a": retired[0], "b": retired[1], "c": retired[2]}).fetchall()
+        assert {row[0]: row[1] for row in rows} == {key: "false" for key in retired}
+        from app.database import SCHEMA_HEAD
+        assert _get_schema_version() == SCHEMA_HEAD
+    finally:
+        from app.database import SCHEMA_HEAD
+        _set_schema_version(SCHEMA_HEAD)
+
+
+def test_v25_stock_factor_has_roe_as_of(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    cols = {column["name"] for column in inspect(engine).get_columns("stock_factors")}
+    assert "roe_as_of" in cols
+
+
+def test_v26_outcome_has_independent_live_execution_fields(app_module):
+    from sqlalchemy import inspect
+    from app.database import engine
+
+    cols = {column["name"] for column in inspect(engine).get_columns("recommendation_outcomes")}
+    assert {
+        "live_execution_status",
+        "live_execution_date",
+        "live_execution_price",
+        "live_execution_source",
+    }.issubset(cols)
+
+
+def test_v27_rebuilds_live_execution_from_candidate_and_trade(app_module):
+    from app.database import _migrate_runtime_columns, _set_schema_version, engine, SCHEMA_HEAD
+
+    account_id = 909001
+    candidate_executed = 909001
+    candidate_archived = 909002
+    candidate_orphaned = 909003
+    trade_id = 909001
+    outcome_executed = 909001
+    outcome_archived = 909002
+    outcome_orphaned = 909003
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO live_accounts(id, name, initial_capital, cash_balance) "
+                "VALUES (:id, 'v27-test', 100000, 90000)"
+            ), {"id": account_id})
+            conn.execute(text(
+                "INSERT INTO live_trigger_candidates(id, account_id, code, status, live_trade_id) "
+                "VALUES (:id1, :account, '909001', 'triggered', :trade), "
+                "(:id2, :account, '909002', 'archived', NULL), "
+                "(:id3, :account, '909003', 'triggered', NULL)"
+            ), {
+                "id1": candidate_executed,
+                "id2": candidate_archived,
+                "id3": candidate_orphaned,
+                "account": account_id,
+                "trade": trade_id,
+            })
+            conn.execute(text(
+                "INSERT INTO live_trades("
+                "id, account_id, code, action, price, quantity, amount, source, traded_at"
+                ") VALUES (:id, :account, '909001', 'buy', 12.34, 100, 1234, "
+                "'trigger_monitor', '2026-07-21 10:30:00')"
+            ), {"id": trade_id, "account": account_id})
+            conn.execute(text(
+                "INSERT INTO recommendation_outcomes("
+                "id, code, rec_type, live_candidate_id, live_trade_id, live_execution_status"
+                ") VALUES (:o1, '909001', 'buy', :c1, NULL, 'pending'), "
+                "(:o2, '909002', 'buy', :c2, NULL, 'pending'), "
+                "(:o3, '909003', 'buy', :c3, 909099, 'pending')"
+            ), {
+                "o1": outcome_executed,
+                "o2": outcome_archived,
+                "o3": outcome_orphaned,
+                "c1": candidate_executed,
+                "c2": candidate_archived,
+                "c3": candidate_orphaned,
+            })
+        _set_schema_version(26)
+        _migrate_runtime_columns()
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT id, live_execution_status, live_execution_date, "
+                "live_execution_price, live_execution_source "
+                "FROM recommendation_outcomes WHERE id IN (:o1, :o2, :o3) ORDER BY id"
+            ), {
+                "o1": outcome_executed,
+                "o2": outcome_archived,
+                "o3": outcome_orphaned,
+            }).fetchall()
+        assert rows[0][1:4] == ("executed", "2026-07-21", 12.34)
+        assert rows[1][1] == "skipped"
+        assert rows[1][2] is None
+        assert rows[1][3] is None
+        assert rows[2][1] == "orphaned"
+        assert rows[2][4] == "missing_live_trade"
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(
+                "DELETE FROM recommendation_outcomes WHERE id IN (:o1, :o2, :o3)"
+            ), {
+                "o1": outcome_executed,
+                "o2": outcome_archived,
+                "o3": outcome_orphaned,
+            })
+            conn.execute(text("DELETE FROM live_trades WHERE id = :id"), {"id": trade_id})
+            conn.execute(text(
+                "DELETE FROM live_trigger_candidates WHERE id IN (:c1, :c2, :c3)"
+            ), {
+                "c1": candidate_executed,
+                "c2": candidate_archived,
+                "c3": candidate_orphaned,
+            })
+            conn.execute(text("DELETE FROM live_accounts WHERE id = :id"), {"id": account_id})
+        _set_schema_version(SCHEMA_HEAD)
+
+
+def test_v29_marks_preexisting_candidate_semantics_unknown(app_module, tmp_path, monkeypatch):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v29.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 28)"))
+        conn.execute(text(
+            "CREATE TABLE live_trigger_candidates ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, tracker_item_id TEXT, "
+            "code TEXT NOT NULL, status TEXT, live_trade_id INTEGER, "
+            "is_add_position BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_trigger_candidates(id, account_id, code, status) "
+            "VALUES (1, 1, '000001', 'pending')"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    columns = {column["name"] for column in inspect(isolated_engine).get_columns(
+        "live_trigger_candidates"
+    )}
+    with isolated_engine.connect() as conn:
+        known = conn.execute(text(
+            "SELECT position_semantics_known FROM live_trigger_candidates WHERE id=1"
+        )).scalar_one()
+    assert "position_semantics_known" in columns
+    assert known == 0
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+
+def test_v30_deduplicates_tracker_chain_and_enforces_unique_index(
+    app_module, tmp_path, monkeypatch,
+):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v30.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 29)"))
+        conn.execute(text(
+            "CREATE TABLE live_trigger_candidates ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, tracker_item_id TEXT, "
+            "code TEXT NOT NULL, status TEXT, live_trade_id INTEGER, "
+            "is_add_position BOOLEAN NOT NULL DEFAULT 0, "
+            "position_semantics_known BOOLEAN NOT NULL DEFAULT 1, "
+            "lifecycle_status TEXT, lifecycle_reason TEXT, archive_reason TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE live_trades ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, code TEXT NOT NULL, "
+            "traded_at TEXT, price FLOAT, source TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE recommendation_outcomes ("
+            "id INTEGER PRIMARY KEY, code TEXT, live_candidate_id INTEGER, live_trade_id INTEGER, "
+            "live_execution_status TEXT, live_execution_date DATE, "
+            "live_execution_price FLOAT, live_execution_source TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_trigger_candidates"
+            "(id, account_id, tracker_item_id, code, status, live_trade_id, "
+            " is_add_position, position_semantics_known) VALUES "
+            "(1, 1, 'same-chain', '000001', 'pending', NULL, 0, 1), "
+            "(2, 1, 'same-chain', '000001', 'triggered', 8, 0, 1), "
+            "(3, 1, 'block-chain', '000002', 'pending', NULL, 0, 1), "
+            "(4, 1, 'block-chain', '000002', 'blocked', NULL, 0, 1), "
+            "(5, 1, 'archive-chain', '000003', 'pending', NULL, 0, 1), "
+            "(6, 1, 'archive-chain', '000003', 'archived', NULL, 0, 1), "
+            "(7, 1, 'semantics-chain', '000004', 'pending', NULL, 0, 1), "
+            "(8, 1, 'semantics-chain', '000004', 'pending', NULL, 1, 1), "
+            "(9, 1, 'multi-trade-chain', '000005', 'triggered', 9, 0, 1), "
+            "(10, 1, 'multi-trade-chain', '000005', 'triggered', 10, 0, 1), "
+            "(11, 1, 'valid-over-orphan', '000006', 'triggered', 90, 0, 1), "
+            "(12, 1, 'valid-over-orphan', '000006', 'triggered', 11, 0, 1)"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_trades(id, account_id, code, traded_at, price, source) "
+            "VALUES (8, 1, '000001', '2026-07-21 10:30:00', 12.34, 'trigger_monitor'), "
+            "(9, 1, '000005', '2026-07-21 11:00:00', 9.90, 'trigger_monitor'), "
+            "(10, 1, '000005', '2026-07-21 11:30:00', 10.10, 'trigger_monitor'), "
+            "(11, 1, '000006', '2026-07-21 13:00:00', 6.60, 'trigger_monitor')"
+        ))
+        conn.execute(text(
+            "INSERT INTO recommendation_outcomes"
+            "(id, code, live_candidate_id, live_execution_status) VALUES "
+            "(1, '000001', 1, 'pending'), (2, '000002', 3, 'pending'), "
+            "(3, '000003', 5, 'pending'), (4, '000004', 7, 'pending')"
+        ))
+        conn.execute(text(
+            "INSERT INTO recommendation_outcomes"
+            "(id, code, live_candidate_id, live_trade_id, live_execution_status) VALUES "
+            "(5, '000005', 9, 9, 'executed'), (6, '000005', 10, 10, 'executed'), "
+            "(7, '000006', 11, NULL, 'pending')"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    with isolated_engine.connect() as conn:
+        candidates = conn.execute(text(
+            "SELECT tracker_item_id, id, status, position_semantics_known "
+            "FROM live_trigger_candidates ORDER BY tracker_item_id"
+        )).fetchall()
+        outcomes = conn.execute(text(
+            "SELECT id, live_candidate_id, live_execution_status, live_trade_id, "
+            "live_execution_price FROM recommendation_outcomes ORDER BY id"
+        )).fetchall()
+    assert candidates == [
+        ("archive-chain", 6, "archived", 1),
+        ("block-chain", 4, "blocked", 1),
+        ("multi-trade-chain", 9, "triggered", 1),
+        ("same-chain", 2, "triggered", 1),
+        ("semantics-chain", 7, "blocked", 0),
+        ("valid-over-orphan", 12, "triggered", 1),
+    ]
+    assert outcomes == [
+        (1, 2, "executed", 8, 12.34),
+        (2, 4, "blocked", None, None),
+        (3, 6, "skipped", None, None),
+        (4, 7, "blocked", None, None),
+        (5, 9, "executed", 9, 9.9),
+        (6, 9, "executed", 10, 10.1),
+        (7, 12, "executed", 11, 6.6),
+    ]
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+    with pytest.raises(IntegrityError):
+        with isolated_engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO live_trigger_candidates"
+                "(id, account_id, tracker_item_id, code, status) "
+                "VALUES (20, 1, 'same-chain', '000001', 'pending')"
+            ))
+
+
+def test_v31_repairs_live_trade_links_and_deduplicates_holdings(
+    app_module, tmp_path, monkeypatch,
+):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v31.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 30)"))
+        conn.execute(text(
+            "CREATE TABLE live_holdings ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, code TEXT NOT NULL, "
+            "quantity INTEGER, avg_cost FLOAT, current_price FLOAT, name TEXT, "
+            "current_price_at DATETIME, current_price_source TEXT, last_updated DATETIME)"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_holdings VALUES "
+            "(1, 1, '000001', 100, 10, 10.5, '旧行', NULL, 'old', '2026-07-20 10:00:00'), "
+            "(2, 1, '000001', 200, 13, 12.5, '新行', NULL, 'new', '2026-07-21 10:00:00')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE live_trigger_candidates ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, code TEXT NOT NULL, "
+            "status TEXT, lifecycle_status TEXT, lifecycle_reason TEXT, archive_reason TEXT, "
+            "live_trade_id INTEGER)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE live_trades ("
+            "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, code TEXT NOT NULL, "
+            "traded_at DATETIME, price FLOAT, source TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_trades VALUES "
+            "(1, 1, '999999', '2026-07-21 09:31:00', 9.9, 'manual'), "
+            "(2, 1, '000002', '2026-07-21 10:01:00', 12.2, 'trigger_monitor')"
+        ))
+        conn.execute(text(
+            "INSERT INTO live_trigger_candidates VALUES "
+            "(1, 1, '000001', 'triggered', 'triggered', '', '', 1), "
+            "(2, 1, '000002', 'triggered', 'triggered', '', '', 2)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE recommendation_outcomes ("
+            "id INTEGER PRIMARY KEY, code TEXT, live_candidate_id INTEGER, live_trade_id INTEGER, "
+            "live_execution_status TEXT, live_execution_date DATE, "
+            "live_execution_price FLOAT, live_execution_source TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO recommendation_outcomes VALUES "
+            "(1, '000001', 1, 1, 'executed', NULL, NULL, NULL), "
+            "(2, '000002', 2, NULL, 'pending', NULL, NULL, NULL)"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    with isolated_engine.connect() as conn:
+        holdings = conn.execute(text(
+            "SELECT id, quantity, avg_cost, current_price, name FROM live_holdings"
+        )).fetchall()
+        candidates = conn.execute(text(
+            "SELECT id, status, live_trade_id FROM live_trigger_candidates ORDER BY id"
+        )).fetchall()
+        outcomes = conn.execute(text(
+            "SELECT id, live_trade_id, live_execution_status, live_execution_price "
+            "FROM recommendation_outcomes ORDER BY id"
+        )).fetchall()
+        sequence = conn.execute(text(
+            "SELECT value FROM _schema_version WHERE key='live_trade_seq'"
+        )).scalar_one()
+    assert holdings == [(2, 300, pytest.approx(12.0), 12.5, "新行")]
+    assert candidates == [(1, "archived", None), (2, "triggered", 2)]
+    assert outcomes == [(1, None, "skipped", None), (2, 2, "executed", 12.2)]
+    assert sequence == 2
+    with pytest.raises(IntegrityError):
+        with isolated_engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO live_holdings(id, account_id, code, quantity, avg_cost) "
+                "VALUES (3, 1, '000001', 100, 11)"
+            ))

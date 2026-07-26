@@ -53,6 +53,12 @@ class RecommendationOutcome(Base):
     position_id       = Column(String(50), index=True)
     live_candidate_id = Column(Integer, index=True)
     live_trade_id     = Column(Integer, index=True)
+    # Tracker execution fields above remain the performance source of truth.
+    # Live simulation has an independent audit state and never overwrites them.
+    live_execution_status = Column(String(20), index=True)
+    live_execution_date   = Column(Date, nullable=True)
+    live_execution_price  = Column(Float, nullable=True)
+    live_execution_source = Column(String(50))
 
     # ── 当时的系统配置快照（模型/阈值归因）──
     model_name      = Column(String(80))

@@ -38,6 +38,7 @@ from app.services.pipeline.cache import (
 from app.services.pipeline.parsers import _parse_pub_time, _parse_date
 from app.services.pipeline.state import (
     _pipeline_state, get_pipeline_state, _parse_interrupted_meta,
+    update_pipeline_state_for_run,
 )
 from app.services.pipeline.cleanup import (
     cleanup_today_analysis, clear_date_cache_files,
@@ -56,12 +57,24 @@ from app.services.pipeline.industry import (
     _get_stock_industry, _get_stock_industry_with_reason,
     _lookup_sector, _is_suspicious_sector,
 )
-from app.services.trigger_monitor import upsert_live_trigger_candidate, _mark_outcome_archived
+from app.services.trigger_monitor import (
+    upsert_live_trigger_candidate,
+    _mark_outcome_archived,
+    _mark_outcome_live_status,
+    candidate_automation_issue,
+    CANDIDATE_EXECUTION_FIELDS,
+    _rule_summary,
+    sync_archived_tracker_candidates,
+)
 from app.services.market_data import snapshot_price_info_map
 from app.services.data_health import classify_candidate_data_health
 from app.services.operational_health import record_operational_health
 
 logger = logging.getLogger(__name__)
+
+
+def _strict_bool(value) -> bool:
+    return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 _NEWS_STAGE_DEPENDENT_KEYS = (
     "raw_news",
@@ -296,12 +309,21 @@ def _trigger_rule_from_rec(rec: dict) -> dict:
         "trigger_type", "breakout_price", "price_min", "price_max",
         "pullback_price", "confirm_required", "confirm_condition",
         "volume_condition", "min_volume_ratio", "max_chase_pct",
+        "chase_anchor_price", "all_of", "any_of",
     )
     out = {k: rec.get(k) for k in keys if rec.get(k) not in (None, "", [])}
     if out:
         out.setdefault("version", 1)
         out.setdefault("source", "ai_fields")
     return out
+
+
+def _trigger_condition_from_rec(rec: dict) -> str:
+    rule = _trigger_rule_from_rec(rec)
+    summary = _rule_summary(rule) if rule else ""
+    return str(rec.get("trigger_condition") or "").strip() or (
+        f"结构化执行：{summary}" if summary else ""
+    )
 
 
 def _evidence_level_from_rec(rec: dict) -> str:
@@ -416,6 +438,63 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
                     live_candidate_id=live_candidate_id,
                     reason=reason or "综合决策复核归档",
                 )
+                if LiveTriggerCandidate is not None and live_candidate_id:
+                    _mark_outcome_live_status(
+                        db,
+                        row,
+                        "skipped",
+                        reason or "综合决策复核归档",
+                    )
+            continue
+
+        rule_update = _trigger_rule_from_rec(review)
+        changes_execution = any(
+            key in review and review.get(key) not in (None, "")
+            for key in CANDIDATE_EXECUTION_FIELDS
+        )
+        execution_updates = {
+            key: review[key]
+            for key in CANDIDATE_EXECUTION_FIELDS
+            if key in review and review.get(key) not in (None, "", [], {})
+        }
+        review_issue = ""
+        if changes_execution and not rule_update:
+            review_issue = "候选复核修改了执行条件，但没有提交完整 trigger_rule"
+        elif changes_execution:
+            proposed = dict(item)
+            proposed.update({
+                key: value for key, value in review.items()
+                if value not in (None, "")
+            })
+            proposed["trigger_rule"] = rule_update
+            review_issue = candidate_automation_issue(proposed, rule_update)
+        if review_issue:
+            blocked_reason = f"候选复核未应用：{review_issue}"
+            tracker.update_watchlist_item(
+                item_id,
+                status="blocked",
+                lifecycle_status="blocked",
+                lifecycle_reason=blocked_reason,
+                **execution_updates,
+            )
+            if LiveTriggerCandidate is not None:
+                row = (
+                    db.query(LiveTriggerCandidate)
+                    .filter(
+                        LiveTriggerCandidate.tracker_item_id == item_id,
+                        LiveTriggerCandidate.status.in_(["pending", "blocked"]),
+                    )
+                    .order_by(desc(LiveTriggerCandidate.id))
+                    .first()
+                )
+                if row:
+                    row.status = "blocked"
+                    row.lifecycle_status = "blocked"
+                    row.lifecycle_reason = blocked_reason
+                    row.archive_reason = blocked_reason
+                    _mark_outcome_live_status(db, row, "blocked", blocked_reason)
+            updated += 1
+            logger.warning("[候选池复核] %s(%s) 被阻塞: %s", item.get("name"), code, review_issue)
             continue
 
         if action in ("downgrade", "deprioritize", "lower"):
@@ -427,12 +506,41 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
         else:
             lifecycle_status = "watching"
 
+        if lifecycle_status != "blocked":
+            active_sibling = next((
+                sibling for sibling in watchlist
+                if sibling is not item
+                and str(sibling.get("id") or "") != item_id
+                and sibling.get("status") in ("watching", "price_deviated")
+                and (
+                    (
+                        _strict_bool(item.get("is_add_position"))
+                        and _strict_bool(sibling.get("is_add_position"))
+                        and sibling.get("target_position_id") == item.get("target_position_id")
+                    )
+                    or (
+                        not _strict_bool(item.get("is_add_position"))
+                        and not _strict_bool(sibling.get("is_add_position"))
+                        and str(sibling.get("code") or "") == code
+                    )
+                )
+            ), None)
+            if active_sibling is not None:
+                lifecycle_status = "blocked"
+                reason = (
+                    "候选复核未恢复：同一执行槽位已有活跃候选 "
+                    f"{active_sibling.get('id') or active_sibling.get('code')}"
+                )
+
         fields = {
+            "status": "blocked" if lifecycle_status == "blocked" else "watching",
             "lifecycle_status": lifecycle_status,
             "lifecycle_reason": reason or f"综合决策复核：{action}",
-            "trigger_condition": review.get("trigger_condition"),
-            "invalidate_condition": review.get("invalidate_condition"),
-            "trigger_rule": _trigger_rule_from_rec(review),
+            "trigger_condition": execution_updates.get("trigger_condition") or (
+                f"结构化执行：{_rule_summary(rule_update)}" if rule_update else None
+            ),
+            "invalidate_condition": execution_updates.get("invalidate_condition"),
+            "trigger_rule": rule_update or None,
             "catalyst": review.get("catalyst"),
             "catalyst_eta_days": review.get("catalyst_eta_days"),
             "max_active_days": review.get("max_active_days"),
@@ -449,11 +557,25 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
             "soft_stop_loss": review.get("soft_stop_loss"),
             "thesis_invalidation": review.get("thesis_invalidation"),
         }
+        fields.update({
+            key: value
+            for key, value in execution_updates.items()
+            if key not in {"trigger_condition", "invalidate_condition", "trigger_rule"}
+        })
         updated_item = tracker.update_watchlist_item(item_id, **fields)
         if updated_item:
             updated += 1
             live_candidate = upsert_live_trigger_candidate(db, updated_item, run_id=run_id or updated_item.get("run_id") or 0)
             if live_candidate is not None:
+                if lifecycle_status == "blocked":
+                    live_candidate.status = "blocked"
+                    live_candidate.archive_reason = updated_item.get("lifecycle_reason") or reason
+                    _mark_outcome_live_status(
+                        db,
+                        live_candidate,
+                        "blocked",
+                        live_candidate.archive_reason or "候选复核已阻塞",
+                    )
                 live_candidate.lifecycle_status = updated_item.get("lifecycle_status") or lifecycle_status
                 live_candidate.lifecycle_reason = updated_item.get("lifecycle_reason") or reason
 
@@ -545,7 +667,12 @@ def run_full_pipeline(
     set_current_run_id(run_id)
 
     # 更新运行状态
-    _pipeline_state.update(running=True, run_id=run_id, progress=0)
+    _pipeline_state.update(
+        running=True,
+        run_id=run_id,
+        progress=0,
+        state_recovery_required=False,
+    )
 
     run = db.get(AnalysisRun, run_id)
     run.status = "running"
@@ -869,13 +996,29 @@ def run_full_pipeline(
 
             open_positions = tracker.get_open_positions()
             review_input_positions = _clone_positions(open_positions)
-            # 结构化因子层：先用本地 DB/snapshot 给候选池和持仓补压缩分数；
-            # 持仓数量通常很少，再允许远端补个股资金流/财务质量，避免大批量抓取拖慢 pipeline。
+            # 因子层先本地落库并释放 SQLite，再统一预取候选资金流/财务。
             factor_map = {}
             candidate_codes = []
             factor_error = ""
+            ranking_meta = {
+                "ranking_mode": "unavailable",
+                "remote_complete_count": 0,
+                "remote_expected_count": 0,
+            }
+            enrichment_meta = {
+                "money_flow_complete_count": 0,
+                "money_flow_missing_count": 0,
+                "money_flow_missing_reasons": {},
+                "finance_complete_count": 0,
+                "finance_missing_count": 0,
+                "finance_missing_reasons": {},
+            }
             try:
-                from app.services.factor_service import build_factor_map
+                from app.services.factor_service import (
+                    _enrichment_summary,
+                    build_enriched_factor_map,
+                    ranking_factor_map,
+                )
                 open_codes = [p.get("code", "") for p in open_positions if p.get("code")]
                 watch_codes = [
                     w.get("code", "")
@@ -889,29 +1032,18 @@ def run_full_pipeline(
                     forced_codes=forced_codes,
                 )
                 factor_codes = list(dict.fromkeys(open_codes + candidate_codes))
-                factor_map = build_factor_map(
-                    db, factor_codes, snapshot=snapshot,
+                local_factor_map, factor_map, remote_enrichment_meta = build_enriched_factor_map(
+                    factor_codes,
+                    snapshot=snapshot,
                     target_date=_market_data_date,
-                    allow_remote=False,
                 )
-                remote_codes = []
-                if open_codes and len(open_codes) <= 20:
-                    remote_codes.extend(open_codes)
-                elif open_codes:
-                    logger.info(
-                        f"  [因子层] 持仓 {len(open_codes)} 只，跳过逐股远端补源，仅使用本地历史/快照"
-                    )
-                # 候选池只对排序后的前 25 只补资金流/财务，避免 80 只全量远端抓取拖慢 pipeline。
-                remote_codes.extend(candidate_codes[:25])
-                remote_codes = list(dict.fromkeys([c for c in remote_codes if c]))
-                if remote_codes:
-                    factor_map.update(build_factor_map(
-                        db, remote_codes, snapshot=snapshot,
-                        target_date=_market_data_date,
-                        allow_remote=True,
-                    ))
+                enrichment_meta.update(remote_enrichment_meta or {})
+                ranking_map, ranking_meta = ranking_factor_map(
+                    local_factor_map, factor_map, candidate_codes,
+                )
                 # 因子仅对首轮入围池构建；二次排序限定在同一池中，避免最终 prompt
-                # 混入没有因子的另一批股票。
+                # 混入没有因子的另一批股票。远程补源不全时整批用本地因子排序，
+                # 避免已补到资金/财务的股票与缺失股票发生不公平混排。
                 candidate_snapshot = {
                     code: snapshot[code]
                     for code in candidate_codes
@@ -920,10 +1052,16 @@ def run_full_pipeline(
                 candidate_codes = recommender.select_candidate_codes(
                     candidate_snapshot,
                     analyzed_news,
-                    factor_map=factor_map,
+                    factor_map=ranking_map,
                     forced_codes=forced_codes,
                 )
-                logger.info(f"  [因子层] 已构建 {len(factor_map)} 只股票的结构化因子")
+                # 诊断口径是最终候选池，不把仅用于持仓分析的额外代码计入覆盖率。
+                enrichment_meta.update(_enrichment_summary(factor_map, candidate_codes))
+                logger.info(
+                    "  [因子层] 已构建 %s 只股票的结构化因子，排序=%s（远程完整 %s/%s）",
+                    len(factor_map), ranking_meta["ranking_mode"],
+                    ranking_meta["remote_complete_count"], ranking_meta["remote_expected_count"],
+                )
             except Exception as e:
                 factor_error = f"{type(e).__name__}: {e}"
                 logger.warning(f"  [因子层] 构建失败（降级为无因子，不影响主流程）: {e}")
@@ -942,7 +1080,9 @@ def run_full_pipeline(
                     1 for code in candidate_codes
                     if (factor_map.get(code) or {}).get("data_quality") == "full"
                 ),
-            }, error=factor_error)
+                **enrichment_meta,
+                **ranking_meta,
+            }, error=factor_error, full_enrichment_limit=len(candidate_codes))
             stage_cache.set("candidate_data_health", candidate_data_health)
             record_operational_health("candidate_factors", candidate_data_health, run_id=run.id)
             _pipeline_state.update(candidate_data_health=candidate_data_health)
@@ -989,7 +1129,7 @@ def run_full_pipeline(
                         urgency=sell.get("urgency", "high"),
                         is_reduce=False,
                         trigger_condition=sell.get("trigger_condition", ""),
-                        execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+                        execute_on_next_quote=_strict_bool(sell.get("execute_on_next_quote")),
                         exit_reason_category=sell.get("exit_reason_category", ""),
                     )
 
@@ -1036,7 +1176,7 @@ def run_full_pipeline(
                         is_reduce=True,
                         reduce_to=reduce_to,
                         trigger_condition=rec.get("trigger_condition", ""),
-                        execute_on_next_quote=bool(rec.get("execute_on_next_quote")),
+                        execute_on_next_quote=_strict_bool(rec.get("execute_on_next_quote")),
                         exit_reason_category=rec.get("exit_reason_category", ""),
                     )
 
@@ -1064,6 +1204,7 @@ def run_full_pipeline(
                 # 每天 pipeline 跑一次，幂等。
                 try:
                     archived = tracker.archive_stale_watchlist(_run_date_str)
+                    sync_archived_tracker_candidates(db, tracker.get_watchlist_archive())
                     if archived:
                         logger.info(f"  [待买区归档] {len(archived)} 只超期未触发，已归档")
                 except Exception as e:
@@ -1097,7 +1238,27 @@ def run_full_pipeline(
                 if not code:
                     _mark_buy_candidate(rec, "skipped_no_code", reason="缺少股票代码")
                     continue
-                is_add = rec.get("is_add_position", False)
+                snapshot_ref_price = _snap_price(snapshot, code)
+                if snapshot_ref_price <= 0:
+                    _mark_buy_candidate(
+                        rec, "skipped_missing_snapshot",
+                        reason="当日行情快照缺失，禁止使用 AI/client entry_price",
+                    )
+                    continue
+                admission_rec = dict(rec)
+                admission_rec["ref_price"] = snapshot_ref_price
+                rule_issue = candidate_automation_issue(
+                    admission_rec, _trigger_rule_from_rec(rec),
+                )
+                if rule_issue:
+                    _mark_buy_candidate(
+                        rec,
+                        "skipped_invalid_trigger_rule",
+                        reason=rule_issue,
+                    )
+                    logger.warning("  [买入候选] %s(%s) 未入池: %s", rec.get("name"), code, rule_issue)
+                    continue
+                is_add = _strict_bool(rec.get("is_add_position", False))
                 if is_add:
                     existing = next((p for p in tracker.get_open_positions() if p["code"] == code), None)
                     if not existing:
@@ -1105,8 +1266,7 @@ def run_full_pipeline(
                         pass
                     else:
                         # 加仓建议也不再交易日立即执行；统一进入待触发池。
-                        snap_p = snapshot.get(code, {}).get("price", 0)
-                        ref_price = snap_p or rec.get("entry_price") or 0
+                        ref_price = snapshot_ref_price
                         if today_is_trading:
                             logger.info(
                                 f"  [加仓候选] {rec.get('name', code)}({code}) 进入待触发池，"
@@ -1114,7 +1274,7 @@ def run_full_pipeline(
                             )
                         watch_item = tracker.add_to_watchlist(
                             code=code, name=rec.get("name", code),
-                            ref_price=ref_price or existing.get("current_price", 0),
+                            ref_price=ref_price,
                             reason=rec.get("reason", "AI建议加仓"),
                             target_price=rec.get("target_price", 0) or existing.get("target_price", 0),
                             stop_loss=rec.get("stop_loss", 0) or existing.get("stop_loss", 0),
@@ -1125,7 +1285,7 @@ def run_full_pipeline(
                             catalyst=rec.get("catalyst", ""),
                             is_add_position=True,
                             target_position_id=existing["id"],
-                            trigger_condition=rec.get("trigger_condition", ""),
+                            trigger_condition=_trigger_condition_from_rec(rec),
                             invalidate_condition=rec.get("invalidate_condition", ""),
                             catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                             max_active_days=rec.get("max_active_days", 21) or 21,
@@ -1157,7 +1317,7 @@ def run_full_pipeline(
                 existing_watch = next(
                     (
                         w for w in tracker.get_watchlist()
-                        if (not w.get("is_add_position")) and w["code"] == code
+                        if (not _strict_bool(w.get("is_add_position"))) and w["code"] == code
                     ),
                     None,
                 )
@@ -1201,7 +1361,7 @@ def run_full_pipeline(
                     recommend_date=_run_date_str,
                     catalyst=rec.get("catalyst", ""),
                     # 第二批：事件驱动语义
-                    trigger_condition=rec.get("trigger_condition", ""),
+                    trigger_condition=_trigger_condition_from_rec(rec),
                     invalidate_condition=rec.get("invalidate_condition", ""),
                     catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                     max_active_days=rec.get("max_active_days", 21) or 21,
@@ -1438,6 +1598,7 @@ def apply_manual_pipeline_decision(
     run_id: int,
     payload: dict,
     *,
+    decision_task_id: int,
     push_dingtalk: bool = True,
 ) -> dict:
     """应用手动 pipeline 决策输出。
@@ -1536,7 +1697,7 @@ def apply_manual_pipeline_decision(
             urgency=sell.get("urgency", "high"),
             is_reduce=False,
             trigger_condition=sell.get("trigger_condition", ""),
-            execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+            execute_on_next_quote=_strict_bool(sell.get("execute_on_next_quote")),
             exit_reason_category=sell.get("exit_reason_category", ""),
         )
 
@@ -1579,7 +1740,7 @@ def apply_manual_pipeline_decision(
             is_reduce=True,
             reduce_to=reduce_to,
             trigger_condition=rec.get("trigger_condition", ""),
-            execute_on_next_quote=bool(rec.get("execute_on_next_quote")),
+            execute_on_next_quote=_strict_bool(rec.get("execute_on_next_quote")),
             exit_reason_category=rec.get("exit_reason_category", ""),
         )
 
@@ -1589,6 +1750,7 @@ def apply_manual_pipeline_decision(
     if today_is_trading:
         try:
             archived = tracker.archive_stale_watchlist(run_date_str)
+            sync_archived_tracker_candidates(db, tracker.get_watchlist_archive())
             if archived:
                 logger.info(f"[manual-ai] 待买区归档 {len(archived)} 只")
         except Exception as e:
@@ -1623,15 +1785,33 @@ def apply_manual_pipeline_decision(
         if not code:
             _mark_buy_candidate(rec, "skipped_no_code", reason="缺少股票代码")
             continue
+        snapshot_ref_price = _market_price(code, 0)
+        if snapshot_ref_price <= 0:
+            _mark_buy_candidate(
+                rec, "skipped_missing_snapshot",
+                reason="当日行情快照缺失，禁止使用 AI/client entry_price",
+            )
+            continue
+        admission_rec = dict(rec)
+        admission_rec["ref_price"] = snapshot_ref_price
+        rule_issue = candidate_automation_issue(admission_rec, _trigger_rule_from_rec(rec))
+        if rule_issue:
+            _mark_buy_candidate(
+                rec,
+                "skipped_invalid_trigger_rule",
+                reason=rule_issue,
+            )
+            logger.warning("[manual-ai] 买入候选 %s(%s) 未入池: %s", rec.get("name"), code, rule_issue)
+            continue
 
-        is_add = bool(rec.get("is_add_position"))
+        is_add = _strict_bool(rec.get("is_add_position"))
         if is_add:
             existing = next((p for p in tracker.get_open_positions() if p.get("code") == code), None)
             if existing:
                 existing_add_watch = next(
                     (
                         w for w in tracker.get_watchlist()
-                        if w.get("is_add_position")
+                        if _strict_bool(w.get("is_add_position"))
                         and w.get("target_position_id") == existing.get("id")
                         and int(w.get("run_id") or 0) == run.id
                     ),
@@ -1643,7 +1823,7 @@ def apply_manual_pipeline_decision(
                         rec, "accepted", watch_item=existing_add_watch, live_candidate=live_candidate,
                     )
                     continue
-                ref_price = _market_price(code, rec.get("entry_price") or existing.get("current_price") or 0)
+                ref_price = snapshot_ref_price
                 watch_item = tracker.add_to_watchlist(
                     code=code,
                     name=rec.get("name", code),
@@ -1658,7 +1838,7 @@ def apply_manual_pipeline_decision(
                     catalyst=rec.get("catalyst", ""),
                     is_add_position=True,
                     target_position_id=existing.get("id"),
-                    trigger_condition=rec.get("trigger_condition", ""),
+                    trigger_condition=_trigger_condition_from_rec(rec),
                     invalidate_condition=rec.get("invalidate_condition", ""),
                     catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
                     max_active_days=rec.get("max_active_days", 21) or 21,
@@ -1684,7 +1864,7 @@ def apply_manual_pipeline_decision(
         existing_watch = next(
             (
                 w for w in tracker.get_watchlist()
-                if (not w.get("is_add_position")) and w.get("code") == code
+                if (not _strict_bool(w.get("is_add_position"))) and w.get("code") == code
             ),
             None,
         )
@@ -1703,7 +1883,7 @@ def apply_manual_pipeline_decision(
             )
             continue
 
-        snap_price = _market_price(code, 0)
+        snap_price = snapshot_ref_price
         if snap_price <= 0:
             logger.warning(f"[manual-ai] 买入候选 {code} 缺少 snapshot 现价，跳过")
             _mark_buy_candidate(rec, "skipped_missing_snapshot", reason="当日行情快照缺失")
@@ -1721,7 +1901,7 @@ def apply_manual_pipeline_decision(
             news_title=rec.get("related_news", ""),
             recommend_date=run_date_str,
             catalyst=rec.get("catalyst", ""),
-            trigger_condition=rec.get("trigger_condition", ""),
+            trigger_condition=_trigger_condition_from_rec(rec),
             invalidate_condition=rec.get("invalidate_condition", ""),
             catalyst_eta_days=rec.get("catalyst_eta_days", 0) or 0,
             max_active_days=rec.get("max_active_days", 21) or 21,
@@ -1739,6 +1919,16 @@ def apply_manual_pipeline_decision(
             _mark_buy_candidate(rec, "accepted", watch_item=watch_item, live_candidate=live_candidate)
         else:
             _mark_buy_candidate(rec, "skipped_duplicate_watchlist", reason="待触发池已存在该标的")
+
+    # Only this decision task's candidates that entered the tracker pool may
+    # reuse the frozen factor snapshot in the following live-advice stage.
+    accepted_candidate_codes = sorted({
+        str(rec.get("code") or "").strip()
+        for rec in rec_result.get("buy_recommendations", []) or []
+        if isinstance(rec, dict)
+        and rec.get("candidate_status") == "accepted"
+        and str(rec.get("code") or "").strip()
+    })
 
     # 手动任务可能因钉钉/后续步骤失败后重试。应用前先清同 run 的分析产物，
     # 避免 AnalyzedNews/AISummary/Recommendation/Outcome 重复落库。
@@ -1814,12 +2004,24 @@ def apply_manual_pipeline_decision(
         if not acc:
             raise ValueError("实盘建议为 manual 模式，但实盘账户尚未初始化")
         account_payload = _account_payload(db, acc)
-        prompt, ctx = _build_advice_prompt(db, acc, account_payload, run_id=run.id)
+        prompt, ctx = _build_advice_prompt(
+            db,
+            acc,
+            account_payload,
+            run_id=run.id,
+            decision_task_id=decision_task_id,
+            accepted_candidate_codes=accepted_candidate_codes,
+        )
         task = create_task(
             db,
             TASK_LIVE_ADVICE,
             run_id=run.id,
-            input_ref={"source": "pipeline", "run_id": run.id},
+            input_ref={
+                "source": "pipeline",
+                "run_id": run.id,
+                "decision_task_id": decision_task_id,
+                "accepted_candidate_codes": accepted_candidate_codes,
+            },
             input_json={
                 "source": "pipeline",
                 "run_id": run.id,
@@ -1855,7 +2057,13 @@ def apply_manual_pipeline_decision(
 
     try:
         from app.api.live_trading import generate_live_advice
-        live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)
+        live_advice = generate_live_advice(
+            db,
+            source="pipeline",
+            run_id=run.id,
+            decision_task_id=decision_task_id,
+            accepted_candidate_codes=accepted_candidate_codes,
+        )
     except Exception as e:
         logger.warning(f"[manual-ai] API 实盘建议生成失败（不影响主流程完成）: {e}")
 
@@ -1901,7 +2109,8 @@ def apply_manual_pipeline_decision(
     except Exception:
         pass
 
-    _pipeline_state.update(
+    update_pipeline_state_for_run(
+        run.id,
         running=False,
         current_step="完成（手动AI）",
         progress=100,
@@ -2053,7 +2262,8 @@ def finalize_manual_pipeline_after_live_advice(
     except Exception:
         pass
 
-    _pipeline_state.update(
+    update_pipeline_state_for_run(
+        run.id,
         running=False,
         current_step="完成（手动AI）",
         progress=100,
@@ -2157,7 +2367,6 @@ def _merge_reopened_same_code_positions(
             db_open_by_code[row.code] = row
 
     merged = 0
-    tracker_dirty = False
     business_date = sync_date or local_today()
     today_str = business_date.strftime("%Y-%m-%d")
     for old_row in db.query(Position).filter(Position.status.in_(["open", "stale"])).all():
@@ -2176,48 +2385,20 @@ def _merge_reopened_same_code_positions(
             continue
 
         old_entry = float(old_row.entry_price or 0)
-        cur_entry = float(current_json.get("entry_price") or 0)
-        weighted_entry = (
-            (old_entry * old_pct + cur_entry * cur_pct) / total_pct
-            if old_pct > 0 and cur_pct > 0 and old_entry > 0 and cur_entry > 0
-            else (cur_entry or old_entry)
+        current_json = tracker.merge_reopened_position(
+            current_id,
+            {
+                "id": old_row.id,
+                "entry_price": old_entry,
+                "position_size": old_row.position_size or "",
+                "highest_price": float(old_row.highest_price or 0),
+                "entry_date": str(old_row.entry_date) if old_row.entry_date else "",
+                "report_date": str(old_row.report_date or old_row.entry_date or ""),
+            },
+            today_str,
         )
-        current_price = float(current_json.get("current_price") or current_db.current_price or 0)
-        if weighted_entry > 0 and current_price > 0:
-            unrealized = (current_price - weighted_entry) / weighted_entry * 100
-        else:
-            unrealized = float(current_json.get("unrealized_pnl") or current_db.unrealized_pnl or 0)
-
-        note = {
-            "date": today_str,
-            "action": "merge_reopen",
-            "reason": f"合并同代码历史残留仓位 {old_row.id}",
-            "size": old_row.position_size or "",
-            "merged_position_id": old_row.id,
-            "merged_entry_price": old_entry,
-        }
-        notes = current_json.setdefault("add_position_notes", [])
-        if isinstance(notes, list):
-            notes.append(note)
-        else:
-            current_json["add_position_notes"] = [note]
-
-        current_json["entry_price"] = round(weighted_entry, 4) if weighted_entry > 0 else current_json.get("entry_price", 0)
-        current_json["position_size"] = _format_position_pct(total_pct)
-        current_json["unrealized_pnl"] = round(unrealized, 4)
-        current_json["highest_price"] = max(
-            float(current_json.get("highest_price") or 0),
-            float(old_row.highest_price or 0),
-        )
-        if old_row.entry_date:
-            old_entry_date = str(old_row.entry_date)
-            cur_entry_date = str(current_json.get("entry_date") or "")
-            if not cur_entry_date or old_entry_date < cur_entry_date:
-                current_json["entry_date"] = old_entry_date
-            cur_report_date = str(current_json.get("report_date") or "")
-            old_report_date = str(old_row.report_date or old_row.entry_date)
-            if old_report_date and (not cur_report_date or old_report_date < cur_report_date):
-                current_json["report_date"] = old_report_date
+        if not current_json:
+            continue
 
         current_db.entry_price = current_json["entry_price"]
         current_db.position_size = current_json["position_size"]
@@ -2231,15 +2412,12 @@ def _merge_reopened_same_code_positions(
         old_row.last_updated = business_date
         old_row.exit_reason = f"merged_into:{current_id}"
         merged += 1
-        tracker_dirty = True
 
         logger.warning(
             f"[positions-sync] 合并同代码历史仓位 {old_row.code}: "
             f"{old_row.id} ({old_pct:.0f}%) -> {current_id} ({cur_pct:.0f}%=>{total_pct:.0f}%)"
         )
 
-    if tracker_dirty and hasattr(tracker, "_save"):
-        tracker._save()
     return merged
 
 
@@ -2277,7 +2455,7 @@ def _restore_db_positions_into_tracker(db: Session, tracker) -> int:
             except Exception:
                 notes = []
 
-        tracker._data.setdefault("open", []).append({
+        record = {
             "id": row.id,
             "code": row.code,
             "name": row.name or "",
@@ -2311,13 +2489,14 @@ def _restore_db_positions_into_tracker(db: Session, tracker) -> int:
             "realized_pnl": None,
             "add_position_notes": notes,
             "source_watchlist_item_id": row.source_watchlist_item_id or "",
-        })
+        }
+        added = tracker.restore_position_record("open", record)
+        if not added:
+            continue
         existing_ids.add(row.id)
         restored += 1
 
     if restored:
-        if hasattr(tracker, "_save"):
-            tracker._save()
         logger.warning(
             f"[positions-restore] 从 DB 补回 {restored} 只未明确平仓的持仓到 tracker JSON"
         )
@@ -2349,7 +2528,7 @@ def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
                 notes = json.loads(row.add_position_notes)
             except Exception:
                 notes = []
-        tracker._data.setdefault("closed", []).append({
+        record = {
             "id": row.id,
             "code": row.code,
             "name": row.name or "",
@@ -2394,15 +2573,14 @@ def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
             "premature_exit": bool(row.premature_exit),
             "add_position_notes": notes,
             "source_watchlist_item_id": row.source_watchlist_item_id or "",
-        })
+        }
+        added = tracker.restore_position_record("closed", record)
+        if not added:
+            continue
         existing_ids.add(row.id)
         restored += 1
 
     if restored:
-        if hasattr(tracker, "_update_stats"):
-            tracker._update_stats()
-        if hasattr(tracker, "_save"):
-            tracker._save()
         logger.warning(
             f"[positions-restore] 从 DB 补回 {restored} 笔已平仓历史到 tracker JSON"
         )

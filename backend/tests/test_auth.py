@@ -137,6 +137,33 @@ def test_effective_ai_includes_retry_max(client, auth_headers):
     assert "bearer_token_is_set" in data
 
 
+def test_retired_news_sources_cannot_be_reenabled_by_service_or_api(client, auth_headers, db):
+    from app.services.config_service import get_config
+
+    keys = (
+        "news.cls_telegraph",
+        "news.sse_announcements",
+        "news.szse_announcements",
+    )
+    for key in keys:
+        assert update_config(db, key, True) is True
+        assert get_config(db, key) is False
+
+    response = client.put(
+        "/api/config/news_sources",
+        headers=auth_headers,
+        json={
+            "cls_telegraph": True,
+            "sse_announcements": True,
+            "szse_announcements": True,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["updated"] == 3
+    shown = client.get("/api/config/news_sources", headers=auth_headers).json()["data"]
+    assert all(shown[key.split(".", 1)[1]]["value"] is False for key in keys)
+
+
 # ── P1-2 fail-closed 回归 ──────────────────────────────────────
 def test_auth_fail_closed_when_admin_token_missing(client, monkeypatch):
     """ADMIN_TOKEN 未设置 + 未显式 ADMIN_AUTH_DISABLED → 必须 401（不能裸奔）"""

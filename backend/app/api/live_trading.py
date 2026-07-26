@@ -17,11 +17,11 @@ import logging
 import os
 import re
 from datetime import date, datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import desc
+from sqlalchemy import desc, or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -33,10 +33,12 @@ from app.models.live_trading import (
     LiveTriggerCandidate,
 )
 from app.models.analysis import AnalysisRun, AnalyzedNews
+from app.models.recommendation_outcome import RecommendationOutcome
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.schemas.common import ApiResponse
 from app.services.market_data import newest_price, snapshot_price_info_map
+from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
 from app.utils.auth import require_admin
 from app.utils.time_utils import local_now, local_today
 from app.utils.trading_dates import (
@@ -579,7 +581,26 @@ def get_account(db: Session = Depends(get_db)):
 
 @router.post("/account", dependencies=[Depends(require_admin)])
 def init_account(req: InitAccountRequest, db: Session = Depends(get_db)):
+    with live_account_write_lock():
+        return _init_account_unlocked(req, db)
+
+
+def _init_account_unlocked(req: InitAccountRequest, db: Session):
     """初始化或重置账户。重置会清空持仓、交易历史和建议历史。"""
+    db.query(RecommendationOutcome).filter(or_(
+        RecommendationOutcome.live_candidate_id.isnot(None),
+        RecommendationOutcome.live_trade_id.isnot(None),
+    )).update({
+        RecommendationOutcome.live_candidate_id: None,
+        RecommendationOutcome.live_trade_id: None,
+        RecommendationOutcome.live_execution_status: "account_reset",
+        RecommendationOutcome.live_execution_date: None,
+        RecommendationOutcome.live_execution_price: None,
+        RecommendationOutcome.live_execution_source: "account_reset",
+    }, synchronize_session=False)
+    db.query(LiveTriggerCandidate).filter(
+        LiveTriggerCandidate.account_id == ACCOUNT_ID
+    ).delete(synchronize_session=False)
     db.query(LiveAdvice).filter(LiveAdvice.account_id == ACCOUNT_ID).delete()
     db.query(LiveTrade).filter(LiveTrade.account_id == ACCOUNT_ID).delete()
     db.query(LiveHolding).filter(LiveHolding.account_id == ACCOUNT_ID).delete()
@@ -607,6 +628,11 @@ PRICE_DEVIATION_TOLERANCE = 0.05
 
 @router.post("/trade", dependencies=[Depends(require_admin)])
 def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
+    with live_account_write_lock():
+        return _execute_trade_unlocked(req, db)
+
+
+def _execute_trade_unlocked(req: TradeRequest, db: Session):
     """
     成交执行。两条互斥路径：
       A. 采纳 AI 建议（req.advice_id + action_index 都给）
@@ -797,11 +823,13 @@ def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
         acc.cash_balance = round(acc.cash_balance + amount, 2)
 
     trade = LiveTrade(
+        id=allocate_live_trade_id(db),
         account_id=acc.id, code=executed_code, name=executed_name,
         action=executed_action, price=executed_price, quantity=executed_quantity, amount=amount,
         realized_pnl=realized_pnl, reason=executed_reason, source=executed_source,
     )
     db.add(trade)
+    db.flush()
 
     # 标记被采纳的 AI 建议（持久化，防止刷新后再次采纳）
     if advice_rec_for_mark is not None:
@@ -811,21 +839,11 @@ def execute_trade(req: TradeRequest, db: Session = Depends(get_db)):
             ad_actions = []
         if 0 <= req.action_index < len(ad_actions):
             ad_actions[req.action_index]["executed"] = True
-            ad_actions[req.action_index]["executed_trade_id"] = None  # 提交后回填
+            ad_actions[req.action_index]["executed_trade_id"] = trade.id
             advice_rec_for_mark.actions_json = json.dumps(ad_actions, ensure_ascii=False)
 
     db.commit()
     db.refresh(acc)
-    if advice_rec_for_mark is not None:
-        # commit 后 trade.id 才有值，再回填一次
-        try:
-            ad_actions2 = json.loads(advice_rec_for_mark.actions_json or "[]")
-        except json.JSONDecodeError:
-            ad_actions2 = []
-        if 0 <= req.action_index < len(ad_actions2):
-            ad_actions2[req.action_index]["executed_trade_id"] = trade.id
-            advice_rec_for_mark.actions_json = json.dumps(ad_actions2, ensure_ascii=False)
-            db.commit()
     return ApiResponse(data=_account_payload(db, acc), message="交易已执行")
 
 
@@ -1008,6 +1026,8 @@ def _build_advice_prompt(
     payload: dict,
     *,
     run_id: Optional[int] = None,
+    decision_task_id: Optional[int] = None,
+    accepted_candidate_codes: Optional[Iterable[str]] = None,
 ) -> tuple[str, dict]:
     """组装 prompt + 上下文（用于落库 raw 引用），返回 (prompt, ctx)。"""
     last_run = _resolve_analysis_run(db, run_id)
@@ -1028,10 +1048,15 @@ def _build_advice_prompt(
     factor_codes = [h.get("code", "") for h in holdings if h.get("code")]
     try:
         # 给实盘建议补结构化因子：持仓/待买/待卖数量通常很少，可以允许远端补源。
-        from app.services.factor_service import build_factor_map, factor_brief
+        from app.services.factor_service import (
+            build_enriched_factor_map,
+            build_factor_map,
+            factor_brief,
+        )
     except Exception as e:
         logger.debug(f"[live-advice] 因子层初始化失败（降级无因子）: {e}")
         build_factor_map = None
+        build_enriched_factor_map = None
         factor_brief = lambda _: "因子缺"  # noqa: E731
 
     raw_watchlist = position_repo.list_watchlist(only_active=True)
@@ -1048,6 +1073,29 @@ def _build_advice_prompt(
     pending = _enrich_tracker_pool_prices(
         db, position_repo.list_pending_sells(only_pending=True)[:10], ref_key="exit_price"
     )
+    accepted_codes = {
+        str(code or "").strip()
+        for code in (accepted_candidate_codes or [])
+        if str(code or "").strip()
+    }
+    same_run_watch_codes = {
+        str(w.get("code") or "").strip()
+        for w in watchlist
+        if last_run and str(w.get("run_id") or "") == str(last_run.id)
+    }
+    decision_factor_context = {}
+    if last_run and decision_task_id and accepted_codes:
+        try:
+            from app.services.manual_ai_service import get_decision_candidate_factor_context
+
+            decision_factor_context = get_decision_candidate_factor_context(
+                db,
+                run_id=last_run.id,
+                decision_task_id=decision_task_id,
+                accepted_candidate_codes=accepted_codes & same_run_watch_codes,
+            )
+        except Exception as e:
+            logger.debug(f"[live-advice] 决策因子快照桥接失败，保留实时刷新: {e}")
     # 不在 prompt 构建阶段拉全量行情，避免实盘建议额外多一次全市场请求；
     # 用账户/观察池里的小集合价格做基础信息，历史K/资金流/财务由 factor_service 按需补源。
     market_snapshot = {
@@ -1074,22 +1122,41 @@ def _build_advice_prompt(
             })
     factor_codes.extend([w.get("code", "") for w in watchlist if w.get("code")])
     factor_codes.extend([s.get("code", "") for s in pending if s.get("code")])
+    # Same-run candidate evidence is frozen by the decision task. Do not make a
+    # redundant local/remote request and then overwrite it below.
+    factor_codes = [code for code in factor_codes if code not in decision_factor_context]
     allow_remote_factors = str(os.getenv("LIVE_ADVICE_FACTOR_REMOTE", "")).strip().lower() in {"1", "true", "yes", "on"}
     if build_factor_map and factor_codes:
         try:
-            factor_map = build_factor_map(
-                db, factor_codes, snapshot=market_snapshot,
-                target_date=factor_date,
-                allow_remote=allow_remote_factors,
-            )
+            if allow_remote_factors and build_enriched_factor_map:
+                _, factor_map, _ = build_enriched_factor_map(
+                    factor_codes, snapshot=market_snapshot, target_date=factor_date,
+                )
+            else:
+                factor_map = build_factor_map(
+                    db, factor_codes, snapshot=market_snapshot,
+                    target_date=factor_date, allow_remote=False,
+                    force=True, persist=False,
+                )
         except Exception as e:
             logger.debug(f"[live-advice] 因子层构建失败（降级无因子）: {e}")
             factor_map = {}
 
+    # Same-run tracker buys keep the exact decision evidence. Holdings and old
+    # candidates still use the normal live refresh path above.
+    for code, item in decision_factor_context.items():
+        factor = item.get("factor") if isinstance(item, dict) else None
+        if isinstance(factor, dict):
+            factor_map[code] = factor
+
+    def factor_with_source(code: str) -> str:
+        source = "决策快照" if code in decision_factor_context else "实盘刷新"
+        return f"{factor_brief(factor_map.get(code))}[{source}]"
+
     holdings_text = "\n".join(
         f"- {h['name']}({h['code']}) 持{h['quantity']}股 成本{h['avg_cost']} 现价{h['current_price']} "
         f"盈亏{h['unrealized_pnl_pct']}% 占比{h['position_pct']}% "
-        f"{factor_brief(factor_map.get(h['code']))}"
+        f"{factor_with_source(h['code'])}"
         for h in holdings
     ) or "无（空仓）"
 
@@ -1153,7 +1220,7 @@ def _build_advice_prompt(
     watchlist_text = "\n".join(
         f"- {w.get('name')}({w.get('code')}) 参考价{w.get('ref_price')} 当前价{w.get('current_price') or '缺'} "
         f"目标{w.get('target_price')} "
-        f"止损{w.get('stop_loss')} {factor_brief(factor_map.get(w.get('code')))} "
+        f"止损{w.get('stop_loss')} {factor_with_source(w.get('code'))} "
         f"理由：{(w.get('reason') or '')[:60]}"
         for w in watchlist
     ) or "无"
@@ -1161,7 +1228,7 @@ def _build_advice_prompt(
     pending_text = "\n".join(
         f"- {s.get('name')}({s.get('code')}) 建议卖价{s.get('exit_price')} 当前价{s.get('current_price') or '缺'} "
         f"紧迫度{s.get('urgency')} "
-        f"{factor_brief(factor_map.get(s.get('code')))} 理由：{(s.get('exit_reason') or '')[:60]}"
+        f"{factor_with_source(s.get('code'))} 理由：{(s.get('exit_reason') or '')[:60]}"
         for s in pending
     ) or "无"
 
@@ -1210,6 +1277,12 @@ def _build_advice_prompt(
     ctx = {
         "prior_advice_id": prior[0].id if prior else None,
         "run_id": last_run.id if last_run else None,
+        "decision_factor_handoff": {
+            "decision_task_id": decision_task_id,
+            "accepted_candidate_codes": sorted(accepted_codes),
+            "bound_watchlist_codes": sorted(decision_factor_context),
+        },
+        "decision_candidate_factor_context": decision_factor_context,
     }
     return prompt, ctx
 
@@ -1409,7 +1482,12 @@ def _validate_actions(
 
 
 def generate_live_advice(
-    db: Session, source: str = "manual", run_id: Optional[int] = None
+    db: Session,
+    source: str = "manual",
+    run_id: Optional[int] = None,
+    *,
+    decision_task_id: Optional[int] = None,
+    accepted_candidate_codes: Optional[Iterable[str]] = None,
 ) -> Optional[dict]:
     """核心入口：生成并落库一条 AI 建议。
 
@@ -1429,7 +1507,14 @@ def generate_live_advice(
         return None
 
     payload = _account_payload(db, acc)
-    prompt, ctx = _build_advice_prompt(db, acc, payload, run_id=run_id)
+    prompt, ctx = _build_advice_prompt(
+        db,
+        acc,
+        payload,
+        run_id=run_id,
+        decision_task_id=decision_task_id,
+        accepted_candidate_codes=accepted_candidate_codes,
+    )
 
     try:
         raw, parsed = _call_and_parse_ai_advice(db, prompt)
@@ -1657,6 +1742,8 @@ def _trigger_candidate_dict(c: LiveTriggerCandidate, latest_price: Optional[dict
         "target_price": c.target_price,
         "stop_loss": c.stop_loss,
         "position_size": c.position_size or "",
+        "is_add_position": bool(c.is_add_position),
+        "position_semantics_known": bool(c.position_semantics_known),
         "holding_type": c.holding_type or "",
         "reason": c.reason or "",
         "catalyst": c.catalyst or "",

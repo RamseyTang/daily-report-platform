@@ -188,6 +188,11 @@ Codex 操作：
 - 新 buy 候选必须带 `trigger_condition / invalidate_condition / target_price / stop_loss / max_active_days / trigger_rule`。
 - 回踩候选的 `trigger_rule.trigger_type` 必须是 `pullback`，并写 `confirm_condition`。
 - 突破候选的 `trigger_rule.trigger_type` 必须是 `breakout`，建议写 `breakout_price / min_volume_ratio / max_chase_pct`。
+- `max_chase_pct` 默认以突破候选的 `breakout_price`、回踩候选的 `price_max` 为追价锚点；可显式填写 `chase_anchor_price`，但突破价不得高于该锚点加追价上限后的价格。
+- 多个自动确认条件必须使用 `trigger_rule.all_of` / `any_of` 明确 AND/OR；自然语言中的逗号、分号或“且”不作为自动成交逻辑。
+- 自动确认只能使用个股价格、盘中估算量比、连续 5/15 分钟轨迹、MACD/KDJ/RSI 等本地可判定数据；市场广度、大盘、板块/行业强弱、指数和商品价格只能作为人工研究依据，不能放进自动 `trigger_rule`。
+- `invalidate_condition` 只写可机器判定的价格/量比/技术失效条件；公告取消、政策反转、订单或业绩证伪写入 `thesis_invalidation`，不能混在自动失效条件中。
+- 候选复核若修改触发条件、失效条件、止损、目标或任一规则字段，必须提交完整 `trigger_rule`；服务端会按结构规则重建前端执行摘要，避免展示条件与实际执行条件不一致。
 
 应用后，系统会落库推荐、更新持仓追踪、待买待卖池，并在 manual live 模式下继续创建 `live_advice` task。
 

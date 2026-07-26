@@ -246,12 +246,9 @@ class StockAnalysisService:
 
         factor_map = {}
         try:
-            from app.services.factor_service import build_factor_map
-            factor_map = build_factor_map(
-                db, [code],
-                snapshot={code: stock_data},
-                target_date=factor_date,
-                allow_remote=True,
+            from app.services.factor_service import build_enriched_factor_map
+            _, factor_map, _ = build_enriched_factor_map(
+                [code], snapshot={code: stock_data}, target_date=factor_date,
             )
         except Exception as e:
             logger.debug(f"个股因子构建失败（降级无因子）: {e}")

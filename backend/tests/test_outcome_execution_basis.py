@@ -184,12 +184,13 @@ def test_run_for_today_includes_old_signal_with_recent_execution(app_module, db)
     from app.models.recommendation_outcome import RecommendationOutcome
     from app.models.snapshot import StockSnapshot
     from app.services.outcome_backfill import run_for_today
+    from app.utils.trading_dates import latest_trading_day_on_or_before
 
     _reset_tables(db)
 
-    today = date.today()
-    execution_date = today - timedelta(days=2)
-    next_date = today - timedelta(days=1)
+    today = latest_trading_day_on_or_before(date.today())
+    execution_date = latest_trading_day_on_or_before(today - timedelta(days=1))
+    next_date = today
     oc = RecommendationOutcome(
         code="601001",
         name="大同煤业",
@@ -210,3 +211,57 @@ def test_run_for_today_includes_old_signal_with_recent_execution(app_module, db)
     assert stats["scanned"] >= 1
     assert oc.pnl_1d == 10.0
     assert oc.price_1d == 11.0
+
+
+def test_live_status_updates_do_not_depend_on_or_modify_tracker_terminal_state(app_module, db):
+    from app.models.live_trading import LiveAccount, LiveTrade, LiveTriggerCandidate
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.services.trigger_monitor import _link_outcome_to_live_trade
+
+    code = "909003"
+    db.query(RecommendationOutcome).filter_by(code=code).delete()
+    db.query(LiveTrade).filter_by(code=code).delete()
+    db.query(LiveTriggerCandidate).filter_by(code=code).delete()
+    account = db.query(LiveAccount).filter_by(id=1).first()
+    if account is None:
+        account = LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000)
+        db.add(account)
+        db.flush()
+    candidate = LiveTriggerCandidate(
+        account_id=account.id,
+        tracker_item_id="watch_909003",
+        code=code,
+        name="独立状态测试",
+        status="triggered",
+    )
+    db.add(candidate)
+    db.flush()
+    outcome = RecommendationOutcome(
+        code=code,
+        name="独立状态测试",
+        rec_type="buy",
+        execution_status="skipped",
+        candidate_status="skipped_archived",
+        live_candidate_id=candidate.id,
+        live_execution_status="pending",
+    )
+    trade = LiveTrade(
+        account_id=account.id,
+        code=code,
+        name="独立状态测试",
+        action="buy",
+        price=12.34,
+        quantity=100,
+        amount=1234,
+        source="trigger_monitor",
+    )
+    db.add_all([outcome, trade])
+    db.flush()
+
+    assert _link_outcome_to_live_trade(db, candidate=candidate, trade=trade) == 1
+    db.flush()
+
+    assert outcome.execution_status == "skipped"
+    assert outcome.candidate_status == "skipped_archived"
+    assert outcome.live_execution_status == "executed"
+    assert outcome.live_execution_price == 12.34

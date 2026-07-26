@@ -44,7 +44,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 23   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 32   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -129,6 +129,128 @@ def _migrate_runtime_columns():
                 f"SET {column} = datetime({column}, :modifier) "
                 f"WHERE {column} IS NOT NULL"
             ), {"modifier": modifier})
+
+    def _reconcile_live_outcomes(conn):
+        """Rebuild live audit fields only from a code-matched real trade."""
+        conn.execute(text("""
+            UPDATE recommendation_outcomes
+            SET live_trade_id = COALESCE(
+                    (SELECT lt.id FROM live_trades lt
+                     WHERE lt.id = recommendation_outcomes.live_trade_id
+                       AND lt.code = recommendation_outcomes.code),
+                    (SELECT lt.id
+                     FROM live_trigger_candidates lc
+                     JOIN live_trades lt
+                       ON lt.id = lc.live_trade_id
+                      AND lt.account_id = lc.account_id
+                      AND lt.code = lc.code
+                     WHERE lc.id = recommendation_outcomes.live_candidate_id
+                       AND lt.code = recommendation_outcomes.code)
+                ),
+                live_execution_status = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trades lt
+                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                          AND lt.code = recommendation_outcomes.code
+                    ) THEN 'executed'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        JOIN live_trades lt
+                          ON lt.id = lc.live_trade_id
+                         AND lt.account_id = lc.account_id
+                         AND lt.code = lc.code
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lt.code = recommendation_outcomes.code
+                    ) THEN 'executed'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lc.status = 'blocked'
+                    ) THEN 'blocked'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lc.status IN ('archived', 'invalidated', 'expired')
+                    ) THEN 'skipped'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lc.status = 'triggered'
+                    ) THEN 'orphaned'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lc.status = 'pending'
+                    ) THEN 'pending'
+                    WHEN live_trade_id IS NOT NULL OR live_candidate_id IS NOT NULL
+                        THEN 'orphaned'
+                    ELSE live_execution_status
+                END,
+                live_execution_date = COALESCE(
+                    (SELECT DATE(lt.traded_at) FROM live_trades lt
+                     WHERE lt.id = recommendation_outcomes.live_trade_id
+                       AND lt.code = recommendation_outcomes.code),
+                    (SELECT DATE(lt.traded_at)
+                     FROM live_trigger_candidates lc
+                     JOIN live_trades lt
+                       ON lt.id = lc.live_trade_id
+                      AND lt.account_id = lc.account_id
+                      AND lt.code = lc.code
+                     WHERE lc.id = recommendation_outcomes.live_candidate_id
+                       AND lt.code = recommendation_outcomes.code)
+                ),
+                live_execution_price = COALESCE(
+                    (SELECT lt.price FROM live_trades lt
+                     WHERE lt.id = recommendation_outcomes.live_trade_id
+                       AND lt.code = recommendation_outcomes.code),
+                    (SELECT lt.price
+                     FROM live_trigger_candidates lc
+                     JOIN live_trades lt
+                       ON lt.id = lc.live_trade_id
+                      AND lt.account_id = lc.account_id
+                      AND lt.code = lc.code
+                     WHERE lc.id = recommendation_outcomes.live_candidate_id
+                       AND lt.code = recommendation_outcomes.code)
+                ),
+                live_execution_source = CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trades lt
+                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                          AND lt.code = recommendation_outcomes.code
+                    ) THEN COALESCE((
+                        SELECT lt.source FROM live_trades lt
+                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                          AND lt.code = recommendation_outcomes.code
+                    ), 'live_trade')
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        JOIN live_trades lt
+                          ON lt.id = lc.live_trade_id
+                         AND lt.account_id = lc.account_id
+                         AND lt.code = lc.code
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lt.code = recommendation_outcomes.code
+                    ) THEN COALESCE((
+                        SELECT lt.source
+                        FROM live_trigger_candidates lc
+                        JOIN live_trades lt
+                          ON lt.id = lc.live_trade_id
+                         AND lt.account_id = lc.account_id
+                         AND lt.code = lc.code
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lt.code = recommendation_outcomes.code
+                    ), 'live_trade')
+                    WHEN live_trade_id IS NOT NULL THEN 'missing_live_trade'
+                    WHEN EXISTS (
+                        SELECT 1 FROM live_trigger_candidates lc
+                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                          AND lc.status = 'triggered'
+                    ) THEN 'missing_live_trade'
+                    WHEN live_candidate_id IS NOT NULL THEN 'live_trigger_pool'
+                    ELSE live_execution_source
+                END
+            WHERE live_candidate_id IS NOT NULL OR live_trade_id IS NOT NULL
+        """))
 
     v = _get_schema_version()
     if v >= SCHEMA_HEAD:
@@ -784,6 +906,379 @@ def _migrate_runtime_columns():
                 """))
         _set_schema_version(23)
         log.info("[schema] 升级到 v23（历史持有周期审计基线）")
+
+    if v < 24:
+        # 已退役直连新闻源的默认值此前只影响新库；这里修正既有本机数据库，
+        # 只关闭已确认失效且已由巨潮覆盖的三项，不覆盖其它用户配置。
+        if insp.has_table("system_config"):
+            with engine.begin() as conn:
+                result = conn.execute(text("""
+                    UPDATE system_config
+                    SET value = 'false'
+                    WHERE key IN (
+                        'news.cls_telegraph',
+                        'news.sse_announcements',
+                        'news.szse_announcements'
+                    )
+                      AND value <> 'false'
+                """))
+            log.info("[schema] 退役新闻源关闭 %s 项", result.rowcount)
+        _set_schema_version(24)
+        log.info("[schema] 升级到 v24（退役新闻源默认停用）")
+
+    if v < 25:
+        # 年报 ROE 与最新季度财务是两个日期口径，必须独立保存。
+        _ensure_column("stock_factors", "roe_as_of", "DATE")
+        _set_schema_version(25)
+        log.info("[schema] 升级到 v25（StockFactor 年报 ROE 日期）")
+
+    if v < 26:
+        # Tracker 是策略绩效口径；live simulation 只记录独立执行审计，不能
+        # 再借用 tracker execution_* 字段造成“一个账户成交、两个账户已执行”。
+        for column, ddl in {
+            "live_execution_status": "TEXT",
+            "live_execution_date": "DATE",
+            "live_execution_price": "FLOAT",
+            "live_execution_source": "TEXT",
+        }.items():
+            _ensure_column("recommendation_outcomes", column, ddl)
+        if insp.has_table("recommendation_outcomes"):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE recommendation_outcomes
+                    SET live_execution_status = CASE
+                            WHEN live_trade_id IS NOT NULL THEN 'executed'
+                            WHEN live_candidate_id IS NOT NULL THEN 'pending'
+                            ELSE live_execution_status
+                        END,
+                        live_execution_source = CASE
+                            WHEN live_trade_id IS NOT NULL THEN 'legacy_live_trade_link'
+                            WHEN live_candidate_id IS NOT NULL THEN 'live_trigger_pool'
+                            ELSE live_execution_source
+                        END
+                    WHERE live_candidate_id IS NOT NULL OR live_trade_id IS NOT NULL
+                """))
+        _set_schema_version(26)
+        log.info("[schema] 升级到 v26（tracker/live 独立执行审计）")
+
+    if v < 27:
+        # v26 只按是否有关联 ID 粗略回填，无法识别归档/阻塞状态，也没有
+        # 回填真实 live 成交日和成交价。v27 从各自状态表重建 live 审计链。
+        if (
+            insp.has_table("recommendation_outcomes")
+            and insp.has_table("live_trigger_candidates")
+            and insp.has_table("live_trades")
+        ):
+            with engine.begin() as conn:
+                _reconcile_live_outcomes(conn)
+        _set_schema_version(27)
+        log.info("[schema] 升级到 v27（按 live 候选/成交真实状态重建独立执行审计）")
+
+    if v < 28:
+        _ensure_column("live_trigger_candidates", "is_add_position", "BOOLEAN NOT NULL DEFAULT 0")
+        _set_schema_version(28)
+        log.info("[schema] 升级到 v28（持久化 live 候选加仓语义，保持账户独立）")
+
+    if v < 29:
+        # 老库无法从 candidate 行本身判断 false 是“首仓”还是 v28 的回填默认值。
+        # 新表由 ORM 以 true 创建；升级表新增为 false，待 tracker 原候选重新确认。
+        _ensure_column(
+            "live_trigger_candidates",
+            "position_semantics_known",
+            "BOOLEAN NOT NULL DEFAULT 0",
+        )
+        _set_schema_version(29)
+        log.info("[schema] 升级到 v29（旧 live 候选仓位语义默认未知并阻塞猜测）")
+
+    if v < 30:
+        if insp.has_table("live_trigger_candidates"):
+            removed = 0
+            with engine.begin() as conn:
+                affected_keep_ids = []
+                duplicates = conn.execute(text("""
+                    SELECT account_id, tracker_item_id
+                    FROM live_trigger_candidates
+                    WHERE tracker_item_id IS NOT NULL AND tracker_item_id <> ''
+                    GROUP BY account_id, tracker_item_id
+                    HAVING COUNT(*) > 1
+                """)).fetchall()
+                has_outcomes = inspect(engine).has_table("recommendation_outcomes")
+                has_live_trades = inspect(engine).has_table("live_trades")
+                trade_conflicts = 0
+                for account_id, tracker_item_id in duplicates:
+                    valid_trade_rank = """
+                        WHEN EXISTS (
+                            SELECT 1 FROM live_trades lt
+                            WHERE lt.id = lc.live_trade_id
+                              AND lt.account_id = lc.account_id
+                              AND lt.code = lc.code
+                        ) THEN 0
+                    """ if has_live_trades else ""
+                    rows = conn.execute(text(f"""
+                        SELECT id, status, live_trade_id, is_add_position,
+                               position_semantics_known
+                        FROM live_trigger_candidates lc
+                        WHERE account_id = :account_id AND tracker_item_id = :tracker_item_id
+                        ORDER BY CASE
+                            {valid_trade_rank}
+                            WHEN status = 'blocked' THEN 1
+                            WHEN status IN ('archived', 'invalidated', 'expired') THEN 2
+                            WHEN status = 'triggered' THEN 3
+                            WHEN status = 'pending' THEN 4
+                            WHEN live_trade_id IS NOT NULL THEN 5
+                            ELSE 6
+                        END, id
+                    """), {
+                        "account_id": account_id,
+                        "tracker_item_id": tracker_item_id,
+                    }).fetchall()
+                    keep_id = int(rows[0][0])
+                    affected_keep_ids.append(keep_id)
+                    trade_ids = sorted({int(row[2]) for row in rows if row[2] is not None})
+                    if has_live_trades and len(trade_ids) > 1:
+                        trade_sql = ",".join(str(value) for value in trade_ids)
+                        valid_trade_count = int(conn.execute(text(
+                            f"SELECT COUNT(*) FROM live_trades WHERE id IN ({trade_sql})"
+                        )).scalar() or 0)
+                        if valid_trade_count > 1:
+                            trade_conflicts += 1
+                            conn.execute(text("""
+                                UPDATE live_trigger_candidates
+                                SET lifecycle_reason = :reason
+                                WHERE id = :keep_id
+                            """), {
+                                "keep_id": keep_id,
+                                "reason": "历史重复候选存在多笔真实 live 成交；outcome 保留各自 trade 引用",
+                            })
+                    known_semantics = {
+                        bool(row[3]) for row in rows if bool(row[4])
+                    }
+                    semantics_unknown = any(not bool(row[4]) for row in rows)
+                    semantics_conflict = semantics_unknown or len(known_semantics) > 1
+                    if semantics_conflict and rows[0][2] is None:
+                        conn.execute(text("""
+                            UPDATE live_trigger_candidates
+                            SET status = 'blocked', lifecycle_status = 'blocked',
+                                lifecycle_reason = :reason, archive_reason = :reason,
+                                position_semantics_known = 0
+                            WHERE id = :keep_id
+                        """), {
+                            "keep_id": keep_id,
+                            "reason": "历史重复候选仓位语义冲突，已按 fail-closed 阻塞",
+                        })
+                    duplicate_ids = [int(row[0]) for row in rows[1:]]
+                    for duplicate_id in duplicate_ids:
+                        if has_outcomes:
+                            conn.execute(text("""
+                                UPDATE recommendation_outcomes
+                                SET live_candidate_id = :keep_id
+                                WHERE live_candidate_id = :duplicate_id
+                            """), {"keep_id": keep_id, "duplicate_id": duplicate_id})
+                        conn.execute(text(
+                            "DELETE FROM live_trigger_candidates WHERE id = :duplicate_id"
+                        ), {"duplicate_id": duplicate_id})
+                        removed += 1
+                if has_outcomes and affected_keep_ids:
+                    if has_live_trades:
+                        affected_sql = ",".join(str(value) for value in affected_keep_ids)
+                        conn.execute(text(f"""
+                            UPDATE recommendation_outcomes
+                            SET live_trade_id = COALESCE(
+                                    (SELECT lt.id FROM live_trades lt
+                                     WHERE lt.id = recommendation_outcomes.live_trade_id),
+                                    (SELECT lc.live_trade_id FROM live_trigger_candidates lc
+                                     WHERE lc.id = recommendation_outcomes.live_candidate_id)
+                                ),
+                                live_execution_status = CASE
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trades lt
+                                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                                    ) THEN 'executed'
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        JOIN live_trades lt ON lt.id = lc.live_trade_id
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                    ) THEN 'executed'
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                          AND lc.live_trade_id IS NOT NULL
+                                    ) THEN 'orphaned'
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                          AND lc.status = 'blocked'
+                                    ) THEN 'blocked'
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                          AND lc.status IN ('archived', 'invalidated', 'expired')
+                                    ) THEN 'skipped'
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                          AND lc.status = 'triggered'
+                                    ) THEN 'orphaned'
+                                    ELSE 'pending'
+                                END,
+                                live_execution_date = COALESCE(
+                                    (SELECT DATE(lt.traded_at) FROM live_trades lt
+                                     WHERE lt.id = recommendation_outcomes.live_trade_id),
+                                    (SELECT DATE(lt.traded_at)
+                                     FROM live_trigger_candidates lc
+                                     JOIN live_trades lt ON lt.id = lc.live_trade_id
+                                     WHERE lc.id = recommendation_outcomes.live_candidate_id)
+                                ),
+                                live_execution_price = COALESCE(
+                                    (SELECT lt.price FROM live_trades lt
+                                     WHERE lt.id = recommendation_outcomes.live_trade_id),
+                                    (SELECT lt.price
+                                     FROM live_trigger_candidates lc
+                                     JOIN live_trades lt ON lt.id = lc.live_trade_id
+                                     WHERE lc.id = recommendation_outcomes.live_candidate_id)
+                                ),
+                                live_execution_source = CASE
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trades lt
+                                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                                    ) THEN COALESCE((
+                                        SELECT lt.source FROM live_trades lt
+                                        WHERE lt.id = recommendation_outcomes.live_trade_id
+                                    ), 'live_trade')
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        JOIN live_trades lt ON lt.id = lc.live_trade_id
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                    ) THEN COALESCE((
+                                        SELECT lt.source
+                                        FROM live_trigger_candidates lc
+                                        JOIN live_trades lt ON lt.id = lc.live_trade_id
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                    ), 'live_trade')
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM live_trigger_candidates lc
+                                        WHERE lc.id = recommendation_outcomes.live_candidate_id
+                                          AND lc.live_trade_id IS NOT NULL
+                                    ) THEN 'missing_live_trade'
+                                    ELSE 'live_trigger_pool'
+                                END
+                            WHERE live_candidate_id IN ({affected_sql})
+                        """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_live_candidate_account_tracker_item
+                    ON live_trigger_candidates(account_id, tracker_item_id)
+                    WHERE tracker_item_id IS NOT NULL AND tracker_item_id <> ''
+                """))
+            if removed:
+                log.warning("[schema] v30 合并 %s 条重复 live 候选并重连 outcome", removed)
+            if trade_conflicts:
+                log.error(
+                    "[schema] v30 发现 %s 组重复候选含多笔真实成交；已保留 outcome 原 trade 引用",
+                    trade_conflicts,
+                )
+        _set_schema_version(30)
+        log.info("[schema] 升级到 v30（live 候选 tracker 链数据库唯一约束）")
+
+    if v < 31:
+        if engine.dialect.name == "sqlite" and insp.has_table("live_holdings"):
+            with engine.begin() as conn:
+                groups = conn.execute(text("""
+                    SELECT account_id, code
+                    FROM live_holdings
+                    GROUP BY account_id, code
+                    HAVING COUNT(*) > 1
+                """)).fetchall()
+                for account_id, code in groups:
+                    rows = conn.execute(text("""
+                        SELECT id, quantity, avg_cost, current_price, name,
+                               current_price_at, current_price_source, last_updated
+                        FROM live_holdings
+                        WHERE account_id = :account_id AND code = :code
+                        ORDER BY COALESCE(last_updated, '1970-01-01') DESC, id DESC
+                    """), {"account_id": account_id, "code": code}).fetchall()
+                    total_qty = sum(max(0, int(row[1] or 0)) for row in rows)
+                    ids = [int(row[0]) for row in rows]
+                    if total_qty <= 0:
+                        conn.execute(text(
+                            f"DELETE FROM live_holdings WHERE id IN ({','.join(map(str, ids))})"
+                        ))
+                        continue
+                    weighted_cost = sum(
+                        float(row[2] or 0) * max(0, int(row[1] or 0)) for row in rows
+                    ) / total_qty
+                    keep = rows[0]
+                    conn.execute(text("""
+                        UPDATE live_holdings
+                        SET quantity = :quantity, avg_cost = :avg_cost,
+                            current_price = :current_price, name = :name,
+                            current_price_at = :current_price_at,
+                            current_price_source = :current_price_source,
+                            last_updated = :last_updated
+                        WHERE id = :keep_id
+                    """), {
+                        "quantity": total_qty,
+                        "avg_cost": weighted_cost,
+                        "current_price": keep[3],
+                        "name": keep[4],
+                        "current_price_at": keep[5],
+                        "current_price_source": keep[6],
+                        "last_updated": keep[7],
+                        "keep_id": keep[0],
+                    })
+                    conn.execute(text(
+                        f"DELETE FROM live_holdings WHERE id IN ({','.join(map(str, ids[1:]))})"
+                    ))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_live_holding_account_code
+                    ON live_holdings(account_id, code)
+                """))
+        if (
+            insp.has_table("live_trigger_candidates")
+            and insp.has_table("live_trades")
+        ):
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE live_trigger_candidates
+                    SET live_trade_id = NULL,
+                        status = CASE WHEN status = 'triggered' THEN 'archived' ELSE status END,
+                        lifecycle_status = CASE
+                            WHEN status = 'triggered' THEN 'archived' ELSE lifecycle_status
+                        END,
+                        lifecycle_reason = '历史 live_trade 引用不存在或股票不匹配，已解除关联',
+                        archive_reason = '历史 live_trade 引用不存在或股票不匹配，已解除关联'
+                    WHERE live_trade_id IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM live_trades lt
+                          WHERE lt.id = live_trigger_candidates.live_trade_id
+                            AND lt.account_id = live_trigger_candidates.account_id
+                            AND lt.code = live_trigger_candidates.code
+                      )
+                """))
+                if insp.has_table("recommendation_outcomes"):
+                    _reconcile_live_outcomes(conn)
+                max_trade_id = int(conn.execute(text(
+                    "SELECT COALESCE(MAX(id), 0) FROM live_trades"
+                )).scalar() or 0)
+                saved_seq = conn.execute(text(
+                    "SELECT value FROM _schema_version WHERE key = 'live_trade_seq'"
+                )).scalar()
+                next_seq = max(max_trade_id, int(saved_seq or 0))
+                result = conn.execute(text(
+                    "UPDATE _schema_version SET value=:value WHERE key='live_trade_seq'"
+                ), {"value": next_seq})
+                if result.rowcount == 0:
+                    conn.execute(text(
+                        "INSERT INTO _schema_version(key, value) VALUES('live_trade_seq', :value)"
+                    ), {"value": next_seq})
+        _set_schema_version(31)
+        log.info("[schema] 升级到 v31（实盘写串行/持仓唯一/成交引用对账）")
+
+    if v < 32:
+        # 不回填旧候选：无法证明它属于当前 reset 代次。活跃 tracker 在下一次
+        # 同步时会写入当前 account.created_at；在此之前自动成交保持 fail-closed。
+        _ensure_column("live_trigger_candidates", "account_epoch", "DATETIME")
+        _set_schema_version(32)
+        log.info("[schema] 升级到 v32（账户重置代际栅栏）")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

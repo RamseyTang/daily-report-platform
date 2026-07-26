@@ -1,9 +1,11 @@
 """Pipeline 控制 API"""
 
 import json
+import fcntl
 import threading
 import logging
 from datetime import datetime, date
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, func, or_
@@ -11,8 +13,10 @@ from sqlalchemy import desc, func, or_
 from app.database import get_db, SessionLocal
 from app.config import settings
 from app.models.analysis import AnalysisRun
+from app.models.manual_ai import ManualAITask
 from app.models.task_log import TaskLog
 from app.services.pipeline_service import (
+    _pipeline_state,
     run_full_pipeline,
     get_pipeline_state,
     cleanup_today_analysis,
@@ -38,6 +42,187 @@ router = APIRouter(prefix="/api/pipeline", tags=["Pipeline"])
 # 单飞锁：同一时刻只允许一个 pipeline 在跑。
 # trigger/resume 用 acquire(blocking=False) 抢锁；线程 finally 里释放。
 _pipeline_lock = threading.Lock()
+_PIPELINE_LOCK_PATH = Path(__file__).resolve().parents[2] / "data" / "pipeline.lock"
+_pipeline_file_handle = None
+
+
+def _acquire_pipeline_lock() -> bool:
+    global _pipeline_file_handle
+    if not _pipeline_lock.acquire(blocking=False):
+        return False
+    _PIPELINE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(_PIPELINE_LOCK_PATH, "a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        _pipeline_lock.release()
+        return False
+    _pipeline_file_handle = handle
+    return True
+
+
+def _release_pipeline_lock() -> None:
+    global _pipeline_file_handle
+    handle, _pipeline_file_handle = _pipeline_file_handle, None
+    if handle is not None:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+    if _pipeline_lock.locked():
+        _pipeline_lock.release()
+
+
+def _pipeline_lock_held_by_other_process() -> bool:
+    _PIPELINE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(_PIPELINE_LOCK_PATH, "a+")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return False
+    finally:
+        handle.close()
+
+
+def _reconciled_pipeline_state(db: Session) -> dict:
+    """Let persisted terminal/waiting state repair stale process-local progress."""
+    state = get_pipeline_state()
+    # A local worker may persist completed before its notification/backfill cleanup ends.
+    if state.get("running") and _pipeline_lock.locked():
+        return state
+
+    run = db.query(AnalysisRun).order_by(desc(AnalysisRun.id)).first()
+    if run is None:
+        _pipeline_state.update(
+            running=False,
+            run_id=None,
+            current_step=None,
+            progress=0,
+            manual_task_id=None,
+            manual_task_type=None,
+            interrupted_run_id=None,
+            paused_run_id=None,
+            persisted_manual_waiting=None,
+            state_recovery_required=False,
+        )
+        return get_pipeline_state()
+
+    updates = {
+        "run_id": run.id,
+        "persisted_manual_waiting": None,
+        "state_recovery_required": False,
+    }
+    if run.status == "completed":
+        unfinished_task = (
+            db.query(ManualAITask)
+            .filter(
+                ManualAITask.run_id == run.id,
+                ManualAITask.task_type.in_((
+                    "pipeline_scoring",
+                    "pipeline_decision",
+                    "live_advice",
+                )),
+                ManualAITask.status.in_(("pending", "submitted", "failed")),
+            )
+            .order_by(desc(ManualAITask.id))
+            .first()
+        )
+        if unfinished_task is not None:
+            progress = {
+                "pipeline_scoring": 25,
+                "pipeline_decision": 65,
+                "live_advice": 95,
+            }.get(unfinished_task.task_type, 0)
+            updates.update(
+                running=False,
+                current_step=f"等待手动 AI 任务（task#{unfinished_task.id}）",
+                progress=progress,
+                manual_task_id=unfinished_task.id,
+                manual_task_type=unfinished_task.task_type,
+                paused_run_id=None,
+                persisted_manual_waiting={
+                    "run_id": run.id,
+                    "run_date": str(run.run_date),
+                    "task_id": unfinished_task.id,
+                    "task_type": unfinished_task.task_type,
+                    "phase": "database_recovery",
+                    "message": f"等待手动 AI 任务（task#{unfinished_task.id}）",
+                    "at": "",
+                },
+            )
+            _pipeline_state.update(updates)
+            return get_pipeline_state()
+        updates.update(
+            running=False,
+            current_step="完成",
+            progress=100,
+            task_id=None,
+            manual_task_id=None,
+            manual_task_type=None,
+            interrupted_run_id=None,
+            paused_run_id=None,
+        )
+    elif run.status == "manual_waiting":
+        meta = {}
+        try:
+            meta = json.loads(run.error_msg or "{}")
+        except (TypeError, ValueError):
+            pass
+        if not isinstance(meta, dict) or not meta.get("__manual_ai__"):
+            meta = {}
+        default_progress = {
+            "pipeline_scoring": 25,
+            "pipeline_decision": 65,
+            "live_advice": 95,
+        }.get(str(meta.get("task_type") or ""), state.get("progress") or 0)
+        raw_progress = meta.get("progress") or default_progress
+        try:
+            progress = int(raw_progress)
+        except (TypeError, ValueError):
+            progress = int(default_progress or 0)
+        updates.update(
+            running=False,
+            current_step=meta.get("message") or "等待手动 AI",
+            progress=progress,
+            manual_task_id=meta.get("task_id"),
+            manual_task_type=meta.get("task_type"),
+            paused_run_id=None,
+        )
+    elif run.status == "paused":
+        updates.update(running=False, progress=50, paused_run_id=run.id)
+    elif run.status in {"failed", "interrupted"}:
+        updates.update(running=False, current_step="失败", progress=0)
+    elif run.status in {"pending", "running"}:
+        active_elsewhere = (
+            _pipeline_lock.locked() or _pipeline_lock_held_by_other_process()
+        )
+        if active_elsewhere:
+            same_run = state.get("run_id") == run.id
+            updates.update(
+                running=True,
+                current_step=(
+                    state.get("current_step")
+                    if same_run and state.get("current_step")
+                    else "流程正在工作进程运行"
+                ),
+                progress=state.get("progress", 0) if same_run else 0,
+            )
+        else:
+            updates.update(
+                running=False,
+                current_step="数据库显示流程未结束，本进程没有活动线程；请从断点继续",
+                progress=0,
+                state_recovery_required=True,
+            )
+    else:
+        return state
+
+    _pipeline_state.update(updates)
+    return get_pipeline_state()
 
 
 def _run_pipeline_in_thread(run_id: int, config_overrides: dict, pause_after_phase_a: bool = True):
@@ -51,9 +236,8 @@ def _run_pipeline_in_thread(run_id: int, config_overrides: dict, pause_after_pha
         db.close()
         # 关键：必须释放，否则下一次 trigger/resume 永远 409
         try:
-            _pipeline_lock.release()
+            _release_pipeline_lock()
         except RuntimeError:
-            # 已被释放（理论上不会发生），忽略
             pass
 
 
@@ -65,16 +249,17 @@ def trigger_pipeline(db: Session = Depends(get_db)):
     语义：先清空"当天"的所有分析数据和缓存，再新建 run 从头跑。
     如果想保留已完成的阶段并从断点恢复，请用 /pipeline/resume。
     """
+    state = _reconciled_pipeline_state(db)
+    if state.get("running"):
+        raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
+    if state.get("state_recovery_required"):
+        raise HTTPException(status_code=409, detail="存在未结束的 run，请先从断点继续")
+
     # 抢单飞锁；抢不到就 409。锁的释放由后台线程的 finally 负责。
-    if not _pipeline_lock.acquire(blocking=False):
+    if not _acquire_pipeline_lock():
         raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
 
     try:
-        # 双保险：DB 维度也检查一次（极端情况下锁与 DB 状态可能不一致）
-        state = get_pipeline_state()
-        if state.get("running"):
-            raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
-
         # SQLite without AUTOINCREMENT can reuse the deleted max id. Preserve the
         # next id before cleanup so retained advice/tasks cannot join the new run.
         today = local_today()
@@ -111,7 +296,7 @@ def trigger_pipeline(db: Session = Depends(get_db)):
         thread.start()
     except Exception:
         # 启动失败时主动释放锁，避免永久 409
-        _pipeline_lock.release()
+        _release_pipeline_lock()
         raise
 
     return ApiResponse(data={
@@ -127,8 +312,8 @@ def clear_pipeline_cache(
     db: Session = Depends(get_db),
 ):
     """清理指定日期的本地缓存，不删除数据库里的分析结果。"""
-    state = get_pipeline_state()
-    if state.get("running"):
+    state = _reconciled_pipeline_state(db)
+    if state.get("running") or state.get("state_recovery_required"):
         raise HTTPException(status_code=409, detail="Pipeline 正在运行中，不能清理缓存")
 
     run_date = target_date or local_today()
@@ -150,14 +335,16 @@ def get_status(db: Session = Depends(get_db)):
       - `resumable`：存在 failed/interrupted 且仍有缓存文件的 run，前端展示「继续分析」
       - `paused`：Phase A 已完成、等待人工继续 Phase B 的 run，前端展示「继续行情分析」
     """
-    state = get_pipeline_state()
+    state = _reconciled_pipeline_state(db)
 
     resumable = None
     paused = None
-    manual_waiting = None
+    manual_waiting = state.pop("persisted_manual_waiting", None)
     if not state.get("running"):
         # ── 失败/中断：用 /pipeline/resume ──
         r = find_resumable_run(db)
+        if state.get("state_recovery_required") and state.get("run_id"):
+            r = db.get(AnalysisRun, state["run_id"])
         if r:
             meta = {}
             try:
@@ -198,12 +385,16 @@ def get_status(db: Session = Depends(get_db)):
                 "at":         meta.get("at", ""),
             }
 
-        m = (
-            db.query(AnalysisRun)
-              .filter(AnalysisRun.status == "manual_waiting")
-              .order_by(desc(AnalysisRun.id))
-              .first()
-        )
+        m = None
+        if manual_waiting is None and state.get("run_id"):
+            m = (
+                db.query(AnalysisRun)
+                .filter(
+                    AnalysisRun.id == state["run_id"],
+                    AnalysisRun.status == "manual_waiting",
+                )
+                .first()
+            )
         if m:
             meta = {}
             try:
@@ -237,14 +428,16 @@ def continue_pipeline(db: Session = Depends(get_db)):
     设计目的：模拟实盘节奏 —— 早上分析新闻，下午 3 点收盘前再分析行情、出推荐和实盘建议，
     避免开盘前用昨日收盘价做决策。
     """
-    if not _pipeline_lock.acquire(blocking=False):
+    state = _reconciled_pipeline_state(db)
+    if state.get("running"):
+        raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
+    if state.get("state_recovery_required"):
+        raise HTTPException(status_code=409, detail="存在未结束的 run，请先从断点继续")
+
+    if not _acquire_pipeline_lock():
         raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
 
     try:
-        state = get_pipeline_state()
-        if state.get("running"):
-            raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
-
         run = find_paused_run(db)
         if not run:
             raise HTTPException(status_code=404, detail="没有处于暂停状态的 run（需先跑 Phase A）")
@@ -271,7 +464,7 @@ def continue_pipeline(db: Session = Depends(get_db)):
         )
         thread.start()
     except Exception:
-        _pipeline_lock.release()
+        _release_pipeline_lock()
         raise
 
     return ApiResponse(data={
@@ -290,16 +483,20 @@ def resume_pipeline(db: Session = Depends(get_db)):
     - 将 status 翻回 running，清掉 error_msg
     - 后台线程进入 run_full_pipeline；每个阶段若缓存命中就跳过
     """
-    if not _pipeline_lock.acquire(blocking=False):
+    state = _reconciled_pipeline_state(db)
+    if state.get("running"):
+        raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
+
+    if not _acquire_pipeline_lock():
         raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
 
     try:
-        state = get_pipeline_state()
-        if state.get("running"):
-            raise HTTPException(status_code=409, detail="Pipeline 正在运行中")
-
         # 不传 run_date：允许恢复昨天跨 0 点中断的 run（按 id 倒序找最近的可恢复项）
-        run = find_resumable_run(db)
+        run = (
+            db.get(AnalysisRun, state["run_id"])
+            if state.get("state_recovery_required") and state.get("run_id")
+            else find_resumable_run(db)
+        )
         if not run:
             raise HTTPException(status_code=404, detail="没有可恢复的 run（没有缓存文件或没有失败/中断记录）")
 
@@ -324,7 +521,7 @@ def resume_pipeline(db: Session = Depends(get_db)):
         )
         thread.start()
     except Exception:
-        _pipeline_lock.release()
+        _release_pipeline_lock()
         raise
 
     return ApiResponse(data={

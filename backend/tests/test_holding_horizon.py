@@ -120,6 +120,7 @@ def test_watchlist_expiry_counts_trading_days_not_calendar_days(app_module, tmp_
             "added_date": "2026-07-10",
             "candidate_valid_days": 2,
         }]
+        tracker._save()
         with patch.object(position_tracker, "trading_days_between", return_value=1):
             assert tracker.archive_stale_watchlist("2026-07-13") == []
         with patch.object(position_tracker, "trading_days_between", return_value=2):
@@ -127,3 +128,37 @@ def test_watchlist_expiry_counts_trading_days_not_calendar_days(app_module, tmp_
 
     assert archived[0]["status"] == "archived"
     assert "2 个交易日" in archived[0]["archive_reason"]
+
+
+def test_blocked_watchlist_can_expire_and_be_archived_explicitly(app_module, tmp_path):
+    from legacy.tracker import position_tracker
+
+    with patch.object(position_tracker, "POSITIONS_FILE", str(tmp_path / "positions.json")):
+        tracker = position_tracker.PositionTracker()
+        tracker._data["watchlist"] = [{
+            "id": "blocked-expired",
+            "code": "000113",
+            "name": "阻塞候选",
+            "status": "blocked",
+            "lifecycle_status": "blocked",
+            "added_date": "2026-07-10",
+            "candidate_valid_days": 2,
+        }]
+        tracker._save()
+        with patch.object(position_tracker, "trading_days_between", return_value=2):
+            expired = tracker.archive_stale_watchlist("2026-07-14")
+
+        tracker._data["watchlist"] = [{
+            "id": "blocked-manual",
+            "code": "000114",
+            "name": "手工归档候选",
+            "status": "blocked",
+            "lifecycle_status": "blocked",
+            "added_date": "2026-07-14",
+        }]
+        tracker._save()
+        manual = tracker.archive_watchlist_item("blocked-manual", "人工复核后归档")
+
+    assert expired[0]["status"] == "archived"
+    assert manual["status"] == "archived"
+    assert manual["archive_reason"] == "人工复核后归档"

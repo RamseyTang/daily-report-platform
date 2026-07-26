@@ -297,7 +297,9 @@ def get_watchlist(db: Session = Depends(get_db)):
     open_map = position_repo.open_id_index()
     result = []
     for w in items:
-        is_add = bool(w.get("is_add_position"))
+        is_add = w.get("is_add_position") is True or str(
+            w.get("is_add_position") or ""
+        ).strip().lower() in {"1", "true", "yes", "on"}
         target_pid = w.get("target_position_id", "")
         target_pos = open_map.get(target_pid, {}) if is_add else {}
         snap = snapshot_prices.get(str(w.get("code") or "").strip(), {})
@@ -408,7 +410,10 @@ def get_pending_sells(db: Session = Depends(get_db)):
             "reduce_to": s.get("reduce_to", ""),
             "trigger_kind": s.get("trigger_kind", ""),
             "auto_stop_loss": bool(s.get("auto_stop_loss")),
-            "execute_on_next_quote": bool(s.get("execute_on_next_quote")),
+            "execute_on_next_quote": (
+                s.get("execute_on_next_quote") is True
+                or str(s.get("execute_on_next_quote") or "").strip().lower() in {"1", "true", "yes", "on"}
+            ),
             "exit_reason_category": s.get("exit_reason_category", ""),
             "early_exit_guard": bool(s.get("early_exit_guard")),
             "required_close_confirmations": s.get("required_close_confirmations") or 0,

@@ -10,9 +10,15 @@ tracker/position_tracker.py
 
 import json
 import logging
+import math
 import os
+import fcntl
+import tempfile
+import threading
+import uuid
 from copy import deepcopy
 from datetime import datetime
+from functools import wraps
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -25,6 +31,7 @@ try:
         position_pct,
         trading_days_between,
     )
+    from .state_schema import validate_tracker_state
 except ImportError:
     from tracker.holding_horizon import (
         approve_initial_position,
@@ -35,12 +42,49 @@ except ImportError:
         position_pct,
         trading_days_between,
     )
+    from tracker.state_schema import validate_tracker_state
 
 logger = logging.getLogger(__name__)
 
 DATA_DIR       = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 POSITIONS_FILE = os.path.join(DATA_DIR, "positions.json")
 os.makedirs(DATA_DIR, exist_ok=True)
+_POSITION_THREAD_LOCK = threading.RLock()
+HISTORICAL_CORRECTION_SOURCE = "historical_trigger_replay"
+
+
+class PositionDataCorruptionError(RuntimeError):
+    pass
+
+
+def _locked_state(method):
+    """Serialize every tracker read-modify-write cycle across threads/processes."""
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        state = self._thread_state
+        if getattr(state, "mutation_depth", 0) > 0:
+            return method(self, *args, **kwargs)
+        with _POSITION_THREAD_LOCK:
+            lock_path = f"{POSITIONS_FILE}.lock"
+            os.makedirs(os.path.dirname(POSITIONS_FILE) or ".", exist_ok=True)
+            with open(lock_path, "a+", encoding="utf-8") as lock_handle:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                state.mutation_depth = 1
+                state.defer_save = True
+                state.save_requested = False
+                try:
+                    self._data = self._load()
+                    result = method(self, *args, **kwargs)
+                    if state.save_requested:
+                        state.defer_save = False
+                        self._save()
+                    return result
+                finally:
+                    state.defer_save = False
+                    state.save_requested = False
+                    state.mutation_depth = 0
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    return wrapped
 
 
 def _nf(v, default: float = 0.0) -> float:
@@ -51,6 +95,10 @@ def _nf(v, default: float = 0.0) -> float:
         import re as _re
         m = _re.search(r"-?\d+(\.\d+)?", str(v or ""))
         return float(m.group()) if m else default
+
+
+def _is_true(value) -> bool:
+    return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _is_next_quote_exit_condition(value: str) -> bool:
@@ -65,7 +113,12 @@ class PositionTracker:
     """买卖推荐追踪 & 收益率计算"""
 
     def __init__(self):
-        self._data = self._load()
+        self._thread_state = threading.local()
+        self._data = {}
+        self._normalize_and_save()
+
+    @_locked_state
+    def _normalize_and_save(self) -> None:
         if self._normalize_horizon_data():
             self._save()
 
@@ -111,18 +164,180 @@ class PositionTracker:
         if os.path.exists(POSITIONS_FILE):
             try:
                 with open(POSITIONS_FILE, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
+                    data = json.load(f)
+                return validate_tracker_state(data)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                logger.error("[追踪] positions.json 无法读取，已拒绝覆盖原文件: %s", exc)
+                raise PositionDataCorruptionError(
+                    f"持仓文件损坏或不可读，已停止写入并保留原文件: {POSITIONS_FILE}"
+                ) from exc
         return {"open": [], "watchlist": [], "pending_sells": [], "closed": [], "history_stats": {}}
 
     def _save(self):
-        with open(POSITIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, ensure_ascii=False, indent=2)
+        state = self._thread_state
+        if getattr(state, "defer_save", False):
+            state.save_requested = True
+            return
+        target_dir = os.path.dirname(POSITIONS_FILE) or "."
+        os.makedirs(target_dir, exist_ok=True)
+        temp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_dir,
+                prefix=".positions-",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = f.name
+                json.dump(self._data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, POSITIONS_FILE)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def _record_execution_event(
+        self,
+        *,
+        kind: str,
+        item_id: str,
+        code: str,
+        price: float,
+        result: Dict,
+        position_id: str = "",
+    ) -> str:
+        event_id = f"{kind}:{item_id}"
+        outbox = self._data.setdefault("execution_outbox", [])
+        if not any(event.get("id") == event_id for event in outbox):
+            outbox.append({
+                "id": event_id,
+                "kind": kind,
+                "item_id": item_id,
+                "code": code,
+                "price": _nf(price),
+                "position_id": position_id,
+                "result": deepcopy(result),
+                "status": "pending",
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+            })
+        return event_id
+
+    @_locked_state
+    def get_pending_execution_events(self) -> List[Dict]:
+        return deepcopy([
+            event for event in self._data.get("execution_outbox", [])
+            if event.get("status") == "pending"
+        ])
+
+    @_locked_state
+    def mark_execution_events_synced(self, event_ids: List[str]) -> int:
+        wanted = {str(value or "") for value in event_ids if value}
+        if not wanted:
+            return 0
+        changed = 0
+        synced_at = datetime.now().isoformat(timespec="seconds")
+        for event in self._data.get("execution_outbox", []):
+            if event.get("id") in wanted and event.get("status") != "synced":
+                event["status"] = "synced"
+                event["synced_at"] = synced_at
+                changed += 1
+        if changed:
+            all_events = self._data.get("execution_outbox", [])
+            pending = [event for event in all_events if event.get("status") == "pending"]
+            synced = [event for event in all_events if event.get("status") != "pending"]
+            keep_synced = max(0, 200 - len(pending))
+            self._data["execution_outbox"] = pending + synced[-keep_synced:] if keep_synced else pending
+            self._save()
+        return changed
+
+    @_locked_state
+    def restore_position_record(self, bucket: str, record: Dict) -> bool:
+        """Restore a DB-backed position without bypassing tracker concurrency rules."""
+        if bucket not in {"open", "closed"} or not isinstance(record, dict) or not record.get("id"):
+            return False
+        record_id = str(record["id"])
+        if any(
+            str(item.get("id") or "") == record_id
+            for name in ("open", "closed")
+            for item in self._data.get(name, [])
+        ):
+            return False
+        self._data.setdefault(bucket, []).append(deepcopy(record))
+        if bucket == "closed":
+            self._update_stats()
+        self._save()
+        return True
+
+    @_locked_state
+    def merge_reopened_position(
+        self,
+        position_id: str,
+        merged_position: Dict,
+        merge_date: str,
+    ) -> Optional[Dict]:
+        """Merge an older DB lot into the current tracker lot under one lock."""
+        current = next(
+            (row for row in self._data.get("open", []) if row.get("id") == position_id),
+            None,
+        )
+        if not current:
+            return None
+        merged_id = str(merged_position.get("id") or "")
+        notes = current.setdefault("add_position_notes", [])
+        if not isinstance(notes, list):
+            notes = []
+            current["add_position_notes"] = notes
+        if merged_id and any(note.get("merged_position_id") == merged_id for note in notes):
+            return deepcopy(current)
+
+        current_pct = self._parse_position_pct(current.get("position_size", ""))
+        merged_pct = self._parse_position_pct(merged_position.get("position_size", ""))
+        total_pct = current_pct + merged_pct
+        if total_pct <= 0:
+            return None
+        current_entry = _nf(current.get("entry_price"))
+        merged_entry = _nf(merged_position.get("entry_price"))
+        weighted_entry = (
+            (current_entry * current_pct + merged_entry * merged_pct) / total_pct
+            if current_pct > 0 and merged_pct > 0 and current_entry > 0 and merged_entry > 0
+            else (current_entry or merged_entry)
+        )
+        current_price = _nf(current.get("current_price"))
+        if weighted_entry > 0 and current_price > 0:
+            current["unrealized_pnl"] = round(
+                (current_price - weighted_entry) / weighted_entry * 100,
+                4,
+            )
+        if weighted_entry > 0:
+            current["entry_price"] = round(weighted_entry, 4)
+        current["position_size"] = self._format_position_pct(total_pct)
+        current["highest_price"] = max(
+            _nf(current.get("highest_price")),
+            _nf(merged_position.get("highest_price")),
+        )
+        for field in ("entry_date", "report_date"):
+            old_value = str(merged_position.get(field) or "")
+            current_value = str(current.get(field) or "")
+            if old_value and (not current_value or old_value < current_value):
+                current[field] = old_value
+        notes.append({
+            "date": merge_date,
+            "action": "merge_reopen",
+            "reason": f"合并同代码历史残留仓位 {merged_id}",
+            "size": merged_position.get("position_size", ""),
+            "merged_position_id": merged_id,
+            "merged_entry_price": merged_entry,
+        })
+        self._save()
+        return deepcopy(current)
 
     # ──────────────────────────────────────────────────────────
     # 开仓（AI推荐买入）
     # ──────────────────────────────────────────────────────────
+    @_locked_state
     def open_position(
         self,
         code:          str,
@@ -140,6 +355,8 @@ class PositionTracker:
         entry_trigger_type: str = "",
         strategy_version: str = "",
         holding_plan: Optional[Dict] = None,
+        entry_date: str = "",
+        entry_at: str = "",
     ) -> Dict:
         """记录一笔买入推荐"""
         def _nf(v, default=0.0):
@@ -170,12 +387,14 @@ class PositionTracker:
         initial_position_pct = self._parse_position_pct(position_size)
 
         today = datetime.now().strftime("%Y-%m-%d")
+        effective_entry_date = str(entry_date or today)
         pos = {
-            "id":            f"{code}_{today}_{len(self._data['open'])}",
+            "id":            f"{code}_{effective_entry_date}_{uuid.uuid4().hex[:12]}",
             "code":          code,
             "name":          name,
             "entry_price":   entry_price,
-            "entry_date":    today,
+            "entry_date":    effective_entry_date,
+            "entry_at":      str(entry_at or ""),
             "report_date":   report_date or today,
             "reason":        reason,
             "news_title":    news_title,
@@ -206,6 +425,187 @@ class PositionTracker:
         logger.info(f"  [追踪] 新增持仓 {name}({code}) @{entry_price:.2f} 目标:{target_price:.2f}")
         return pos
 
+    @_locked_state
+    def correct_historical_missed_trigger(
+        self,
+        archived_watchlist_item_id: str,
+        *,
+        trigger_at: str,
+        trigger_price: float,
+        evidence_summary: str,
+        current_price: float,
+        current_price_at: str,
+        current_price_source: str,
+        highest_price_after_trigger: float,
+        correction_source: str = HISTORICAL_CORRECTION_SOURCE,
+    ) -> Dict:
+        """Restore one proven archived tracker trigger without touching live state.
+
+        This is intentionally narrower than ``trigger_watchlist_item``: it only
+        accepts an archived source item and leaves that archive record intact.
+        """
+        item_id = str(archived_watchlist_item_id or "").strip()
+        if not item_id:
+            return {"status": "invalid", "reason": "缺少归档候选ID"}
+        try:
+            trigger_dt = datetime.fromisoformat(str(trigger_at).replace("Z", "+00:00"))
+            current_dt = datetime.fromisoformat(str(current_price_at).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return {"status": "invalid", "reason": "历史触发或当前行情时间格式无效"}
+        if current_dt < trigger_dt:
+            return {"status": "invalid", "reason": "当前行情时间早于历史触发时间"}
+
+        entry_price = _nf(trigger_price)
+        latest_price = _nf(current_price)
+        high_after = _nf(highest_price_after_trigger)
+        if entry_price <= 0 or latest_price <= 0 or high_after <= 0:
+            return {"status": "invalid", "reason": "历史触发、当前或最高价格无效"}
+        if not str(evidence_summary or "").strip() or not str(current_price_source or "").strip():
+            return {"status": "invalid", "reason": "缺少纠偏证据或当前行情来源"}
+
+        archived = next(
+            (item for item in self._data.get("watchlist_archive", []) if item.get("id") == item_id),
+            None,
+        )
+        if not archived:
+            return {"status": "not_found_in_archive", "reason": "只允许从归档待买项纠偏"}
+
+        correction_source = str(correction_source or "").strip()
+        if not correction_source:
+            return {"status": "invalid", "reason": "缺少历史纠偏来源"}
+        exact_trigger_at = trigger_dt.isoformat(timespec="seconds")
+
+        existing = next(
+            (
+                position for bucket in ("open", "closed")
+                for position in self._data.get(bucket, [])
+                if str(position.get("source_watchlist_item_id") or "") == item_id
+            ),
+            None,
+        )
+        if existing:
+            correction = existing.get("historical_correction") or {}
+            archive_correction = archived.get("historical_correction") or {}
+            exact_match = (
+                correction.get("kind") == "missed_tracker_trigger"
+                and correction.get("source") == correction_source
+                and correction.get("trigger_at") == exact_trigger_at
+                and _nf(correction.get("trigger_price")) == entry_price
+                and archive_correction.get("status") == "corrected"
+                and archive_correction.get("source") == correction_source
+                and archive_correction.get("position_id") == existing.get("id")
+                and archive_correction.get("trigger_at") == exact_trigger_at
+                and _nf(archive_correction.get("trigger_price")) == entry_price
+            )
+            if not exact_match:
+                return {
+                    "status": "conflict",
+                    "position": deepcopy(existing),
+                    "reason": "来源候选已有非同一历史纠偏持仓，拒绝覆盖",
+                }
+            return {
+                "status": "already_corrected",
+                "position": deepcopy(existing),
+                "reason": "该归档候选已存在tracker持仓，未重复开仓",
+            }
+
+        if _is_true(archived.get("is_add_position")):
+            return {"status": "invalid", "reason": "历史加仓候选不能伪造为新开仓"}
+        target_price = _nf(archived.get("target_price"))
+        hard_stop = _nf(archived.get("hard_stop_loss") or archived.get("stop_loss"))
+        if not str(archived.get("code") or "").strip() or not str(archived.get("name") or "").strip():
+            return {"status": "invalid", "reason": "归档候选缺少代码或名称"}
+        if target_price <= entry_price or hard_stop <= 0 or hard_stop >= entry_price:
+            return {"status": "invalid", "reason": "归档候选目标或硬止损价格几何无效"}
+
+        entry_date = trigger_dt.date().isoformat()
+        correction_at = datetime.now().isoformat(timespec="seconds")
+        position = self.open_position(
+            code=str(archived.get("code") or ""),
+            name=str(archived.get("name") or ""),
+            entry_price=entry_price,
+            reason=(
+                f"{archived.get('reason', '')}；历史漏单纠偏："
+                f"{trigger_dt.isoformat(timespec='seconds')} 已满足原触发规则"
+            ),
+            target_price=archived.get("target_price"),
+            stop_loss=archived.get("stop_loss"),
+            position_size=str(archived.get("position_size") or ""),
+            holding_type=str(archived.get("holding_type") or ""),
+            news_title=str(archived.get("news_title") or ""),
+            report_date=str(archived.get("recommend_date") or entry_date),
+            source_watchlist_item_id=item_id,
+            evidence_level=str(archived.get("evidence_level") or ""),
+            entry_trigger_type=str(archived.get("entry_trigger_type") or ""),
+            strategy_version=str(archived.get("strategy_version") or ""),
+            holding_plan=archived,
+            entry_date=entry_date,
+            entry_at=trigger_dt.isoformat(timespec="seconds"),
+        )
+        current_date = current_dt.date().isoformat()
+        position["current_price"] = latest_price
+        position["current_price_at"] = current_dt.isoformat(timespec="seconds")
+        position["current_price_source"] = str(current_price_source)
+        position["highest_price"] = max(entry_price, high_after, latest_price)
+        position["unrealized_pnl"] = round((latest_price - entry_price) / entry_price * 100, 4)
+        position["days_held"] = trading_days_between(entry_date, current_date)
+        position["last_updated"] = current_date
+        position["historical_correction"] = {
+            "kind": "missed_tracker_trigger",
+            "source": correction_source,
+            "correction_at": correction_at,
+            "trigger_at": exact_trigger_at,
+            "trigger_price": entry_price,
+            "evidence_summary": str(evidence_summary),
+            "current_price": latest_price,
+            "current_price_at": current_dt.isoformat(timespec="seconds"),
+            "current_price_source": str(current_price_source),
+            "highest_price_after_trigger": position["highest_price"],
+        }
+        position["add_position_notes"] = [{
+            "date": entry_date,
+            "action": "historical_missed_trigger_correction",
+            "reason": "历史漏单纠偏：已按可验证分钟触发点恢复tracker持仓",
+            "source_watchlist_item_id": item_id,
+            "trigger_at": trigger_dt.isoformat(timespec="seconds"),
+            "trigger_price": entry_price,
+            "evidence_summary": str(evidence_summary),
+            "correction_at": correction_at,
+        }]
+
+        original_archive_reason = str(archived.get("archive_reason") or "")
+        archived["historical_correction"] = {
+            "status": "corrected",
+            "source": correction_source,
+            "correction_at": correction_at,
+            "position_id": position["id"],
+            "trigger_at": exact_trigger_at,
+            "trigger_price": entry_price,
+            "evidence_summary": str(evidence_summary),
+            "original_archive_reason": original_archive_reason,
+        }
+        archived["historical_correction_at"] = correction_at
+
+        event_id = self._record_execution_event(
+            kind="watchlist",
+            item_id=item_id,
+            code=position["code"],
+            price=entry_price,
+            result=position,
+            position_id=position["id"],
+        )
+        self._save()
+        logger.warning(
+            "  [追踪-历史纠偏] %s(%s) @ %.2f，来源候选 %s",
+            position.get("name"), position.get("code"), entry_price, item_id,
+        )
+        return {
+            "status": "corrected",
+            "position": deepcopy(position),
+            "archive": deepcopy(archived),
+            "_execution_event_id": event_id,
+        }
+
     def _ensure_stop_loss_pending_sell(self, pos: Dict) -> Optional[Dict]:
         """开仓后自动生成硬止损待卖项，统一交给分钟监控确认/执行。"""
         entry_price = _nf(pos.get("entry_price"))
@@ -235,6 +635,7 @@ class PositionTracker:
     # ──────────────────────────────────────────────────────────
     # 待买区（非交易日推荐 → 下一交易日开盘评估后买入）
     # ──────────────────────────────────────────────────────────
+    @_locked_state
     def add_to_watchlist(
         self,
         code:          str,
@@ -263,6 +664,15 @@ class PositionTracker:
         strategy_version: str = "",
         candidate_valid_days: int = 0,
         holding_plan: Optional[Dict] = None,
+        confirm_condition: str = "",
+        volume_condition: str = "",
+        all_of: Optional[List] = None,
+        any_of: Optional[List] = None,
+        execution_condition: str = "",
+        entry_condition: str = "",
+        market_condition: str = "",
+        sector_condition: str = "",
+        industry_condition: str = "",
     ) -> Dict:
         """将非交易日推荐加入待买区，等下一个交易日评估后买入。
 
@@ -275,24 +685,26 @@ class PositionTracker:
         target_price = _nf(target_price)
         stop_loss    = _nf(stop_loss)
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
         if "watchlist" not in self._data:
             self._data["watchlist"] = []
 
+        is_add_position = _is_true(is_add_position)
         if is_add_position:
             # 加仓：同一 position_id 已有待处理的加仓项则跳过（避免多次 AI 重复推荐）
             for w in self._data["watchlist"]:
                 if (
-                    w.get("is_add_position")
+                    _is_true(w.get("is_add_position"))
                     and w.get("target_position_id") == target_position_id
-                    and w.get("status") == "watching"
+                    and w.get("status") in {"watching", "price_deviated", "blocked"}
                 ):
                     logger.debug(f"  [待买区-加仓] {name}({code}) 已在队列，跳过")
                     return {}
         else:
             # 新建仓：持仓或待买区都不能重复
             already_watch = any(
-                (not w.get("is_add_position")) and w["code"] == code
+                (not _is_true(w.get("is_add_position"))) and w["code"] == code
                 for w in self._data["watchlist"]
             )
             already_open  = any(p["code"] == code for p in self._data["open"])
@@ -322,24 +734,56 @@ class PositionTracker:
         })
         plan = normalize_holding_plan(holding_type, plan_source)
         max_days = plan["candidate_valid_days"]
-        sizing = approve_initial_position(
-            position_size,
-            horizon=plan["horizon"],
-            ref_price=ref_price,
-            stop_loss=stop_loss,
-            evidence_level=evidence_level,
-        )
-        approved_position_size = self._format_position_pct(sizing["approved_position_pct"])
-
-        if run_id:
-            item_id = f"watch_{code}_{today}_run{int(run_id or 0)}"
+        requested_position_pct = self._strict_position_pct(position_size)
+        if requested_position_pct is None:
+            sizing = {
+                "requested_position_pct": 0.0,
+                "approved_position_pct": 0.0,
+                "stop_distance_pct": None,
+                "risk_budget_pct": 0.5,
+                "position_adjustment_reason": "仓位格式无效",
+            }
+            approved_position_size = ""
+            lifecycle_status = "blocked"
+            lifecycle_reason = "仓位必须是大于0的有限百分比，不能自动补成默认仓位"
         else:
-            # 同日同股归档后再次推荐时不能复用 id，否则 outcome/实盘候选会串账。
-            seq = len(self._data.get("watchlist", [])) + len(self._data.get("watchlist_archive", []))
-            item_id = f"watch_{code}_{today}_{seq}"
+            sizing = approve_initial_position(
+                requested_position_pct,
+                horizon=plan["horizon"],
+                ref_price=ref_price,
+                stop_loss=stop_loss,
+                evidence_level=evidence_level,
+            )
+            approved_position_size = self._format_position_pct(sizing["approved_position_pct"])
+
+        unique = uuid.uuid4().hex[:10]
+        if run_id:
+            item_id = f"watch_{code}_{today}_{unique}_run{int(run_id or 0)}"
+        else:
+            item_id = f"watch_{code}_{today}_{unique}"
 
         normalized_rule = trigger_rule if isinstance(trigger_rule, dict) else {}
+        if not normalized_rule and isinstance(raw_plan.get("trigger_rule"), dict):
+            normalized_rule = raw_plan["trigger_rule"]
+        execution_fields = {
+            "confirm_condition": confirm_condition,
+            "volume_condition": volume_condition,
+            "all_of": all_of,
+            "any_of": any_of,
+            "execution_condition": execution_condition,
+            "entry_condition": entry_condition,
+            "market_condition": market_condition,
+            "sector_condition": sector_condition,
+            "industry_condition": industry_condition,
+        }
+        # Legacy callers often pass the raw recommendation as holding_plan. Keep
+        # these executable constraints instead of silently turning them into a
+        # price-only watcher before the runtime admission check sees them.
+        for key, value in tuple(execution_fields.items()):
+            if value in (None, "", [], {}):
+                execution_fields[key] = raw_plan.get(key)
         normalized_evidence = str(evidence_level or "").upper()
+        normalized_lifecycle = str(lifecycle_status or "watching").strip().lower()
         item = {
             "id":                 item_id,
             "code":               code,
@@ -353,11 +797,12 @@ class PositionTracker:
             "holding_type":       plan["holding_type"],
             "catalyst":           catalyst,
             "recommend_date":     recommend_date or today,
-            "status":             "watching",      # watching → confirmed → dismissed → expired → archived
-            "lifecycle_status":    lifecycle_status or "watching",
+            "status":             "blocked" if normalized_lifecycle == "blocked" else "watching",
+            "lifecycle_status":    normalized_lifecycle,
             "lifecycle_reason":    lifecycle_reason or "",
             "added_date":         today,
-            "is_add_position":    bool(is_add_position),
+            "added_at":           now.isoformat(timespec="seconds"),
+            "is_add_position":    is_add_position,
             "target_position_id": target_position_id or "",
             # 事件驱动语义
             "trigger_condition":    trigger_condition or "",
@@ -367,6 +812,11 @@ class PositionTracker:
             "candidate_valid_days": max_days,
             "run_id":               int(run_id or 0),
             "trigger_rule":         normalized_rule,
+            **{
+                key: value
+                for key, value in execution_fields.items()
+                if value not in (None, "", [], {})
+            },
             "evidence_level":       normalized_evidence,
             "entry_trigger_type":   str(normalized_rule.get("trigger_type") or "text"),
             "strategy_version":     strategy_version or "",
@@ -385,6 +835,7 @@ class PositionTracker:
         logger.info(f"  [待买区-{kind}] 加入 {name}({code}) 参考价:{ref_price:.2f}，等待交易日确认")
         return item
 
+    @_locked_state
     def archive_stale_watchlist(self, today_str: str = "") -> List[Dict]:
         """
         事件驱动 watchlist 的自动降级：
@@ -409,7 +860,7 @@ class PositionTracker:
         kept: List[Dict] = []
         for item in watchlist:
             # 涨幅偏离只代表暂不追，仍需参与交易日有效期检查。
-            if item.get("status") not in ("watching", "price_deviated"):
+            if item.get("status") not in ("watching", "price_deviated", "blocked"):
                 kept.append(item)
                 continue
             added = item.get("added_date") or item.get("recommend_date") or today_str
@@ -422,6 +873,7 @@ class PositionTracker:
                 item["status"] = "archived"
                 item["lifecycle_status"] = "archived"
                 item["archived_date"] = today_str
+                item["archived_at"] = datetime.now().isoformat(timespec="seconds")
                 item["archive_reason"] = (
                     f"超过 {max_days} 个交易日未触发买入条件（已观察 {age_days} 个交易日）"
                 )
@@ -442,6 +894,7 @@ class PositionTracker:
                 )
         return newly_archived
 
+    @_locked_state
     def activate_watchlist(self, snapshot: Dict[str, Dict]) -> List[Dict]:
         """
         交易日开盘时调用：
@@ -449,101 +902,28 @@ class PositionTracker:
         或对已有持仓执行加仓（不新开，仅写入 add_position_notes 并累加仓位百分比）。
         返回：本次激活的项目列表（新建仓返回 pos dict，加仓返回 note dict）
         """
-        watchlist = self._data.get("watchlist", [])
-        if not watchlist:
-            return []
+        logger.warning("[待买区] activate_watchlist 已停用；买入只能由分钟触发监控执行")
+        return []
 
-        activated, kept = [], []
-        for item in watchlist:
-            code      = item["code"]
-            ref_price = _nf(item.get("ref_price"))
-            cur_info  = snapshot.get(code, {})
-            cur_price = _nf(cur_info.get("price"), default=ref_price)
-
-            # 价格偏离超过5%（跳空高开/低开），不追入，保留观察或丢弃
-            if ref_price > 0:
-                deviation = abs(cur_price - ref_price) / ref_price
-                if deviation > 0.05:
-                    logger.info(
-                        f"  [待买区] {item['name']}({code}) 价格偏离 "
-                        f"{deviation*100:.1f}%（参考:{ref_price:.2f} 现:{cur_price:.2f}），暂不买入"
-                    )
-                    item["status"] = "price_deviated"
-                    kept.append(item)
-                    continue
-
-            if item.get("is_add_position"):
-                # 加仓：找到原持仓追加，不 open 新持仓
-                note = self.apply_add_position(
-                    position_id = item.get("target_position_id", ""),
-                    reason      = item.get("reason", "AI建议加仓"),
-                    size        = item.get("position_size", ""),
-                    ref_price   = cur_price,
-                )
-                if note:
-                    item["status"] = "confirmed"
-                    activated.append({"type": "add", "code": code, "note": note})
-                    logger.info(
-                        f"  [待买区→加仓] {item['name']}({code}) "
-                        f"追加 {item.get('position_size','')} @ {cur_price:.2f}"
-                    )
-                else:
-                    # 原持仓可能已被平仓，加仓无意义，标记取消
-                    item["status"] = "cancelled"
-                    logger.info(f"  [待买区-加仓] {item['name']}({code}) 原持仓已不存在，取消")
-                continue
-
-            # 正常：转为正式持仓
-            pos = self.open_position(
-                code          = code,
-                name          = item["name"],
-                entry_price   = cur_price,
-                reason        = item["reason"],
-                target_price  = item["target_price"],
-                stop_loss     = item["stop_loss"],
-                position_size = item["position_size"],
-                holding_type  = item["holding_type"],
-                news_title    = item["news_title"],
-                report_date   = item["recommend_date"],
-                source_watchlist_item_id = item.get("id", ""),
-                holding_plan=item,
-            )
-            item["status"] = "confirmed"
-            activated.append(pos)
-            logger.info(
-                f"  [待买区→持仓] {item['name']}({code}) "
-                f"参考:{ref_price:.2f} → 实际买入:{cur_price:.2f}"
-            )
-
-        # 清空已处理的，保留价格偏离的继续观察（最多保留7天）
-        today = datetime.now().strftime("%Y-%m-%d")
-        final_watchlist = []
-        for item in kept:
-            added = item.get("added_date", today)
-            days  = (datetime.strptime(today, "%Y-%m-%d") -
-                     datetime.strptime(added, "%Y-%m-%d")).days
-            if days < 7:
-                final_watchlist.append(item)
-            else:
-                item["status"] = "expired"
-                logger.info(f"  [待买区] {item['name']}({item['code']}) 超7天未买入，移除")
-
-        self._data["watchlist"] = final_watchlist
-        self._save()
-
-        if activated:
-            logger.info(f"  [待买区] 本次激活 {len(activated)} 只进入正式持仓")
-        return activated
-
+    @_locked_state
     def get_watchlist(self) -> List[Dict]:
-        return self._data.get("watchlist", [])
+        return deepcopy(self._data.get("watchlist", []))
 
+    @_locked_state
+    def get_watchlist_archive(self) -> List[Dict]:
+        return deepcopy(self._data.get("watchlist_archive", []))
+
+    @_locked_state
     def update_watchlist_item(self, item_id: str, **fields) -> Optional[Dict]:
         """更新待买候选的审计/触发字段；用于每日综合决策复核候选池。"""
         if not item_id:
             return None
         allowed = {
+            "status",
             "trigger_condition", "invalidate_condition", "trigger_rule",
+            "confirm_condition", "volume_condition", "all_of", "any_of",
+            "execution_condition", "entry_condition", "market_condition",
+            "sector_condition", "industry_condition",
             "lifecycle_status", "lifecycle_reason", "catalyst",
             "catalyst_eta_days", "max_active_days", "candidate_valid_days", "target_price",
             "stop_loss", "position_size", "holding_type",
@@ -586,6 +966,7 @@ class PositionTracker:
             return item
         return None
 
+    @_locked_state
     def mark_watchlist_checked(
         self,
         item_id: str,
@@ -611,9 +992,13 @@ class PositionTracker:
                 item["trigger_eval_note"] = note or ""
                 if lifecycle_status:
                     item["lifecycle_status"] = lifecycle_status
-                    if lifecycle_status == "price_deviated":
+                    if lifecycle_status == "blocked":
+                        item["status"] = "blocked"
+                    elif lifecycle_status == "price_deviated":
                         item["status"] = "price_deviated"
-                    elif lifecycle_status == "watching" and item.get("status") == "price_deviated":
+                    elif lifecycle_status in {"watching", "downgraded"} and item.get("status") in {
+                        "blocked", "price_deviated",
+                    }:
                         item["status"] = "watching"
                 if lifecycle_reason:
                     item["lifecycle_reason"] = lifecycle_reason
@@ -625,6 +1010,7 @@ class PositionTracker:
                 return True
         return False
 
+    @_locked_state
     def mark_pending_sell_checked(
         self,
         item_id: str,
@@ -655,6 +1041,7 @@ class PositionTracker:
                 return True
         return False
 
+    @_locked_state
     def archive_watchlist_item(
         self,
         item_id: str,
@@ -668,10 +1055,11 @@ class PositionTracker:
         archived: Optional[Dict] = None
         today = datetime.now().strftime("%Y-%m-%d")
         for item in watchlist:
-            if item.get("id") == item_id and item.get("status") in ("watching", "price_deviated"):
+            if item.get("id") == item_id and item.get("status") in ("watching", "price_deviated", "blocked"):
                 item["status"] = "archived"
                 item["lifecycle_status"] = "archived"
                 item["archived_date"] = today
+                item["archived_at"] = datetime.now().isoformat(timespec="seconds")
                 item["archive_reason"] = reason
                 item["lifecycle_reason"] = reason
                 item["archive_price"] = _nf(price)
@@ -688,6 +1076,7 @@ class PositionTracker:
             )
         return archived
 
+    @_locked_state
     def trigger_watchlist_item(
         self,
         item_id: str,
@@ -713,7 +1102,7 @@ class PositionTracker:
 
         code = target["code"]
         cur_price = _nf(current_price, default=_nf(target.get("ref_price")))
-        if target.get("is_add_position"):
+        if _is_true(target.get("is_add_position")):
             note = self.apply_add_position(
                 position_id=target.get("target_position_id", ""),
                 reason=f"{target.get('reason', 'AI建议加仓')}；盘中触发：{trigger_reason}",
@@ -734,7 +1123,12 @@ class PositionTracker:
                 target["lifecycle_status"] = "archived"
                 target["archive_reason"] = "原持仓不存在，取消加仓"
                 target["lifecycle_reason"] = target["archive_reason"]
+                target["archived_date"] = datetime.now().strftime("%Y-%m-%d")
+                target["archived_at"] = datetime.now().isoformat(timespec="seconds")
                 self._data.setdefault("watchlist_archive", []).append(target)
+                self._data["watchlist"] = kept
+                self._save()
+                return {"type": "cancelled", "code": code, "item": deepcopy(target)}
         else:
             pos = self.open_position(
                 code=code,
@@ -762,10 +1156,21 @@ class PositionTracker:
                 f"触发买入:{cur_price:.2f}（{trigger_reason}）"
             )
 
+        event_id = self._record_execution_event(
+            kind="watchlist",
+            item_id=item_id,
+            code=code,
+            price=cur_price,
+            result=result,
+            position_id=str(target.get("target_position_id") or result.get("id") or ""),
+        )
         self._data["watchlist"] = kept
         self._save()
-        return result
+        returned = deepcopy(result)
+        returned["_execution_event_id"] = event_id
+        return returned
 
+    @_locked_state
     def get_watchlist_summary(self) -> str:
         """待买区摘要文本，供AI分析和报告使用"""
         wl = self.get_watchlist()
@@ -789,8 +1194,18 @@ class PositionTracker:
     def _parse_position_pct(size_str: str) -> float:
         """从 '重仓30%' / '15%' / '轻仓5' 里抽出百分比数字，找不到返回 0"""
         import re as _re
-        m = _re.search(r"(\d+(?:\.\d+)?)", str(size_str or ""))
+        m = _re.search(r"(-?\d+(?:\.\d+)?)", str(size_str or ""))
         return float(m.group(1)) if m else 0.0
+
+    @staticmethod
+    def _strict_position_pct(size_str: str) -> Optional[float]:
+        import re as _re
+
+        match = _re.search(r"(-?\d+(?:\.\d+)?)", str(size_str or ""))
+        if not match:
+            return None
+        value = float(match.group(1))
+        return value if math.isfinite(value) and value > 0 else None
 
     @staticmethod
     def _format_position_pct(pct: float) -> str:
@@ -1024,6 +1439,7 @@ class PositionTracker:
             "missing_exit_weight_pct": round(missing_pct, 4),
         }
 
+    @_locked_state
     def apply_add_position(
         self,
         position_id: str,
@@ -1089,6 +1505,7 @@ class PositionTracker:
         logger.info(f"  [加仓] {pos.get('name')}({pos.get('code')}) +{approved_size}（原仓位:{cur_pct:.0f}%）")
         return note
 
+    @_locked_state
     def apply_reduce_position(
         self,
         position_id: str,
@@ -1215,6 +1632,7 @@ class PositionTracker:
             return f"现价高于或站上 {exit_price:.2f} 元"
         return f"现价高于或站上 {exit_price:.2f} 元"
 
+    @_locked_state
     def add_to_pending_sells(
         self,
         position_id:  str,
@@ -1263,8 +1681,8 @@ class PositionTracker:
                 exit_policy["early_exit_justified"] = bool(exit_policy.get("premature_exit"))
         if exit_policy.get("early_exit_guard"):
             execute_on_next_quote = False
-        execute_on_next_quote = bool(
-            execute_on_next_quote or _is_next_quote_exit_condition(trigger_condition)
+        execute_on_next_quote = _is_true(execute_on_next_quote) or _is_next_quote_exit_condition(
+            trigger_condition
         )
         if exit_policy.get("early_exit_guard"):
             execute_on_next_quote = False
@@ -1316,7 +1734,7 @@ class PositionTracker:
         kind_prefix = f"{kind}_" if kind else ""
         id_suffix = str(position_id or "").replace("/", "_").replace(" ", "_")
         item = {
-            "id":           f"pending_sell_{kind_prefix}{code}_{today}_{id_suffix}" if kind else f"pending_sell_{code}_{today}",
+            "id":           f"pending_sell_{kind_prefix}{code}_{today}_{id_suffix}_{uuid.uuid4().hex[:10]}",
             "position_id":  position_id,
             "code":         code,
             "name":         name,
@@ -1345,6 +1763,7 @@ class PositionTracker:
         )
         return item
 
+    @_locked_state
     def trigger_pending_sell_item(
         self,
         item_id: str,
@@ -1401,20 +1820,32 @@ class PositionTracker:
                 target["actual_exit_price"] = cur_price
                 self._data.setdefault("pending_sells_archive", []).append(target)
                 self._data["pending_sells"] = kept
+                event_id = self._record_execution_event(
+                    kind="pending_sell", item_id=item_id, code=target.get("code", ""),
+                    price=cur_price, result={"type": "sell", "item": target, "result": result},
+                    position_id=pos_id,
+                )
                 self._save()
-                return {"type": "sell", "code": target.get("code"), "item": target, "result": result}
+                return {"type": "sell", "code": target.get("code"), "item": target, "result": result,
+                        "_execution_event_id": event_id}
             if result and execution_status == "executed":
                 target["status"] = "executed"
                 target["executed_date"] = today
                 target["actual_exit_price"] = cur_price
                 self._data.setdefault("pending_sells_archive", []).append(target)
                 self._data["pending_sells"] = kept
+                event_id = self._record_execution_event(
+                    kind="pending_sell", item_id=item_id, code=target.get("code", ""),
+                    price=cur_price, result={"type": "reduce", "item": target, "result": result},
+                    position_id=pos_id,
+                )
                 self._save()
                 logger.info(
                     f"  [待卖区→减仓] {target.get('name')}({target.get('code')}) "
                     f"@ {cur_price:.2f}（{trigger_reason}）"
                 )
-                return {"type": "reduce", "code": target.get("code"), "item": target, "result": result}
+                return {"type": "reduce", "code": target.get("code"), "item": target, "result": result,
+                        "_execution_event_id": event_id}
             target["status"] = "cancelled"
             target["cancelled_date"] = today
             target["archive_reason"] = "减仓执行失败"
@@ -1444,14 +1875,21 @@ class PositionTracker:
             target["actual_exit_price"] = cur_price
             self._data.setdefault("pending_sells_archive", []).append(target)
             self._data["pending_sells"] = final_kept
+            event_id = self._record_execution_event(
+                kind="pending_sell", item_id=item_id, code=target.get("code", ""),
+                price=cur_price, result={"type": "sell", "item": target, "result": closed},
+                position_id=pos_id,
+            )
             self._save()
             logger.info(
                 f"  [待卖区→平仓] {target.get('name')}({target.get('code')}) "
                 f"@ {cur_price:.2f}（{trigger_reason}）"
             )
-            return {"type": "sell", "code": target.get("code"), "item": target, "result": closed}
+            return {"type": "sell", "code": target.get("code"), "item": target, "result": closed,
+                    "_execution_event_id": event_id}
         return None
 
+    @_locked_state
     def activate_pending_sells(self, snapshot: Dict[str, Dict]) -> List[Dict]:
         """
         兼容旧调用。新流程不再开盘无条件执行，改由 trigger_monitor 分钟触发。
@@ -1459,88 +1897,16 @@ class PositionTracker:
         - is_reduce=True  的待卖项：在原持仓上追加 reduce 备注并缩小 position_size，不平仓
         返回：本次实际执行的项目（平仓返回 closed pos，减仓返回 note 字典）
         """
-        pending = self._data.get("pending_sells", [])
-        if not pending:
-            return []
+        logger.warning("[待卖区] activate_pending_sells 已停用；卖出只能由分钟触发监控执行")
+        return []
 
-        executed = []
-        remaining = []
-        today = datetime.now().strftime("%Y-%m-%d")
-        for item in pending:
-            if item.get("status") != "pending":
-                remaining.append(item)
-                continue
-            pos_id = item.get("position_id")
-            pos = next((p for p in self._data["open"] if p["id"] == pos_id), None)
-            if not pos:
-                # 持仓已不存在（可能已被其他途径平仓），标记取消
-                item["status"] = "cancelled"
-                logger.info(f"  [待卖区] {item['name']}({item['code']}) 持仓已不存在，取消")
-                continue
-            code = pos["code"]
-            cur_info = snapshot.get(code, {})
-
-            cur_price = _nf(
-                cur_info.get("price") or item.get("exit_price") or pos.get("entry_price")
-            )
-            ref_price = _nf(item.get("exit_price"))
-
-            if item.get("is_reduce"):
-                # 减仓：不平仓，只更新仓位百分比并写 note
-                note = self.apply_reduce_position(
-                    position_id = pos_id,
-                    reason      = item.get("exit_reason", "AI建议减仓"),
-                    reduce_to   = item.get("reduce_to", ""),
-                    ref_price   = cur_price,
-                )
-                execution_status = str((note or {}).get("execution_status") or "")
-                if note and note.get("status") == "closed":
-                    item["status"] = "executed"
-                    item["executed_date"] = today
-                    item["actual_exit_price"] = cur_price
-                    executed.append(note)
-                elif note and execution_status == "executed":
-                    item["status"] = "executed"
-                    item["executed_date"] = today
-                    item["actual_exit_price"] = cur_price
-                    executed.append({"type": "reduce", "code": code, "note": note})
-                    logger.info(
-                        f"  [待卖区→减仓] {item['name']}({code}) "
-                        f"→ {item.get('reduce_to','')} @ {cur_price:.2f}"
-                    )
-                else:
-                    item["status"] = "cancelled"
-                    item["archive_reason"] = (note or {}).get("reason") or "减仓未产生实际仓位变化"
-                continue
-
-            closed = self.close_position(
-                position_id=pos_id,
-                exit_price=cur_price,
-                exit_reason=item.get("exit_reason", "AI推荐卖出（待卖区执行）"),
-                exit_reason_category=item.get("exit_reason_category", ""),
-            )
-            if closed:
-                item["status"] = "executed"
-                item["executed_date"] = today
-                item["actual_exit_price"] = cur_price
-                executed.append(closed)
-                logger.info(
-                    f"  [待卖区→平仓] {item['name']}({code}) "
-                    f"参考卖价:{ref_price:.2f} → 实际:{cur_price:.2f}"
-                )
-
-        # 移除已执行和已取消的，保留仍 pending 的（正常不会有）
-        final_pending = [i for i in pending if i.get("status") == "pending"] + remaining
-        self._data["pending_sells"] = final_pending
-        self._save()
-
-        if executed:
-            logger.info(f"  [待卖区] 本次执行 {len(executed)} 只平仓")
-        return executed
-
+    @_locked_state
     def get_pending_sells(self) -> List[Dict]:
-        return [i for i in self._data.get("pending_sells", []) if i.get("status") == "pending"]
+        return deepcopy([
+            i for i in self._data.get("pending_sells", []) if i.get("status") == "pending"
+        ])
 
+    @_locked_state
     def get_pending_sells_summary(self) -> str:
         """待卖区摘要文本，供AI分析和报告使用"""
         ps = self.get_pending_sells()
@@ -1560,6 +1926,7 @@ class PositionTracker:
     # ──────────────────────────────────────────────────────────
     # 更新持仓价格（每日运行时调用）
     # ──────────────────────────────────────────────────────────
+    @_locked_state
     def update_prices(self, snapshot: Dict[str, Dict]):
         """用当日行情快照更新所有持仓的当前价和浮盈"""
         today = datetime.now().strftime("%Y-%m-%d")
@@ -1602,6 +1969,7 @@ class PositionTracker:
     # ──────────────────────────────────────────────────────────
     # 平仓（AI推荐卖出）
     # ──────────────────────────────────────────────────────────
+    @_locked_state
     def close_position(
         self,
         position_id: str,
@@ -1705,16 +2073,20 @@ class PositionTracker:
             "last_updated":   datetime.now().strftime("%Y-%m-%d"),
         }
 
+    @_locked_state
     def get_open_positions(self) -> List[Dict]:
-        return self._data["open"]
+        return deepcopy(self._data["open"])
 
+    @_locked_state
     def get_closed_positions(self) -> List[Dict]:
-        return self._data["closed"]
+        return deepcopy(self._data["closed"])
 
+    @_locked_state
     def get_stats(self) -> Dict:
         self._update_stats()
-        return self._data.get("history_stats", {})
+        return deepcopy(self._data.get("history_stats", {}))
 
+    @_locked_state
     def get_summary(self) -> str:
         """返回追踪摘要文本，供AI分析时作为上下文"""
         open_pos = self._data["open"]

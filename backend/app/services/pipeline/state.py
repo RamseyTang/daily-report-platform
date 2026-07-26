@@ -21,6 +21,15 @@ def get_pipeline_state():
     return _pipeline_state.copy()
 
 
+def update_pipeline_state_for_run(run_id: int, **updates) -> bool:
+    """Ignore delayed manual-task updates from an older run."""
+    current_run_id = _pipeline_state.get("run_id")
+    if current_run_id is not None and int(run_id) < int(current_run_id):
+        return False
+    _pipeline_state.update(run_id=run_id, **updates)
+    return True
+
+
 def _parse_interrupted_meta(error_msg: str) -> dict:
     """中断的 AnalysisRun.error_msg 里我们约定存了 JSON 元数据。"""
     if not error_msg:

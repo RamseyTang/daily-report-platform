@@ -17,6 +17,11 @@ import os
 from typing import Any, Dict, List
 
 from app.config import settings
+from legacy.tracker.state_schema import validate_tracker_state
+
+
+class PositionStateCorruptionError(RuntimeError):
+    pass
 
 
 def _positions_file() -> str:
@@ -26,16 +31,18 @@ def _positions_file() -> str:
 
 
 def load_full() -> Dict[str, Any]:
-    """读取整份 tracker JSON；文件不存在或损坏时返回空骨架。"""
+    """读取整份 tracker JSON；仅文件不存在时返回空骨架。"""
     path = _positions_file()
     if not os.path.exists(path):
         return _empty()
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else _empty()
-    except (OSError, json.JSONDecodeError):
-        return _empty()
+        return validate_tracker_state(data)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise PositionStateCorruptionError(
+            f"持仓追踪文件损坏或不可读: {path}"
+        ) from exc
 
 
 def _empty() -> Dict[str, Any]:

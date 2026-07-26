@@ -2,11 +2,45 @@
 
 import threading
 import time
+import subprocess
+import sys
 from unittest.mock import patch
+
+
+def test_lock_blocks_another_process(app_module, tmp_path, monkeypatch):
+    from app.api import pipeline as pipeline_mod
+
+    lock_path = tmp_path / "pipeline.lock"
+    monkeypatch.setattr(pipeline_mod, "_PIPELINE_LOCK_PATH", lock_path)
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl,time; "
+                f"f=open({str(lock_path)!r},'a+'); "
+                "fcntl.flock(f.fileno(),fcntl.LOCK_EX); "
+                "print('ready',flush=True); time.sleep(10)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        assert pipeline_mod._acquire_pipeline_lock() is False
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+
+    assert pipeline_mod._acquire_pipeline_lock() is True
+    pipeline_mod._release_pipeline_lock()
 
 
 def test_lock_blocks_concurrent_trigger(client, auth_headers):
     from app.api import pipeline as pipeline_mod
+    from app.database import SessionLocal
+    from app.models.analysis import AnalysisRun
 
     # 让真实 pipeline 不要跑（mock 掉后台线程主体）
     with patch.object(pipeline_mod, "_run_pipeline_in_thread") as m:
@@ -35,10 +69,16 @@ def test_lock_blocks_concurrent_trigger(client, auth_headers):
             # 释放线程并手动放锁，模拟真实 finally 行为
             release.set()
             time.sleep(0.2)
+            pipeline_mod._release_pipeline_lock()
+
+            db = SessionLocal()
             try:
-                pipeline_mod._pipeline_lock.release()
-            except RuntimeError:
-                pass
+                db.query(AnalysisRun).filter(
+                    AnalysisRun.id == r1.json()["data"]["run_id"]
+                ).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
 
 
 def test_lock_released_on_setup_failure(app_module, auth_headers):
@@ -51,12 +91,12 @@ def test_lock_released_on_setup_failure(app_module, auth_headers):
 
     with patch.object(pipeline_mod, "cleanup_today_analysis", side_effect=RuntimeError("boom")):
         r = tc.post("/api/pipeline/run", headers=auth_headers)
-        assert r.status_code == 500
+        assert r.status_code == 500, r.text
 
     # 锁应已释放：直接 acquire 验证
-    got = pipeline_mod._pipeline_lock.acquire(blocking=False)
+    got = pipeline_mod._acquire_pipeline_lock()
     assert got, "异常分支必须释放锁，否则下次 trigger 永久 409"
-    pipeline_mod._pipeline_lock.release()
+    pipeline_mod._release_pipeline_lock()
 
 
 def test_rerun_does_not_reuse_deleted_run_id(client, db, auth_headers):
@@ -83,4 +123,4 @@ def test_rerun_does_not_reuse_deleted_run_id(client, db, auth_headers):
         assert db.query(AnalysisRun).filter_by(id=new_id).count() == 1
     finally:
         if pipeline_mod._pipeline_lock.locked():
-            pipeline_mod._pipeline_lock.release()
+            pipeline_mod._release_pipeline_lock()

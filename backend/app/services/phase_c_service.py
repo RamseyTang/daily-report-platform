@@ -1282,6 +1282,22 @@ def run_for_date(
         # 否则持仓涨跌会被默认成 0.00%，生成一份“看起来合理但输入为假”的复盘。
         data_quality = _assert_review_data_ready(db, review_date, run_id)
 
+        # Reconcile candidate rules against persisted minute evidence before AI prose.
+        # This is tracker-only; live simulation has an independent state machine.
+        from app.services.operational_health import record_operational_health
+        from app.services.trigger_execution_audit import audit_tracker_trigger_execution
+        try:
+            trigger_execution_audit = audit_tracker_trigger_execution(db, review_date)
+        except Exception as e:
+            logger.warning("[phase-c] tracker 触发执行审计失败（不影响主流程）: %s", e)
+            trigger_execution_audit = {
+                "scope": "tracker", "audit_date": str(review_date), "status": "warning",
+                "counts": {}, "items": [], "message": f"审计运行失败：{e}",
+            }
+        record_operational_health(
+            "trigger_execution_audit", trigger_execution_audit, run_id=run_id,
+        )
+
         # ── Step 1: 触发 outcome 回填（pnl_1d 现在能算了）──
         try:
             from app.services import outcome_backfill
@@ -1466,6 +1482,7 @@ def run_for_date(
             },
             "retrospect_sections": retrospect_sections,
             "data_quality": data_quality,
+            "trigger_execution_audit": trigger_execution_audit,
             "retrospect_schema_version": 2,
             "ai_input_sizes": {
                 "tracking": len(tracking_msg),
@@ -1514,7 +1531,8 @@ def run_for_date(
             try:
                 _push_to_dingtalk(review_date, verdict, highlights, lessons, tomorrow_focus,
                                   mode=mode, run_date=run_date,
-                                  sections=retrospect_sections)
+                                  sections=retrospect_sections,
+                                  trigger_execution_audit=trigger_execution_audit)
             except Exception as e:
                 logger.warning(f"[phase-c] 钉钉推送失败（不影响主流程）: {e}")
 
@@ -1548,6 +1566,7 @@ def _push_to_dingtalk(
     mode: str = "trading_day",
     run_date: Optional[date] = None,
     sections: Optional[dict] = None,
+    trigger_execution_audit: Optional[dict] = None,
 ):
     """钉钉推送：标题区分交易日 / 节假日复盘语义"""
     init_legacy_path()
@@ -1614,5 +1633,19 @@ def _push_to_dingtalk(
         md.append("\n**下一交易日关注**：")
         for x in tomorrow_focus:
             md.append(f"- 🔍 {x}")
+
+    if (trigger_execution_audit or {}).get("status") == "error":
+        missed = (trigger_execution_audit or {}).get("counts", {}).get("triggered_but_not_executed", 0)
+        md.append(f"\n**触发执行审计告警**：发现 {missed} 个 tracker 候选条件已满足但未执行；已保留分钟证据，需排查修复。")
+        for item in (
+            row for row in (trigger_execution_audit or {}).get("items", [])
+            if row.get("state") == "triggered_but_not_executed"
+        ):
+            trigger = item.get("trigger") or {}
+            md.append(
+                f"- {item.get('name') or item.get('code')}({item.get('code')}) "
+                f"{trigger.get('time') or '时间缺失'} @ "
+                f"{float(trigger.get('price') or 0):.2f}；{trigger.get('reason') or item.get('reason') or '执行链路未落仓'}"
+            )
 
     notifier._send_markdown(title, "\n".join(md))

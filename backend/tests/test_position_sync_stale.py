@@ -33,6 +33,54 @@ class _FakeTracker:
     def _save(self):
         self.saved = True
 
+    def restore_position_record(self, bucket, record):
+        if any(
+            row.get("id") == record.get("id")
+            for rows in (self._open, self._closed)
+            for row in rows
+        ):
+            return False
+        (self._open if bucket == "open" else self._closed).append(record)
+        if bucket == "closed":
+            self._update_stats()
+        self.saved = True
+        return True
+
+    def merge_reopened_position(self, position_id, merged_position, merge_date):
+        import re
+
+        current = next((row for row in self._open if row.get("id") == position_id), None)
+        if not current:
+            return None
+        pct = lambda value: float((re.search(r"\d+(?:\.\d+)?", str(value or "")) or [0])[0])
+        current_pct = pct(current.get("position_size"))
+        merged_pct = pct(merged_position.get("position_size"))
+        total = current_pct + merged_pct
+        current_entry = float(current.get("entry_price") or 0)
+        merged_entry = float(merged_position.get("entry_price") or 0)
+        current["entry_price"] = round(
+            (current_entry * current_pct + merged_entry * merged_pct) / total,
+            4,
+        )
+        current["position_size"] = f"累计{int(total)}%"
+        price = float(current.get("current_price") or 0)
+        current["unrealized_pnl"] = round((price - current["entry_price"]) / current["entry_price"] * 100, 4)
+        current["highest_price"] = max(
+            float(current.get("highest_price") or 0),
+            float(merged_position.get("highest_price") or 0),
+        )
+        current.setdefault("add_position_notes", []).append({
+            "date": merge_date,
+            "action": "merge_reopen",
+            "merged_position_id": merged_position.get("id"),
+        })
+        for field in ("entry_date", "report_date"):
+            old = str(merged_position.get(field) or "")
+            if old and (not current.get(field) or old < str(current[field])):
+                current[field] = old
+        self.saved = True
+        return dict(current)
+
 
 def test_sync_keeps_unclosed_db_positions_open(app_module, db, monkeypatch):
     from app.models.position import Position

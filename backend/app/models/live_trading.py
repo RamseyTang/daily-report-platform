@@ -6,7 +6,7 @@
   cash_balance 不允许为负 → 自然实现"最多满仓 100%"约束。
 """
 
-from sqlalchemy import Column, Integer, String, Float, DateTime, Text, ForeignKey
+from sqlalchemy import Boolean, Column, Integer, String, Float, DateTime, Text, ForeignKey, Index, text
 from app.database import Base
 from app.utils.time_utils import local_now
 
@@ -24,6 +24,9 @@ class LiveAccount(Base):
 
 class LiveHolding(Base):
     __tablename__ = "live_holdings"
+    __table_args__ = (
+        Index("uq_live_holding_account_code", "account_id", "code", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
@@ -66,6 +69,7 @@ class LiveAdvice(Base):
 
 class LiveTrade(Base):
     __tablename__ = "live_trades"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
@@ -88,6 +92,15 @@ class LiveTriggerCandidate(Base):
     LiveTrade/LiveHolding，避免“推荐即成交”高估真实可执行性。
     """
     __tablename__ = "live_trigger_candidates"
+    __table_args__ = (
+        Index(
+            "uq_live_candidate_account_tracker_item",
+            "account_id",
+            "tracker_item_id",
+            unique=True,
+            sqlite_where=text("tracker_item_id IS NOT NULL AND tracker_item_id <> ''"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
@@ -99,6 +112,9 @@ class LiveTriggerCandidate(Base):
     target_price = Column(Float)
     stop_loss = Column(Float)
     position_size = Column(String(20))
+    is_add_position = Column(Boolean, default=False, server_default="0", nullable=False)
+    position_semantics_known = Column(Boolean, default=True, server_default="1", nullable=False)
+    account_epoch = Column(DateTime)
     holding_type = Column(String(20))
     reason = Column(Text)
     catalyst = Column(Text)

@@ -1,5 +1,6 @@
 """手动 AI 任务回归测试。"""
 
+import json
 import os
 from datetime import date
 
@@ -96,6 +97,9 @@ def test_manual_pipeline_scoring_applies_to_phase_a_pause(app_module, db):
         submit_task,
     )
     from app.services.pipeline.cache import StageCache, _stage_cache_path
+    from app.services.pipeline.state import _pipeline_state
+
+    original_state = _pipeline_state.copy()
 
     run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
     db.add(run)
@@ -140,7 +144,12 @@ def test_manual_pipeline_scoring_applies_to_phase_a_pause(app_module, db):
         assert refreshed_cache.has("analyzed_news")
         assert refreshed_cache.has("phase_a_done")
         assert refreshed_cache.get("analyzed_news")[0]["score"] == 8.5
+        assert _pipeline_state["run_id"] == run.id
+        assert _pipeline_state["progress"] == 50
+        assert _pipeline_state["paused_run_id"] == run.id
     finally:
+        _pipeline_state.clear()
+        _pipeline_state.update(original_state)
         try:
             os.remove(cache_path)
         except FileNotFoundError:
@@ -223,6 +232,19 @@ def test_manual_pipeline_decision_waits_for_live_advice_task(app_module, db, mon
         def activate_pending_sells(self, snapshot):
             return []
 
+        def restore_position_record(self, bucket, record):
+            rows = self._data.setdefault(bucket, [])
+            if any(row.get("id") == record.get("id") for row in rows):
+                return False
+            rows.append(record)
+            return True
+
+        def merge_reopened_position(self, position_id, merged_position, merge_date):
+            return next(
+                (row for row in self._data["open"] if row.get("id") == position_id),
+                None,
+            )
+
         def _save(self):
             return None
 
@@ -288,6 +310,11 @@ def test_manual_pipeline_decision_waits_for_live_advice_task(app_module, db, mon
         assert run.status == "manual_waiting"
         assert live_task is not None
         assert live_task.status == "pending"
+        live_input_ref = json.loads(live_task.input_ref)
+        live_input = json.loads(live_task.input_json)
+        assert live_input_ref["decision_task_id"] == task.id
+        assert live_input_ref["accepted_candidate_codes"] == []
+        assert live_input["context"]["decision_factor_handoff"]["decision_task_id"] == task.id
         assert refreshed_cache.has("rec_result")
         assert refreshed_cache.has("operations")
 
@@ -437,6 +464,236 @@ def test_manual_pipeline_decision_blocks_breakout_without_confirmation(app_modul
     assert any(i["type"] == "breakout_candidate_missing_confirmation" for i in issues)
 
 
+def test_manual_pipeline_decision_blocks_explicit_breakout_chase_conflict(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [{
+                "code": "600111",
+                "name": "测试稀土",
+                "reason": "公司证据",
+                "position_size": "轻仓2%",
+                "holding_type": "短线1-2周",
+                "target_price": 42.0,
+                "stop_loss": 36.0,
+                "trigger_condition": "放量突破38.80元",
+                "invalidate_condition": "跌破36元",
+                "max_active_days": 5,
+                "trigger_rule": {
+                    "trigger_type": "breakout",
+                    "breakout_price": 38.8,
+                    "min_volume_ratio": 1.3,
+                    "max_chase_pct": 3,
+                    "chase_anchor_price": 37.45,
+                },
+            }]
+        }
+    }
+
+    issues = _manual_red_light_issues(TASK_PIPELINE_DECISION, output, {})
+
+    assert any(i["type"] == "breakout_chase_anchor_conflict" for i in issues)
+
+
+def test_manual_pipeline_decision_blocks_unavailable_external_confirmation(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [{
+                "code": "000100",
+                "name": "TCL科技",
+                "reason": "公司证据",
+                "position_size": "轻仓2%",
+                "holding_type": "短线1-2周",
+                "target_price": 5.6,
+                "stop_loss": 4.82,
+                "trigger_condition": "回踩企稳",
+                "invalidate_condition": "跌破4.82元",
+                "max_active_days": 5,
+                "trigger_rule": {
+                    "trigger_type": "pullback",
+                    "price_min": 5.08,
+                    "price_max": 5.18,
+                    "confirm_condition": "连续15分钟不破5.05且市场广度稳定",
+                },
+            }]
+        }
+    }
+
+    issues = _manual_red_light_issues(TASK_PIPELINE_DECISION, output, {})
+
+    assert any(i["type"] == "candidate_external_confirmation_not_executable" for i in issues)
+
+
+def test_manual_pipeline_decision_blocks_trigger_text_minute_mismatch(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [{
+                "code": "000100", "name": "测试分钟确认", "reason": "公司证据",
+                "position_size": "轻仓2%", "holding_type": "短线1-2周",
+                "target_price": 12.0, "stop_loss": 9.0,
+                "trigger_condition": "站上10.50元后保持15分钟",
+                "invalidate_condition": "跌破9元", "max_active_days": 5,
+                "trigger_rule": {
+                    "trigger_type": "breakout", "breakout_price": 10.5,
+                    "confirm_condition": "连续5分钟站稳10.50元",
+                },
+            }],
+        },
+    }
+
+    issues = _manual_red_light_issues(
+        TASK_PIPELINE_DECISION,
+        output,
+        {"candidate_pool": [{"code": "000100", "price": 10.0}]},
+    )
+
+    assert any(
+        i["type"] == "buy_candidate_rule_not_executable" and "15分钟" in i["message"]
+        for i in issues
+    )
+
+
+def test_manual_pipeline_decision_uses_authoritative_snapshot_ref_price(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [{
+                "code": "000100", "name": "快照定价候选", "reason": "公司证据",
+                "position_size": "轻仓2%", "holding_type": "短线1-2周",
+                "target_price": 12.0, "stop_loss": 9.0,
+                "trigger_condition": "突破10.50元，保持15分钟不跌回10.50元",
+                "invalidate_condition": "跌破9元", "max_active_days": 5,
+                "trigger_rule": {
+                    "trigger_type": "breakout", "breakout_price": 10.5,
+                    "confirm_condition": "连续15分钟不破10.50元",
+                },
+            }],
+        },
+    }
+
+    issues = _manual_red_light_issues(
+        TASK_PIPELINE_DECISION,
+        output,
+        {"candidate_pool": [{"code": "000100", "price": 10.0}]},
+    )
+
+    assert not issues
+
+
+def test_manual_pipeline_decision_blocks_candidate_missing_decision_snapshot(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [{
+                "code": "000999", "name": "缺快照候选", "reason": "公司证据",
+                "position_size": "轻仓2%", "holding_type": "短线1-2周",
+                "target_price": 12.0, "stop_loss": 9.0,
+                "trigger_condition": "突破10.50元", "invalidate_condition": "跌破9元",
+                "max_active_days": 5,
+                "trigger_rule": {
+                    "trigger_type": "breakout", "breakout_price": 10.5,
+                    "confirm_condition": "连续15分钟站稳10.50元",
+                },
+            }],
+        },
+    }
+
+    issues = _manual_red_light_issues(
+        TASK_PIPELINE_DECISION,
+        output,
+        {"candidate_pool": [{"code": "000001", "price": 10.0}]},
+    )
+
+    assert any(i["type"] == "buy_candidate_missing_authoritative_snapshot" for i in issues)
+
+
+def test_pipeline_keeps_raw_trigger_condition_for_runtime_validation(app_module):
+    from app.services.pipeline_service import _trigger_condition_from_rec
+
+    assert _trigger_condition_from_rec({
+        "trigger_condition": "突破10.50元且军工板块量比>1.5",
+        "trigger_rule": {"trigger_type": "breakout", "breakout_price": 10.5},
+    }) == "突破10.50元且军工板块量比>1.5"
+
+
+def test_manual_candidate_review_blocks_explicit_breakout_chase_conflict(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [],
+            "candidate_reviews": [{
+                "watchlist_item_id": "watch_600111",
+                "code": "600111",
+                "name": "测试稀土",
+                "review_action": "keep",
+                "trigger_rule": {
+                    "trigger_type": "breakout",
+                    "breakout_price": 38.8,
+                    "max_chase_pct": 3,
+                    "chase_anchor_price": 37.45,
+                },
+            }],
+        }
+    }
+
+    issues = _manual_red_light_issues(TASK_PIPELINE_DECISION, output, {})
+
+    assert any(i["type"] == "breakout_chase_anchor_conflict" for i in issues)
+
+
+def test_manual_candidate_review_cannot_replace_rule_without_confirmation(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [],
+            "candidate_reviews": [{
+                "watchlist_item_id": "watch_000001",
+                "code": "000001",
+                "name": "测试股票",
+                "review_action": "keep",
+                "trigger_rule": {
+                    "trigger_type": "breakout",
+                    "breakout_price": 10.5,
+                },
+            }],
+        }
+    }
+
+    issues = _manual_red_light_issues(TASK_PIPELINE_DECISION, output, {})
+
+    assert any(i["type"] == "candidate_review_missing_confirmation" for i in issues)
+
+
+def test_manual_candidate_review_cannot_change_display_condition_without_rule(app_module):
+    from app.services.manual_ai_service import TASK_PIPELINE_DECISION, _manual_red_light_issues
+
+    output = {
+        "rec_result": {
+            "buy_recommendations": [],
+            "candidate_reviews": [{
+                "watchlist_item_id": "watch_000001",
+                "code": "000001",
+                "name": "测试股票",
+                "review_action": "keep",
+                "trigger_condition": "突破20元",
+            }],
+        }
+    }
+
+    issues = _manual_red_light_issues(TASK_PIPELINE_DECISION, output, {})
+
+    assert any(i["type"] == "candidate_review_missing_full_trigger_rule" for i in issues)
+
+
 def test_dingtalk_operations_msg_supports_manual_shape(app_module):
     from app.utils.legacy_bridge import init_legacy_path
 
@@ -531,7 +788,21 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
                 for code in codes
             }
 
-        monkeypatch.setattr(factor_service, "build_factor_map", fake_factors)
+        def fake_enriched_factors(codes, **kwargs):
+            factors = fake_factors(None, codes, **kwargs)
+            return factors, factors, {
+                "ranking_mode": "remote_enriched",
+                "remote_complete_count": len(factors),
+                "remote_expected_count": len(factors),
+                "money_flow_complete_count": len(factors),
+                "money_flow_missing_count": 0,
+                "money_flow_missing_reasons": {},
+                "finance_complete_count": len(factors),
+                "finance_missing_count": 0,
+                "finance_missing_reasons": {},
+            }
+
+        monkeypatch.setattr(factor_service, "build_enriched_factor_map", fake_enriched_factors)
 
         payload = build_pipeline_decision_input(db, run.id)
 
@@ -547,6 +818,8 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
         assert payload["candidate_pool"][0]["factor"]["composite_score"] == 68
         assert payload["candidate_pool_health"]["status"] == "ok"
         assert payload["candidate_pool_health"]["factor_full"] == 2
+        assert payload["candidate_pool_health"]["money_flow_complete_count"] == 2
+        assert payload["candidate_pool_health"]["finance_missing_reasons"] == {}
         assert recorded_health[-1] == ("candidate_factors", payload["candidate_pool_health"], run.id)
         assert StageCache(cache_path).get("candidate_data_health")["status"] == "ok"
         assert payload["snapshot_sample"][0][0] == "000002"
@@ -554,7 +827,7 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
         def broken_factors(*args, **kwargs):
             raise RuntimeError("factor unavailable")
 
-        monkeypatch.setattr(factor_service, "build_factor_map", broken_factors)
+        monkeypatch.setattr(factor_service, "build_enriched_factor_map", broken_factors)
         degraded = build_pipeline_decision_input(db, run.id)
         assert degraded["candidate_pool"]
         assert degraded["candidate_pool_health"]["status"] == "degraded"
@@ -583,7 +856,10 @@ def test_manual_missing_price_warning_ignores_explicit_negation(app_module, db):
     input_data = {"state_audit": audit}
 
     clean = _manual_consistency_warnings(
-        db, task, {"summary": "TCL科技待开盘刷新，不是数据缺失。"}, input_data
+        db,
+        task,
+        {"summary": "TCL科技待下一交易日刷新，不是缺价；资金和质量因子缺失需后续补齐。"},
+        input_data,
     )
     warned = _manual_consistency_warnings(
         db, task, {"summary": "TCL科技缺少当前价，无法判断。"}, input_data
@@ -601,9 +877,16 @@ def test_manual_state_audit_includes_tracker_positions_and_pending_actions(app_m
         "id": "p1", "code": "000001", "name": "追踪持仓", "entry_price": 10,
         "current_price": 11, "position_size": "剩余5%", "last_updated": "2026-06-26",
     }])
-    monkeypatch.setattr(position_repo, "list_watchlist", lambda only_active=True: [{
-        "id": "w1", "code": "000002", "name": "待买", "status": "watching", "ref_price": 8,
-    }])
+    def _watchlist(only_active=True):
+        rows = [{
+            "id": "w1", "code": "000002", "name": "待买", "status": "watching", "ref_price": 8,
+        }, {
+            "id": "w2", "code": "000003", "name": "待复核", "status": "blocked",
+            "lifecycle_status": "blocked", "lifecycle_reason": "规则需人工修正", "ref_price": 9,
+        }]
+        return rows[:1] if only_active else rows
+
+    monkeypatch.setattr(position_repo, "list_watchlist", _watchlist)
     monkeypatch.setattr(position_repo, "list_pending_sells", lambda only_pending=True: [{
         "id": "s1", "position_id": "p1", "code": "000001", "name": "追踪持仓",
         "status": "pending", "exit_price": 10.5, "is_reduce": True,
@@ -612,8 +895,9 @@ def test_manual_state_audit_includes_tracker_positions_and_pending_actions(app_m
     audit = build_manual_state_audit(db, task_type=TASK_PIPELINE_DECISION)
 
     tracker = audit["tracker_current"]
-    assert tracker["counts"] == {"open": 1, "active_watchlist": 1, "pending_sells": 1}
+    assert tracker["counts"] == {"open": 1, "active_watchlist": 2, "pending_sells": 1}
     assert tracker["open_positions"][0]["code"] == "000001"
+    assert tracker["active_watchlist"][1]["lifecycle_status"] == "blocked"
     assert tracker["pending_sells"][0]["is_reduce"] is True
 
 
@@ -843,3 +1127,4 @@ def test_manual_phase_c_derives_overall_verdict_from_tracking_and_live(app_modul
     assert "持仓追踪：持仓追踪判断正确" in rec.verdict
     assert "实盘运营：实盘运营观望合理" in rec.verdict
     assert metrics["retrospect_sections"]["integration_thoughts"] == ["tracker 参考度需量化"]
+    assert metrics["trigger_execution_audit"]["scope"] == "tracker"

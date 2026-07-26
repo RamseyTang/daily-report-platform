@@ -190,6 +190,7 @@ def test_tracker_context_weekend_run_uses_latest_trading_snapshot(app_module, db
 
 def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_path, monkeypatch):
     from app.api import live_trading
+    from app.services import factor_service
     from app.models.analysis import AnalysisRun
     from app.models.live_trading import LiveAccount, LiveHolding
     from app.models.snapshot import StockSnapshot
@@ -265,6 +266,15 @@ def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_
     ])
     db.commit()
 
+    factor_calls = []
+    original_build_factor_map = factor_service.build_factor_map
+
+    def observed_build_factor_map(*args, **kwargs):
+        factor_calls.append(kwargs.copy())
+        return original_build_factor_map(*args, **kwargs)
+
+    monkeypatch.delenv("LIVE_ADVICE_FACTOR_REMOTE", raising=False)
+    monkeypatch.setattr(factor_service, "build_factor_map", observed_build_factor_map)
     payload = live_trading._account_payload(db, acc)
     prompt, ctx = live_trading._build_advice_prompt(db, acc, payload)
 
@@ -277,6 +287,126 @@ def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_
     assert "tracker参考度" in live_trading.SYSTEM_LIVE_ADVICE
     assert "首选决策锚点" in live_trading.SYSTEM_LIVE_ADVICE
     assert "可执行当前价" in live_trading.SYSTEM_LIVE_ADVICE
+    assert factor_calls
+    assert factor_calls[0]["persist"] is False
+
+
+def test_live_prompt_reuses_same_run_decision_factor_snapshot(app_module, db, monkeypatch):
+    from app.api import live_trading
+    from app.models.analysis import AnalysisRun
+    from app.models.live_trading import LiveAccount
+    from app.models.manual_ai import ManualAITask
+    from app.repositories import position_repo
+    from app.services import factor_service
+
+    old_run = AnalysisRun(run_date=date(2026, 7, 19), status="completed", trigger="test")
+    run = AnalysisRun(run_date=date(2026, 7, 20), status="completed", trigger="test")
+    acc = LiveAccount(id=765, name="桥接账户", initial_capital=100000, cash_balance=100000)
+    db.add_all([old_run, run, acc])
+    db.commit()
+    db.refresh(run)
+    decision_task = ManualAITask(
+        task_type="pipeline_decision",
+        run_id=run.id,
+        status="submitted",
+        input_json=json.dumps({
+            "candidate_pool": [{
+                "rank": 1,
+                "code": "300001",
+                "name": "决策候选",
+                "price": 12.34,
+                "factor": {
+                    "technical_score": 72,
+                    "money_flow_score": 83,
+                    "quality_score": 81,
+                    "composite_score": 88,
+                    "main_net_inflow_pct": 4.25,
+                    "revenue_yoy": 41.6,
+                    "net_profit_yoy": 23.17,
+                    "technical_as_of": "2026-07-20",
+                    "money_flow_as_of": "2026-07-20",
+                    "finance_as_of": "2026-03-31",
+                    "roe_as_of": "2025-12-31",
+                    "data_quality": "full",
+                    "flags": [],
+                },
+            }],
+        }, ensure_ascii=False),
+    )
+    later_task = ManualAITask(
+        task_type="pipeline_decision",
+        run_id=run.id,
+        status="applied",
+        input_json=json.dumps({
+            "candidate_pool": [{
+                "code": "300002",
+                "factor": {"composite_score": 5, "data_quality": "missing", "flags": ["factor_missing"]},
+            }],
+        }, ensure_ascii=False),
+    )
+    db.add_all([decision_task, later_task])
+    db.commit()
+
+    monkeypatch.setattr(position_repo, "list_watchlist", lambda only_active=True: [
+        {
+            "id": "watch-300001", "run_id": run.id, "code": "300001", "name": "冻结候选",
+            "ref_price": 12.34, "current_price": 12.34, "target_price": 15.0,
+            "stop_loss": 11.0, "reason": "本 task 接受", "status": "watching",
+        },
+        {
+            "id": "watch-300002", "run_id": run.id, "code": "300002", "name": "另一 task 候选",
+            "ref_price": 11.11, "current_price": 11.11, "target_price": 14.0,
+            "stop_loss": 10.0, "reason": "不属于本 task", "status": "watching",
+        },
+        {
+            "id": "watch-old", "run_id": old_run.id, "code": "300003", "name": "旧候选",
+            "ref_price": 9.99, "current_price": 9.99, "target_price": 12.0,
+            "stop_loss": 8.0, "reason": "旧 run 仍需刷新", "status": "watching",
+        },
+    ])
+    monkeypatch.setattr(position_repo, "list_pending_sells", lambda only_pending=True: [])
+    factor_calls = []
+
+    def factor_build(_db, codes, **_kwargs):
+        factor_calls.append(list(codes))
+        return {
+            code: {"composite_score": 10, "data_quality": "partial", "flags_json": "[]"}
+            for code in codes
+        }
+
+    monkeypatch.delenv("LIVE_ADVICE_FACTOR_REMOTE", raising=False)
+    monkeypatch.setattr(factor_service, "build_factor_map", factor_build)
+
+    prompt, context = live_trading._build_advice_prompt(
+        db,
+        acc,
+        live_trading._account_payload(db, acc),
+        run_id=run.id,
+        decision_task_id=decision_task.id,
+        accepted_candidate_codes=["300001"],
+    )
+
+    inherited = context["decision_candidate_factor_context"]["300001"]
+    assert inherited["factor_source"] == "pipeline_decision_snapshot"
+    assert inherited["factor"]["composite_score"] == 88
+    assert inherited["as_of"]["money_flow_as_of"] == "2026-07-20"
+    assert "综88[决策快照]" in prompt
+    assert "综10[实盘刷新]" in prompt
+    assert context["decision_factor_handoff"] == {
+        "decision_task_id": decision_task.id,
+        "accepted_candidate_codes": ["300001"],
+        "bound_watchlist_codes": ["300001"],
+    }
+    assert factor_calls == [["300002"]]
+
+    # 旧 run 的候选不应被错误冻结，普通手动/API 实盘建议仍会刷新它的因子。
+    _, old_context = live_trading._build_advice_prompt(
+        db,
+        acc,
+        live_trading._account_payload(db, acc),
+    )
+    assert "300003" in factor_calls[-1]
+    assert old_context["decision_candidate_factor_context"] == {}
 
 
 def test_build_advice_prompt_adds_executable_news_trade_candidates(app_module, db):

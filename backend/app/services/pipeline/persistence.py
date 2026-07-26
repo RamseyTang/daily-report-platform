@@ -404,6 +404,8 @@ def _save_outcomes(
             watchlist_item_id=watchlist_item_id,
             position_id=position_id,
             live_candidate_id=live_candidate_id,
+            live_execution_status="pending" if live_candidate_id else None,
+            live_execution_source="live_trigger_pool" if live_candidate_id else None,
             note=note,
             model_name=model_name,
             high_threshold=high_th or None,

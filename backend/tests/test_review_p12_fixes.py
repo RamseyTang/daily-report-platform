@@ -156,6 +156,7 @@ class TestLiveTradePriceValidation:
         from app.database import SessionLocal
         from app.models.live_trading import LiveHolding
         from app.models.snapshot import StockSnapshot
+        from app.utils.trading_dates import latest_trading_day_on_or_before
 
         db = SessionLocal()
         try:
@@ -165,7 +166,8 @@ class TestLiveTradePriceValidation:
                 quantity=100, avg_cost=10.0, current_price=10.0,
             ))
             db.add(StockSnapshot(
-                date=date.today(), code="SYNC01", name="同步股", price=12.34,
+                date=latest_trading_day_on_or_before(date.today()),
+                code="SYNC01", name="同步股", price=12.34,
             ))
             db.commit()
         finally:

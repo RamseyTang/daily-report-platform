@@ -156,19 +156,26 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
                     "breakout": {
                         "trigger_type": "breakout",
                         "breakout_price": "突破价",
+                        "max_chase_pct": "突破价之后允许追价的百分比；默认以 breakout_price 为基准",
+                        "chase_anchor_price": "可选的显式追价锚点；若填写，breakout_price 必须不高于该锚点加 max_chase_pct 后的上限",
                         "min_volume_ratio": "与 confirm_condition 至少填写一项，例如 1.5",
                         "confirm_condition": "与量比至少填写一项，例如连续5/15分钟站稳突破位",
+                        "all_of/any_of": "多条件必须用数组明确 AND/OR；不得依赖逗号或‘且’让执行器猜测",
                     },
                     "pullback": {
                         "trigger_type": "pullback",
                         "price_min": "回踩区间下沿，可选",
                         "price_max": "回踩区间上沿/不高于价格，必填",
                         "confirm_required": True,
-                        "confirm_condition": "必须给出可机器/人工确认的企稳条件，例如 MACD金叉、RSI健康区间、5/15分钟不破",
+                        "confirm_condition": "必须给出可机器确认的企稳条件，例如 MACD金叉、RSI健康区间、5/15分钟不破；不得加入市场广度、板块强弱等当前监控器没有的数据",
+                        "all_of/any_of": "多条件必须用数组明确 AND/OR",
                         "min_volume_ratio": "可选，量能确认阈值",
+                        "max_chase_pct": "回踩后允许追价的百分比；默认以 price_max 为基准",
+                        "chase_anchor_price": "可选的显式追价锚点",
                     },
                 },
                 "pullback_rule": "若 trigger_condition 包含回踩/低吸/均线附近，trigger_rule.trigger_type 必须为 pullback，且必须写 confirm_condition；否则分钟监控只会提示到位，不会自动买入。",
+                "invalidation_rule": "invalidate_condition 只能写可机器判定的价格/量比/技术失效条件；公告、政策、订单、板块等 thesis 证伪必须写入 thesis_invalidation，不能混在自动失效条件里。",
             },
             "existing_candidate_review_contract": {
                 "field": "rec_result.candidate_reviews",
@@ -318,7 +325,11 @@ def _tracker_state_audit() -> dict:
             })
 
         watchlist_rows = []
-        for w in position_repo.list_watchlist(only_active=True)[:100]:
+        reviewable_watchlist = [
+            w for w in position_repo.list_watchlist(only_active=False)
+            if w.get("status") in {"watching", "price_deviated", "blocked"}
+        ]
+        for w in reviewable_watchlist[:100]:
             if not isinstance(w, dict):
                 continue
             watchlist_rows.append({
@@ -326,6 +337,8 @@ def _tracker_state_audit() -> dict:
                 "code": w.get("code"),
                 "name": w.get("name"),
                 "status": w.get("status"),
+                "lifecycle_status": w.get("lifecycle_status"),
+                "lifecycle_reason": _clip(w.get("lifecycle_reason"), 180),
                 "ref_price": w.get("ref_price"),
                 "current_price": w.get("current_price") or w.get("last_price"),
                 "current_price_at": w.get("current_price_at") or w.get("last_trigger_check"),
@@ -361,7 +374,10 @@ def _tracker_state_audit() -> dict:
                 "is_reduce": bool(s.get("is_reduce")),
                 "reduce_to": s.get("reduce_to"),
                 "trigger_condition": _clip(s.get("trigger_condition"), 180),
-                "execute_on_next_quote": bool(s.get("execute_on_next_quote")),
+                "execute_on_next_quote": (
+                    s.get("execute_on_next_quote") is True
+                    or str(s.get("execute_on_next_quote") or "").strip().lower() in {"1", "true", "yes", "on"}
+                ),
                 "exit_reason_category": s.get("exit_reason_category"),
                 "early_exit_guard": bool(s.get("early_exit_guard")),
                 "required_close_confirmations": s.get("required_close_confirmations"),
@@ -467,12 +483,12 @@ def _trigger_candidates_audit(
 
         q = db.query(LiveTriggerCandidate)
         if active_only:
-            q = q.filter(LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
+            q = q.filter(LiveTriggerCandidate.status == "pending")
         if run_id:
             if include_active_other_runs:
                 q = q.filter(
                     (LiveTriggerCandidate.run_id == run_id)
-                    | (LiveTriggerCandidate.status.in_(["pending", "triggered", "blocked"]))
+                    | (LiveTriggerCandidate.status == "pending")
                 )
             else:
                 q = q.filter(LiveTriggerCandidate.run_id == run_id)
@@ -509,6 +525,8 @@ def _trigger_candidates_audit(
                 "last_checked_at": str(r.last_checked_at) if r.last_checked_at else "",
                 "target_price": r.target_price,
                 "stop_loss": r.stop_loss,
+                "is_add_position": bool(r.is_add_position),
+                "position_semantics_known": bool(r.position_semantics_known),
                 "trigger_condition": _clip(r.trigger_condition, 160),
                 "invalidate_condition": _clip(r.invalidate_condition, 160),
                 "trigger_rule": trigger_rule,
@@ -529,7 +547,7 @@ def _trigger_candidates_audit(
         for key in list(buckets.keys()):
             buckets[key] = buckets[key][:8]
         if stale_count:
-            warnings.append(f"已从活跃审计中排除 {stale_count} 条已执行、已过期或已归档的历史候选。")
+            warnings.append(f"已从活跃审计中排除 {stale_count} 条已过期或生命周期失效的 pending 候选。")
         return {"buckets": buckets, "warnings": warnings[:8], "stale_excluded": stale_count}
     except Exception as e:
         logger.debug(f"[manual-ai] trigger candidates audit failed: {e}")
@@ -559,11 +577,15 @@ def _run_outcomes_audit(db: Session, run_id: Optional[int]) -> list[dict]:
                 "target_price": r.target_price,
                 "stop_loss": r.stop_loss,
                 "execution_status": r.execution_status,
+                "execution_scope": "tracker",
                 "candidate_status": r.candidate_status,
                 "skip_reason": _clip(r.skip_reason, 120),
                 "watchlist_item_id": r.watchlist_item_id,
                 "live_candidate_id": r.live_candidate_id,
                 "live_trade_id": r.live_trade_id,
+                "live_execution_status": r.live_execution_status,
+                "live_execution_date": str(r.live_execution_date) if r.live_execution_date else "",
+                "live_execution_price": r.live_execution_price,
             }
             for r in rows
         ]
@@ -911,13 +933,19 @@ def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict
         raise
 
 
-def _manual_waiting_meta(task: ManualAITask, phase: str, message: str) -> dict:
+def _manual_waiting_meta(
+    task: ManualAITask,
+    phase: str,
+    message: str,
+    progress: int,
+) -> dict:
     return {
         "__manual_ai__": True,
         "task_id": task.id,
         "task_type": task.task_type,
         "phase": phase,
         "message": message,
+        "progress": progress,
         "at": local_now_iso(),
     }
 
@@ -932,19 +960,21 @@ def mark_run_manual_waiting(
     progress: int,
 ):
     """把 pipeline run 标记为等待手动 AI 输出。"""
-    from app.services.pipeline.state import _pipeline_state
+    from app.services.pipeline.state import update_pipeline_state_for_run
     from app.utils.log_handler import set_current_run_id
 
     run.status = "manual_waiting"
-    run.error_msg = _json_dumps(_manual_waiting_meta(task, phase, message))
+    run.error_msg = _json_dumps(_manual_waiting_meta(task, phase, message, progress))
     db.commit()
-    _pipeline_state.update(
+    update_pipeline_state_for_run(
+        run.id,
         running=False,
         current_step=message,
         progress=progress,
         manual_task_id=task.id,
         manual_task_type=task.task_type,
         paused_run_id=None,
+        state_recovery_required=False,
     )
     set_current_run_id(None)
 
@@ -1153,9 +1183,69 @@ def _compact_candidate_factor(factor: dict | None) -> dict:
         "technical_as_of": factor.get("technical_as_of"),
         "money_flow_as_of": factor.get("money_flow_as_of"),
         "finance_as_of": factor.get("finance_as_of"),
+        "roe_as_of": factor.get("roe_as_of"),
         "data_quality": factor.get("data_quality") or "partial",
         "flags": raw_flags if isinstance(raw_flags, list) else [],
     }
+
+
+def get_decision_candidate_factor_context(
+    db: Session,
+    *,
+    run_id: Optional[int],
+    decision_task_id: Optional[int],
+    accepted_candidate_codes: list[str] | tuple[str, ...] | set[str],
+) -> dict[str, dict]:
+    """Return one decision task's accepted candidates as live-advice evidence.
+
+    A run can have retries and stale tasks, so ``run_id`` alone is not a safe
+    handoff key. The caller must carry the exact task that created this batch
+    and the subset that was actually accepted into the tracker watchlist.
+    """
+    codes = {
+        str(code or "").strip()
+        for code in accepted_candidate_codes
+        if str(code or "").strip()
+    }
+    if not run_id or not decision_task_id or not codes:
+        return {}
+    task = db.get(ManualAITask, decision_task_id)
+    if not task or (
+        task.run_id != run_id
+        or task.task_type != TASK_PIPELINE_DECISION
+        or task.status not in {"submitted", "applied"}
+    ):
+        return {}
+
+    payload = _json_loads(task.input_json, {})
+    pool = payload.get("candidate_pool") if isinstance(payload, dict) else []
+    if not isinstance(pool, list):
+        return {}
+
+    context: dict[str, dict] = {}
+    for item in pool:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").strip()
+        factor = item.get("factor")
+        if code not in codes or not isinstance(factor, dict):
+            continue
+        prompt_factor = dict(factor)
+        flags = prompt_factor.pop("flags", [])
+        prompt_factor["flags_json"] = _json_dumps(flags if isinstance(flags, list) else [])
+        context[code] = {
+            "factor": prompt_factor,
+            "factor_source": "pipeline_decision_snapshot",
+            "decision_task_id": task.id,
+            "rank": item.get("rank"),
+            "decision_price": item.get("price"),
+            "as_of": {
+                key: prompt_factor.get(key)
+                for key in ("technical_as_of", "money_flow_as_of", "finance_as_of", "roe_as_of")
+            },
+            "data_quality": prompt_factor.get("data_quality") or "partial",
+        }
+    return context
 
 
 def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
@@ -1173,7 +1263,11 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
     )
 
     from app.repositories import position_repo
-    from app.services.factor_service import build_factor_map, factor_brief
+    from app.services.factor_service import (
+        build_enriched_factor_map,
+        factor_brief,
+        ranking_factor_map,
+    )
     from app.utils.legacy_bridge import init_legacy_path
     from app.utils.trading_dates import market_snapshot_date_for_run, latest_trading_day_on_or_before
 
@@ -1203,23 +1297,30 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         )
 
     factor_map = {}
+    enrichment_meta = {
+        "money_flow_complete_count": 0,
+        "money_flow_missing_count": len(initial_codes),
+        "money_flow_missing_reasons": {"unavailable": len(initial_codes)} if initial_codes else {},
+        "finance_complete_count": 0,
+        "finance_missing_count": len(initial_codes),
+        "finance_missing_reasons": {"unavailable": len(initial_codes)} if initial_codes else {},
+    }
+    ranking_meta = {
+        "ranking_mode": "unavailable",
+        "remote_complete_count": 0,
+        "remote_expected_count": len(initial_codes),
+    }
     factor_error = ""
     try:
-        factor_map = build_factor_map(
-            db,
+        local_factor_map, factor_map, remote_enrichment_meta = build_enriched_factor_map(
             initial_codes,
             snapshot=snapshot,
             target_date=factor_date,
-            allow_remote=False,
         )
-        if initial_codes:
-            factor_map.update(build_factor_map(
-                db,
-                initial_codes[:25],
-                snapshot=snapshot,
-                target_date=factor_date,
-                allow_remote=True,
-            ))
+        enrichment_meta.update(remote_enrichment_meta or {})
+        ranking_map, ranking_meta = ranking_factor_map(
+            local_factor_map, factor_map, initial_codes,
+        )
     except Exception as e:
         factor_error = f"{type(e).__name__}: {e}"
         factor_map = {}
@@ -1229,7 +1330,7 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
     details = recommender.select_candidate_details(
         candidate_snapshot,
         analyzed_news,
-        factor_map=factor_map,
+        factor_map=ranking_map if "ranking_map" in locals() else factor_map,
         forced_codes=forced_codes,
     )
     if candidate_snapshot and not details:
@@ -1275,7 +1376,9 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         "factor_full": sum(
             1 for row in candidate_pool if (row.get("factor") or {}).get("data_quality") == "full"
         ),
-    }, error=factor_error)
+        **enrichment_meta,
+        **ranking_meta,
+    }, error=factor_error, full_enrichment_limit=len(candidate_pool))
     cache.set("candidate_data_health", candidate_pool_health)
     record_operational_health("candidate_factors", candidate_pool_health, run_id=run_id)
 
@@ -1307,7 +1410,7 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         "macro_data": macro_data,
         "candidate_pool": candidate_pool,
         "candidate_pool_health": candidate_pool_health,
-        "candidate_pool_rule": "全市场轻量排序 -> 入围池本地因子 -> 前25只远端补源 -> 因子二次排序；持仓/待触发强制纳入",
+        "candidate_pool_rule": "全市场轻量排序 -> 入围池全量本地因子与资金/财务补源 -> 因子二次排序；持仓/待触发强制纳入",
         "snapshot_sample": snapshot_sample,
         "workflow_guardrails": get_manual_workflow_guardrails(TASK_PIPELINE_DECISION),
         "state_audit": build_manual_state_audit(
@@ -1540,6 +1643,17 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
                 "at": local_now_iso(),
     })
     db.commit()
+    from app.services.pipeline.state import update_pipeline_state_for_run
+    update_pipeline_state_for_run(
+        run.id,
+        running=False,
+        current_step=f"新闻分析完成（高价值 {len(high_value)}），等待人工继续",
+        progress=50,
+        manual_task_id=None,
+        manual_task_type=None,
+        paused_run_id=run.id,
+        state_recovery_required=False,
+    )
     return {
         "run_id": run.id,
         "status": "paused",
@@ -1576,6 +1690,7 @@ def _apply_pipeline_decision(
         db,
         run_id=task.run_id,
         payload=output,
+        decision_task_id=task.id,
         push_dingtalk=push_dingtalk,
     )
     if isinstance(result, dict):
@@ -1727,10 +1842,10 @@ def _manual_consistency_warnings(
                     "name": name,
                 })
 
-    missing_price_words = ("缺价", "缺少当前价", "无当前价", "没有当前价", "数据缺失")
-    negated_missing_price = (
+    missing_price_words = ("缺价", "缺少当前价", "无当前价", "没有当前价", "当前价缺失", "价格缺失")
+    valid_post_close_words = (
         "不是缺价", "并非缺价", "不因缺价", "不存在缺价",
-        "不是数据缺失", "并非数据缺失", "不属于数据缺失",
+        "待下个交易日刷新", "待下一交易日刷新", "待开盘刷新",
     )
     text_segments = re.split(r"[。！？；\n]", text)
     pending_candidates = (audit.get("live_trigger_candidates") or {}).get("pending") or []
@@ -1739,12 +1854,14 @@ def _manual_consistency_warnings(
             continue
         code = str(item.get("code") or "")
         name = str(item.get("name") or "")
-        relevant_text = " ".join(
+        relevant_segments = [
             segment for segment in text_segments
             if (code and code in segment) or (name and name in segment)
+        ]
+        relevant_text = " ".join(
+            segment for segment in relevant_segments
+            if not any(phrase in segment for phrase in valid_post_close_words)
         )
-        for phrase in negated_missing_price:
-            relevant_text = relevant_text.replace(phrase, "")
         if relevant_text and any(w in relevant_text for w in missing_price_words):
             warnings.append({
                 "severity": "yellow",
@@ -1804,6 +1921,40 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
             })
             return issues
 
+        def _append_breakout_chase_conflict(rule_dict: dict, code: str, name: str) -> None:
+            breakout_price = _safe_float(rule_dict.get("breakout_price") or rule_dict.get("price"))
+            explicit_anchor = _safe_float(rule_dict.get("chase_anchor_price"))
+            max_chase_pct = _safe_float(rule_dict.get("max_chase_pct"), 8.0) or 8.0
+            if explicit_anchor > 0 and breakout_price > explicit_anchor * (1 + max_chase_pct / 100):
+                issues.append({
+                    "severity": "red",
+                    "type": "breakout_chase_anchor_conflict",
+                    "message": (
+                        f"{name or code} 的 breakout_price {breakout_price:.2f} 高于显式 "
+                        f"chase_anchor_price {explicit_anchor:.2f} 的 {max_chase_pct:.1f}% 上限，"
+                        "该规则无法自动成交。"
+                    ),
+                    "code": code,
+                    "name": name,
+                })
+
+        def _append_external_confirmation_issue(candidate: dict, rule_dict: dict, code: str, name: str) -> None:
+            from app.services.trigger_monitor import candidate_external_condition
+
+            external = candidate_external_condition(candidate, rule_dict)
+            if external:
+                issues.append({
+                    "severity": "red",
+                    "type": "candidate_external_confirmation_not_executable",
+                    "message": (
+                        f"{name or code} 的自动触发规则依赖当前没有实时输入的市场/板块条件："
+                        f"{external[:60]}。请改为价格、量比、分钟站稳或本地技术指标；"
+                        "否则只能明确标记为人工确认候选。"
+                    ),
+                    "code": code,
+                    "name": name,
+                })
+
         required = [
             "code", "name", "reason", "position_size", "holding_type",
             "target_price", "stop_loss", "trigger_condition",
@@ -1817,6 +1968,11 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                 continue
             code = str(rec.get("code") or "").strip()
             name = str(rec.get("name") or "").strip()
+            decision_prices = {
+                str(row.get("code") or "").strip(): _safe_float(row.get("price"))
+                for row in (input_data.get("candidate_pool") or [])
+                if isinstance(row, dict)
+            }
             missing = [k for k in required if _is_missing_manual_field(rec.get(k))]
             if missing:
                 issues.append({
@@ -1827,9 +1983,36 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                     "name": name,
                     "missing": missing,
                 })
+            snapshot_price = decision_prices.get(code, 0.0)
+            if snapshot_price <= 0:
+                issues.append({
+                    "severity": "red",
+                    "type": "buy_candidate_missing_authoritative_snapshot",
+                    "message": f"{name or code} 不在当前 decision snapshot 中，禁止使用 AI/client 参考价。",
+                    "code": code,
+                    "name": name,
+                })
 
             rule = rec.get("trigger_rule")
             rule_dict = rule if isinstance(rule, dict) else {}
+            if rule_dict:
+                _append_external_confirmation_issue(rec, rule_dict, code, name)
+                from app.services.trigger_monitor import candidate_automation_issue
+
+                candidate_for_validation = dict(rec)
+                if snapshot_price <= 0:
+                    automation_issue = ""
+                else:
+                    candidate_for_validation["ref_price"] = snapshot_price
+                    automation_issue = candidate_automation_issue(candidate_for_validation, rule_dict)
+                if automation_issue:
+                    issues.append({
+                        "severity": "red",
+                        "type": "buy_candidate_rule_not_executable",
+                        "message": f"{name or code} 的自动候选规则不可执行：{automation_issue}",
+                        "code": code,
+                        "name": name,
+                    })
             rule_type = str(rule_dict.get("trigger_type") or rule_dict.get("type") or "").strip().lower()
             condition_text = " ".join([
                 str(rec.get("trigger_condition") or ""),
@@ -1847,6 +2030,8 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                     })
                 confirm = (
                     rule_dict.get("confirm_condition")
+                    or rule_dict.get("all_of")
+                    or rule_dict.get("any_of")
                     or rec.get("confirm_condition")
                     or rec.get("volume_condition")
                 )
@@ -1859,7 +2044,8 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                         "name": name,
                     })
             elif rule_type == "breakout":
-                if _safe_float(rule_dict.get("breakout_price") or rule_dict.get("price")) <= 0:
+                breakout_price = _safe_float(rule_dict.get("breakout_price") or rule_dict.get("price"))
+                if breakout_price <= 0:
                     issues.append({
                         "severity": "red",
                         "type": "breakout_candidate_missing_price",
@@ -1867,9 +2053,12 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                         "code": code,
                         "name": name,
                     })
+                _append_breakout_chase_conflict(rule_dict, code, name)
                 confirmation = (
                     _safe_float(rule_dict.get("min_volume_ratio")) > 0
                     or not _is_missing_manual_field(rule_dict.get("confirm_condition"))
+                    or not _is_missing_manual_field(rule_dict.get("all_of"))
+                    or not _is_missing_manual_field(rule_dict.get("any_of"))
                     or not _is_missing_manual_field(rec.get("confirm_condition"))
                     or not _is_missing_manual_field(rec.get("volume_condition"))
                 )
@@ -1889,6 +2078,113 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                     "code": code,
                     "name": name,
                 })
+
+        reviews = []
+        for review_key in ("candidate_reviews", "watchlist_reviews", "candidate_lifecycle_reviews"):
+            value = rec_result.get(review_key)
+            if isinstance(value, list):
+                reviews.extend(value)
+        if reviews:
+            for review in reviews:
+                if not isinstance(review, dict):
+                    continue
+                action = str(
+                    review.get("review_action")
+                    or review.get("action")
+                    or review.get("lifecycle_action")
+                    or "keep"
+                ).strip().lower()
+                if action in {"archive", "archived", "dismiss", "dismissed", "cancel", "cancelled"}:
+                    continue
+                rule_dict = review.get("trigger_rule") if isinstance(review.get("trigger_rule"), dict) else {}
+                code = str(review.get("code") or "").strip()
+                name = str(review.get("name") or "").strip()
+                from app.services.trigger_monitor import CANDIDATE_EXECUTION_FIELDS
+
+                changes_execution = any(
+                    key in review and review.get(key) not in (None, "")
+                    for key in CANDIDATE_EXECUTION_FIELDS
+                )
+                if changes_execution and not rule_dict:
+                    issues.append({
+                        "severity": "red",
+                        "type": "candidate_review_missing_full_trigger_rule",
+                        "message": f"{name or code} 的候选复核修改了执行条件，但没有提交完整 trigger_rule。",
+                        "code": code,
+                        "name": name,
+                    })
+                    continue
+                if not rule_dict:
+                    continue
+                from app.services.trigger_monitor import trigger_condition_rule_issue
+
+                cross_field_issue = trigger_condition_rule_issue(review, rule_dict)
+                if cross_field_issue:
+                    issues.append({
+                        "severity": "red",
+                        "type": "candidate_review_trigger_condition_rule_mismatch",
+                        "message": f"{name or code} 的候选复核不可执行：{cross_field_issue}",
+                        "code": code,
+                        "name": name,
+                    })
+                _append_external_confirmation_issue(review, rule_dict, code, name)
+                rule_type = str(rule_dict.get("trigger_type") or rule_dict.get("type") or "").strip().lower()
+                if rule_type == "breakout":
+                    _append_breakout_chase_conflict(
+                        rule_dict,
+                        code,
+                        name,
+                    )
+                    if _safe_float(rule_dict.get("breakout_price") or rule_dict.get("price")) <= 0:
+                        issues.append({
+                            "severity": "red",
+                            "type": "candidate_review_breakout_missing_price",
+                            "message": f"{name or code} 的候选复核规则缺少 breakout_price，不能覆盖原规则。",
+                            "code": code,
+                            "name": name,
+                        })
+                    if not (
+                        _safe_float(rule_dict.get("min_volume_ratio")) > 0
+                        or not _is_missing_manual_field(rule_dict.get("confirm_condition"))
+                        or not _is_missing_manual_field(rule_dict.get("all_of"))
+                        or not _is_missing_manual_field(rule_dict.get("any_of"))
+                    ):
+                        issues.append({
+                            "severity": "red",
+                            "type": "candidate_review_missing_confirmation",
+                            "message": f"{name or code} 的候选复核突破规则缺少量能或持续确认，不能覆盖原规则。",
+                            "code": code,
+                            "name": name,
+                        })
+                elif rule_type == "pullback":
+                    if _safe_float(rule_dict.get("price_max") or rule_dict.get("pullback_price")) <= 0:
+                        issues.append({
+                            "severity": "red",
+                            "type": "candidate_review_pullback_missing_price",
+                            "message": f"{name or code} 的候选复核回踩规则缺少 price_max，不能覆盖原规则。",
+                            "code": code,
+                            "name": name,
+                        })
+                    if (
+                        _is_missing_manual_field(rule_dict.get("confirm_condition"))
+                        and _is_missing_manual_field(rule_dict.get("all_of"))
+                        and _is_missing_manual_field(rule_dict.get("any_of"))
+                    ):
+                        issues.append({
+                            "severity": "red",
+                            "type": "candidate_review_missing_confirmation",
+                            "message": f"{name or code} 的候选复核回踩规则缺少企稳确认，不能覆盖原规则。",
+                            "code": code,
+                            "name": name,
+                        })
+                else:
+                    issues.append({
+                        "severity": "red",
+                        "type": "candidate_review_unknown_trigger_rule",
+                        "message": f"{name or code} 的候选复核 trigger_rule 类型不可执行，不能覆盖原规则。",
+                        "code": code,
+                        "name": name,
+                    })
 
     elif task_type == TASK_LIVE_ADVICE:
         actions = output.get("actions") or []
@@ -1955,6 +2251,8 @@ def _apply_phase_c(
         _normalize_review_section,
         _push_to_dingtalk,
     )
+    from app.services.operational_health import record_operational_health
+    from app.services.trigger_execution_audit import audit_tracker_trigger_execution
 
     input_data = _json_loads(task.input_json, {})
     review_date = input_data.get("review_date") or output.get("review_date") or str(local_today())
@@ -2009,6 +2307,18 @@ def _apply_phase_c(
     metrics["workflow_guardrails"] = input_data.get("workflow_guardrails") or get_manual_workflow_guardrails(TASK_PHASE_C)
     metrics["state_audit_warnings"] = (input_data.get("state_audit") or {}).get("warnings", [])
     metrics["manual_consistency_warnings"] = consistency_warnings
+    try:
+        trigger_execution_audit = audit_tracker_trigger_execution(db, review_dt)
+    except Exception as e:
+        logger.warning("[manual-ai] tracker 触发执行审计失败（不影响入库）: %s", e)
+        trigger_execution_audit = {
+            "scope": "tracker", "audit_date": str(review_dt), "status": "warning",
+            "counts": {}, "items": [], "message": f"审计运行失败：{e}",
+        }
+    record_operational_health(
+        "trigger_execution_audit", trigger_execution_audit, run_id=task.run_id,
+    )
+    metrics["trigger_execution_audit"] = trigger_execution_audit
 
     obj = db.query(DailyRetrospect).filter(DailyRetrospect.date == review_dt).first()
     if obj:
@@ -2041,6 +2351,7 @@ def _apply_phase_c(
             _push_to_dingtalk(
                 review_dt, verdict, highlights, lessons, tomorrow_focus,
                 mode=mode, run_date=run_dt, sections=sections,
+                trigger_execution_audit=trigger_execution_audit,
             )
         except Exception as e:
             logger.warning(f"[manual-ai] phase_c 钉钉推送失败（不影响入库）: {e}")
@@ -2163,8 +2474,9 @@ def get_task_schema(task_type: str) -> dict:
                                 "max_chase_pct": 8,
                             },
                             "volume_condition": "放量或缩量企稳要求；回踩型候选必须填写",
-                            "confirm_condition": "5/15分钟不破、板块不弱、次日确认等；回踩型候选必须填写",
-                            "invalidate_condition": "跌破止损或催化证伪",
+                            "confirm_condition": "5/15分钟不破、MACD金叉或RSI区间等可机器判定条件；回踩型候选必须填写",
+                            "invalidate_condition": "现价跌破10.80元",
+                            "thesis_invalidation": "订单取消、政策反转或核心催化证伪",
                             "catalyst": "催化事件",
                             "max_active_days": 10,
                             "account_scope": "tracker",

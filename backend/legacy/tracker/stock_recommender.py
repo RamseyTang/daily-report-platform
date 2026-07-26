@@ -94,8 +94,15 @@ SYSTEM_BUY = """你是一位专业的A股投资策略分析师，针对用户给
       "catalyst":         "Q1业绩披露+分红政策",
       "risk":             "宏观经济下行导致不良率上升",
       "related_news":     "农行业绩超预期引发银行板块重估",
-      "trigger_condition":    "突破 10.8 元 / 利率政策落地确认 / Q1 业绩超预期",
-      "invalidate_condition": "跌破 9.5 元 / 利率反转 / Q1 业绩低于预期",
+      "trigger_condition":    "放量突破10.8元并连续15分钟站稳",
+      "trigger_rule": {
+        "trigger_type": "breakout",
+        "breakout_price": 10.8,
+        "min_volume_ratio": 1.5,
+        "confirm_condition": "连续15分钟站稳10.80",
+        "max_chase_pct": 3
+      },
+      "invalidate_condition": "现价跌破 9.5 元",
       "hard_stop_loss":      9.20,
       "soft_stop_loss":      9.50,
       "thesis_invalidation": "Q1业绩低于预期或净息差继续恶化",
@@ -123,9 +130,16 @@ SYSTEM_BUY = """你是一位专业的A股投资策略分析师，针对用户给
 
 【事件驱动字段说明】（每条推荐都需要给出，不要省略）
 - trigger_condition：买入触发条件——什么明确事件/价格信号出现才该真正买（不是"看好就买"）
-  例：突破 X 元 / 季报披露 / 政策落地 / 板块走强确认
-- invalidate_condition：失效条件——什么信号出现就放弃这个推荐（用于自动下架）
-  例：跌破 Y 元 / 政策反转 / 业绩低于预期
+  例：放量突破 X 元并连续15分钟站稳；这里只写系统能够按个股行情判定的条件
+- trigger_rule：每条推荐必填的结构化自动执行规则，只允许以下两类：
+  1) breakout：trigger_type + breakout_price，并至少填写 min_volume_ratio 或 confirm_condition；
+  2) pullback：trigger_type + price_min/price_max + confirm_condition，可选 min_volume_ratio。
+  confirm_condition 只能使用价格、量比、5/15分钟站稳、MACD/KDJ/RSI 等本地可判定条件；
+  不得加入市场广度、大盘、板块/行业强弱、指数、商品价格或政策是否落地，否则候选会被安全阻塞。
+  多条件 AND/OR 必须用 all_of/any_of 数组表达，不得让执行器按标点猜测。
+- invalidate_condition：仅填写系统可机器判定的价格/量比/技术失效条件（用于自动下架），
+  例：现价跌破 Y 元。政策反转、公告取消、订单/业绩证伪等文字条件只能写入
+  thesis_invalidation，不能混入 invalidate_condition。
 - catalyst_eta_days：催化剂预计 N 天内发生（整数 1-60；不确定写 14）
 - candidate_valid_days / max_active_days：候选超过 N 个交易日未触发就归档；它不是持仓期限（短线 7、中线 21、长线 60）
 - 计划最短/最长交易日、复核频率和总仓上限由服务端根据 horizon 固定生成，不要自行输出或修改

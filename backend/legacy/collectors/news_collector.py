@@ -951,7 +951,7 @@ class NewsCollector:
         """
         华尔街见闻快讯：覆盖全球宏观、大宗商品、地缘事件，
         对中东/美联储/外汇等高价值资讯覆盖极好。
-        支持 cursor 翻页，默认至多拉 5 页（约 500 条），遇到早于今天 00:00 的条目终止。
+        支持 cursor 翻页，默认至多拉 5 页（约 500 条），翻过增量窗口下界后终止。
         """
         news = []
         url  = "https://api-one.wallstcn.com/apiv1/content/lives"
@@ -973,7 +973,7 @@ class NewsCollector:
                 earliest_ts = None
                 for item in items:
                     title   = item.get("title",   "").strip()
-                    content = item.get("content", "").strip()
+                    content = str(item.get("content_text") or item.get("content") or "").strip()
                     display = title or content[:80]
                     if not display or display in seen:
                         continue
@@ -989,12 +989,17 @@ class NewsCollector:
                         ts_int = 0
                     earliest_ts = ts_int if earliest_ts is None else min(earliest_ts, ts_int)
                     ptime = self._ts(ts_raw)
+                    item_id = str(item.get("id") or item.get("resource_id") or "").strip()
+                    item_url = str(item.get("uri") or "").strip()
+                    if not item_url and item_id:
+                        item_url = f"https://wallstreetcn.com/livenews/{item_id}"
                     news.append({
                         "title":    display,
                         "content":  content or display,
                         "pub_time": ptime,
                         "source":   "华尔街见闻",
-                        "url":      f"https://wallstreetcn.com/live/global",
+                        # 频道首页不是文章唯一键；固定 URL 会让缓存合并误删整页快讯。
+                        "url":      item_url,
                     })
                 # 已经翻过增量窗口下界，停止
                 if earliest_ts and earliest_ts < window_start_ts:

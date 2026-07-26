@@ -58,6 +58,7 @@ class StockFactor(Base):
     technical_as_of = Column(Date)
     money_flow_as_of = Column(Date)
     finance_as_of = Column(Date)
+    roe_as_of = Column(Date)
     data_quality = Column(String(20), default="partial")
     flags_json = Column(Text, default="[]")
     created_at = Column(DateTime, default=local_now)

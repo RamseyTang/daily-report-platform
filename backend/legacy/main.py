@@ -39,6 +39,29 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _strict_bool(value) -> bool:
+    return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _snapshot_ref_price(snapshot: dict, code: str) -> float:
+    """Legacy watcher admission uses only the captured market snapshot price."""
+    try:
+        price = float((snapshot.get(code) or {}).get("price") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+    return price if price > 0 else 0.0
+
+
+def _watchlist_execution_fields(rec: dict) -> dict:
+    """Pass raw execution constraints through the legacy tracker unchanged."""
+    keys = (
+        "confirm_condition", "volume_condition", "all_of", "any_of",
+        "execution_condition", "entry_condition", "market_condition",
+        "sector_condition", "industry_condition",
+    )
+    return {key: rec.get(key) for key in keys if rec.get(key) not in (None, "", [], {})}
+
+
 def _position_identity(position: dict) -> str:
     if not isinstance(position, dict):
         return ""
@@ -164,7 +187,7 @@ def generate_report():
                         exit_reason=sell.get("exit_reason", "AI推荐止损"),
                         urgency=sell.get("urgency", "high"),
                         trigger_condition=sell.get("trigger_condition", ""),
-                        execute_on_next_quote=bool(sell.get("execute_on_next_quote")),
+                        execute_on_next_quote=_strict_bool(sell.get("execute_on_next_quote")),
                         exit_reason_category=sell.get("exit_reason_category", ""),
                     )
 
@@ -202,14 +225,17 @@ def generate_report():
         if not code:
             continue
 
-        is_add = rec.get("is_add_position", False)   # 加仓标记
+        is_add = _strict_bool(rec.get("is_add_position"))
 
         # 加仓：标的已在持仓中，也先进入待触发池，不在流程里立即加仓
         if is_add:
             existing = next((p for p in tracker.get_open_positions()
                              if p["code"] == code), None)
             if existing:
-                ref_price = snapshot.get(code, {}).get("price", 0) or rec.get("entry_price") or existing.get("current_price", 0)
+                ref_price = _snapshot_ref_price(snapshot, code)
+                if ref_price <= 0:
+                    logger.warning("  [加仓候选] %s(%s) 缺少当日行情快照，禁止使用 AI/持仓价", rec.get("name", code), code)
+                    continue
                 tracker.add_to_watchlist(
                     code=code, name=rec.get("name", code), ref_price=ref_price,
                     reason=rec.get("reason", "AI建议加仓"),
@@ -228,6 +254,8 @@ def generate_report():
                     max_active_days=rec.get("max_active_days", 21) or 21,
                     candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
                     holding_plan=rec,
+                    trigger_rule=rec.get("trigger_rule") if isinstance(rec.get("trigger_rule"), dict) else None,
+                    **_watchlist_execution_fields(rec),
                 )
                 logger.info(f"  [加仓候选] {rec.get('name', code)}({code}) 已进入待触发池")
             continue   # 加仓不走下面的开仓逻辑
@@ -239,8 +267,9 @@ def generate_report():
             logger.debug(f"  [跳过重复] {code} 已在持仓或待买区")
             continue
 
-        ref_price = rec.get("entry_price") or snapshot.get(code, {}).get("price", 0)
-        if not ref_price:
+        ref_price = _snapshot_ref_price(snapshot, code)
+        if ref_price <= 0:
+            logger.warning("  [买入候选] %s(%s) 缺少当日行情快照，禁止使用 AI entry_price", rec.get("name", code), code)
             continue
 
         tracker.add_to_watchlist(
@@ -261,6 +290,8 @@ def generate_report():
             max_active_days=rec.get("max_active_days", 21) or 21,
             candidate_valid_days=rec.get("candidate_valid_days", 0) or 0,
             holding_plan=rec,
+            trigger_rule=rec.get("trigger_rule") if isinstance(rec.get("trigger_rule"), dict) else None,
+            **_watchlist_execution_fields(rec),
         )
         if today_is_trading:
             logger.info(f"  [买入候选] {rec.get('name', code)}({code}) 已进入待触发池，不立即开仓")

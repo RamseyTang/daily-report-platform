@@ -6,6 +6,7 @@ macro_collector.py
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime
 from typing import Dict, Any
@@ -80,13 +81,15 @@ class MacroCollector:
     def _get_cpi(self) -> Dict:
         try:
             import akshare as ak
-            df = no_proxy_call(ak.macro_china_cpi_monthly, timeout=15, retries=1)
+            df = no_proxy_call(ak.macro_china_cpi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = df.iloc[-1]
+            row = _latest_month_row(df)
             return {
                 "date":  str(row.get("月份", "")),
-                "value": float(row.get("全国当月", row.get("value", 0))),
+                "value": float(row.get("全国-同比增长")),
+                "index": float(row.get("全国-当月")),
+                "mom": float(row.get("全国-环比增长")),
             }
         except Exception as e:
             logger.warning("  CPI 获取失败，标记为缺失: %s", e)
@@ -95,13 +98,14 @@ class MacroCollector:
     def _get_ppi(self) -> Dict:
         try:
             import akshare as ak
-            df = no_proxy_call(ak.macro_china_ppi_monthly, timeout=15, retries=1)
+            df = no_proxy_call(ak.macro_china_ppi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = df.iloc[-1]
+            row = _latest_month_row(df)
             return {
                 "date":  str(row.get("月份", "")),
-                "value": float(row.get("当月", row.get("value", 0))),
+                "value": float(row.get("当月同比增长")),
+                "index": float(row.get("当月")),
             }
         except Exception as e:
             logger.warning("  PPI 获取失败，标记为缺失: %s", e)
@@ -110,14 +114,14 @@ class MacroCollector:
     def _get_pmi(self) -> Dict:
         try:
             import akshare as ak
-            df = no_proxy_call(ak.macro_china_pmi_monthly, timeout=15, retries=1)
+            df = no_proxy_call(ak.macro_china_pmi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = df.iloc[-1]
+            row = _latest_month_row(df)
             return {
                 "date":         str(row.get("月份", "")),
                 "manufacturing":float(row.get("制造业-指数")),
-                "services":     float(row.get("非制造业-商务活动")),
+                "services":     float(row.get("非制造业-指数")),
             }
         except Exception as e:
             logger.warning("  PMI 获取失败，标记为缺失: %s", e)
@@ -129,7 +133,7 @@ class MacroCollector:
             df = no_proxy_call(ak.macro_china_lpr, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = df.iloc[-1]
+            row = _latest_date_row(df, "TRADE_DATE")
             return {
                 "date":   str(row.get("TRADE_DATE", "")),
                 "1y_lpr": float(row.get("LPR1Y")),
@@ -138,3 +142,31 @@ class MacroCollector:
         except Exception as e:
             logger.warning("  LPR 获取失败，标记为缺失: %s", e)
             return {}
+
+
+def _latest_month_row(df):
+    """按月份字段选最新行，不依赖上游返回顺序。"""
+    best_index = 0
+    best_key = (0, 0)
+    for index in range(len(df)):
+        value = str(df.iloc[index].get("月份", ""))
+        match = re.search(r"(\d{4})\D+(\d{1,2})", value)
+        key = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+        if key > best_key:
+            best_index, best_key = index, key
+    return df.iloc[best_index]
+
+
+def _latest_date_row(df, column: str):
+    """按可解析日期选最新行，不依赖上游返回顺序。"""
+    best_index = 0
+    best_date = None
+    for index in range(len(df)):
+        raw = str(df.iloc[index].get(column, ""))[:10]
+        try:
+            parsed = datetime.fromisoformat(raw).date()
+        except ValueError:
+            continue
+        if best_date is None or parsed > best_date:
+            best_index, best_date = index, parsed
+    return df.iloc[best_index]

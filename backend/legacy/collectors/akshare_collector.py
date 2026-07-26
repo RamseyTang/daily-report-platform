@@ -138,29 +138,34 @@ class AkshareCollector:
             return {}
 
     def _get_sector_flow(self) -> list:
-        """板块资金流向 Top 10（eastmoney 数据，走 no_proxy_call 规避系统代理）"""
+        """行业资金流：东财主源失败时回退同花顺，并明确较低传输信任。"""
         direct = self._get_sector_flow_direct()
         if direct:
             return direct
         try:
             import akshare as ak
             df = no_proxy_call(
-                ak.stock_sector_fund_flow_rank,
-                indicator="今日", sector_type="行业资金流",
+                ak.stock_fund_flow_industry,
+                symbol="即时",
                 timeout=8, retries=2,
             )
             if df is None or df.empty:
                 return []
             result = []
-            for _, row in df.head(10).iterrows():
+            for _, row in df.sort_values("净额", ascending=False).head(10).iterrows():
+                name = str(row.get("行业", "")).strip()
+                if not name:
+                    continue
                 result.append({
-                    "name":      str(row.get("名称", "")),
-                    "flow":      float(row.get("主力净流入-净额", 0)) / 1e8,
-                    "change_pct":float(row.get("今日涨跌幅", 0)),
+                    "name": name,
+                    "flow": _num(row.get("净额")),
+                    "change_pct": _num(row.get("行业-涨跌幅")),
+                    "source": "ths_industry_fund_flow",
+                    "trust_level": "secondary_low_transport",
                 })
             return result
         except Exception as e:
-            logger.warning(f"  [sector_flow] 获取失败，板块资金流标记为缺失: {type(e).__name__} {e}")
+            logger.warning(f"  [sector_flow] 东财与同花顺回退均不可用，板块资金流标记为缺失: {type(e).__name__} {e}")
             return []
 
     def _get_sector_flow_direct(self) -> list:
@@ -187,6 +192,8 @@ class AkshareCollector:
                         "name": name,
                         "flow": float(row.get("f62") or 0) / 1e8,
                         "change_pct": float(row.get("f3") or 0),
+                        "source": "eastmoney_push2",
+                        "trust_level": "primary",
                     })
                 if out:
                     return out
@@ -227,33 +234,20 @@ class AkshareCollector:
             return {}
 
     def _get_hot_sectors(self) -> list:
-        """热门概念板块涨幅榜（优先同花顺，EM 兜底）"""
-        import akshare as ak
-        df = None
-        # 1) 同花顺概念板块（列名可能是 涨跌幅/涨幅 / 板块名称/概念名称）
-        fn_ths = getattr(ak, "stock_board_concept_name_ths", None)
-        if fn_ths is not None:
-            try:
-                df = no_proxy_call(fn_ths)
-            except Exception as e:
-                logger.debug(f"  [concept-ths] 失败: {e}")
-                df = None
-        # 2) EM 兜底
+        """热门概念资金流；名称列表不带涨跌幅，不得冒充实时热度。"""
+        try:
+            import akshare as ak
+            df = no_proxy_call(ak.stock_fund_flow_concept, symbol="即时", timeout=8, retries=2)
+        except Exception as e:
+            logger.warning("  [hot_sectors] 同花顺概念资金流获取失败，热门概念标记为缺失: %s", e)
+            return []
         if df is None or df.empty:
-            try:
-                df = no_proxy_call(ak.stock_board_concept_name_em)
-            except Exception as e:
-                logger.debug(f"  [concept-em] 失败: {e}")
-                df = None
-
-        if df is None or df.empty:
-            logger.warning("  [hot_sectors] 获取失败，热门概念标记为缺失")
+            logger.warning("  [hot_sectors] 同花顺概念资金流为空，热门概念标记为缺失")
             return []
 
-        # 兼容多种列名
-        name_cols = ["板块名称", "概念名称", "name"]
-        pct_cols  = ["涨跌幅", "涨幅", "change_pct"]
-        flow_cols = ["主力净流入", "领涨股", ""]
+        name_cols = ["概念名称", "行业", "板块名称", "name"]
+        pct_cols = ["概念-涨跌幅", "行业-涨跌幅", "涨跌幅", "涨幅", "change_pct"]
+        flow_cols = ["净额", "主力净流入"]
 
         name_col = next((c for c in name_cols if c in df.columns), None)
         pct_col  = next((c for c in pct_cols  if c in df.columns), None)
@@ -267,10 +261,10 @@ class AkshareCollector:
             return []
 
         try:
-            if pct_col:
-                df = df.sort_values(pct_col, ascending=False)
+            df = df.sort_values(pct_col, ascending=False)
         except Exception:
-            pass
+            logger.warning("  [hot_sectors] 概念资金流排序失败，热门概念标记为缺失")
+            return []
 
         result = []
         for _, row in df.head(10).iterrows():
@@ -278,7 +272,10 @@ class AkshareCollector:
                 result.append({
                     "name":       str(row.get(name_col, "")),
                     "change_pct": _num(row.get(pct_col), default=float("nan")),
-                    "main_stocks":str(row.get(flow_col, "")) if flow_col else "",
+                    "flow": _num(row.get(flow_col)) if flow_col else None,
+                    "main_stocks": str(row.get("领涨股", "")),
+                    "source": "ths_concept_fund_flow",
+                    "trust_level": "secondary_low_transport",
                 })
             except Exception:
                 continue

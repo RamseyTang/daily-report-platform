@@ -22,6 +22,41 @@ def test_news_cache_respects_ttl(tmp_path, monkeypatch):
     assert news_collector._load_cache("测试源", ttl_seconds=0) == []
 
 
+def test_wallstreetcn_items_keep_unique_article_urls(monkeypatch):
+    from legacy.collectors import news_collector
+
+    now = int(time.time())
+
+    class Response:
+        def json(self):
+            return {"data": {"items": [
+                {
+                    "id": 1001, "title": "第一条", "content": "html-body",
+                    "content_text": "plain-body", "display_time": now,
+                    "uri": "https://wallstreetcn.com/livenews/1001",
+                },
+                {
+                    "id": 1002, "title": "第二条", "content": "html-body-2",
+                    "content_text": "plain-body-2", "display_time": now - 1,
+                    "uri": "https://wallstreetcn.com/livenews/1002",
+                },
+            ], "next_cursor": 0}}
+
+    class Session:
+        def get(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(news_collector, "no_proxy_session", lambda: Session())
+    collector = news_collector.NewsCollector()
+    items = collector._collect_wallstreetcn()
+
+    assert [item["url"] for item in items] == [
+        "https://wallstreetcn.com/livenews/1001",
+        "https://wallstreetcn.com/livenews/1002",
+    ]
+    assert [item["content"] for item in items] == ["plain-body", "plain-body-2"]
+
+
 def test_industry_map_keeps_partial_local_cache(tmp_path, monkeypatch):
     from app.utils.legacy_bridge import init_legacy_path
     from legacy.collectors import stock_universe
@@ -1200,6 +1235,682 @@ def test_factor_brief_marks_missing_money_and_finance(app_module):
     assert "质缺" in brief
     assert "资50" not in brief
     assert "质50" not in brief
+
+
+def test_factor_parses_adata_finance_fields(app_module):
+    import pandas as pd
+    from app.services.factor_service import _parse_finance_df
+
+    parsed = _parse_finance_df(pd.DataFrame([
+        {
+            "report_date": "2025-12-31",
+            "roe_wtd": 13.2,
+            "gross_margin": 23.0,
+            "total_rev_yoy_gr": 8.0,
+            "net_profit_yoy_gr": 10.0,
+            "asset_liab_ratio": 56.0,
+        },
+        {
+            "report_date": "2026-03-31",
+            "roe_wtd": 7.8,
+            "gross_margin": 24.6,
+            "total_rev_yoy_gr": 12.3,
+            "net_profit_yoy_gr": 18.4,
+            "asset_liab_ratio": 55.2,
+        },
+    ]))
+
+    assert parsed == {
+        "roe": 13.2,
+        "roe_as_of": date(2025, 12, 31),
+        "gross_margin": 24.6,
+        "revenue_yoy": 12.3,
+        "net_profit_yoy": 18.4,
+        "debt_to_asset": 55.2,
+        "finance_as_of": date(2026, 3, 31),
+    }
+
+
+def test_factor_adata_interim_roe_is_missing_without_annual_comparator(app_module):
+    import pandas as pd
+    from app.services.factor_service import _parse_finance_df
+
+    parsed = _parse_finance_df(pd.DataFrame([{
+        "report_date": "2026-03-31",
+        "roe_wtd": 7.8,
+        "gross_margin": 24.6,
+    }]))
+
+    assert parsed["roe"] is None
+    assert parsed["roe_as_of"] is None
+    assert parsed["finance_as_of"] == date(2026, 3, 31)
+
+
+def test_factor_finance_invalid_date_stays_missing_and_blocks_remote_ranking(app_module, db):
+    import pandas as pd
+    from app.services.factor_service import build_factor_map, ranking_factor_map, _parse_finance_df
+
+    finance = _parse_finance_df(pd.DataFrame([{
+        "report_date": "invalid",
+        "gross_margin": 24.6,
+    }]))
+    assert finance["finance_as_of"] is None
+
+    code = "DATE001"
+    local = build_factor_map(
+        db, [code],
+        snapshot={code: {"name": "日期测试", "price": 10, "pe": 10, "pb": 1}},
+        target_date=date.today(), force=True, persist=False,
+    )
+    enriched = build_factor_map(
+        db, [code],
+        snapshot={code: {"name": "日期测试", "price": 10, "pe": 10, "pb": 1}},
+        target_date=date.today(), force=True, persist=False,
+        remote_enrichment={code: {
+            "money": {
+                "main_net_inflow": 1, "money_flow_as_of": date.today(),
+                "money_source": "test",
+            },
+            "finance": finance,
+        }},
+    )
+    ranking, meta = ranking_factor_map(local, enriched, [code])
+    assert "finance_date_missing" in enriched[code]["flags_json"]
+    assert ranking is local
+    assert meta["ranking_mode"] == "local_uniform_fallback"
+
+
+def test_factor_parses_sina_main_money_flow(app_module):
+    from app.services.factor_service import _parse_sina_money_flow
+
+    parsed = _parse_sina_money_flow([
+        {"opendate": "2026-07-16", "r0_net": "1200", "r0_ratio": "0.02"},
+        {"opendate": "2026-07-17", "r0_net": "-69447039", "r0_ratio": "-0.09747681"},
+    ])
+
+    assert parsed["main_net_inflow"] == -69447039.0
+    assert parsed["main_net_inflow_pct"] == -9.7477
+    assert parsed["money_flow_as_of"] == date(2026, 7, 17)
+
+
+def test_factor_parses_lightweight_sina_finance_summary(app_module):
+    from app.services.factor_service import _parse_sina_finance_summary
+
+    payload = {
+        "result": {"data": {"report_list": {
+            "20260331": {"publish_date": "20260428", "data": [
+                {"item_field": "SGPMARGIN", "item_value": "24.5"},
+                {"item_field": "ASSLIABRT", "item_value": "55.2"},
+                {"item_field": "BIZTOTINCO", "item_tongbi": "0.123"},
+                {"item_field": "PARENETP", "item_tongbi": "-0.456"},
+            ]},
+            "20251231": {"publish_date": "20260418", "data": [
+                {"item_field": "ROEWEIGHTED", "item_value": "12.8"},
+            ]},
+            "20261231": {"publish_date": "20270418", "data": [
+                {"item_field": "ROEWEIGHTED", "item_value": "99"},
+            ]},
+        }}},
+    }
+
+    parsed = _parse_sina_finance_summary(payload, target_date=date(2026, 7, 24))
+
+    assert parsed == {
+        "roe": 12.8,
+        "roe_as_of": date(2025, 12, 31),
+        "gross_margin": 24.5,
+        "revenue_yoy": 12.3,
+        "net_profit_yoy": -45.6,
+        "debt_to_asset": 55.2,
+        "finance_as_of": date(2026, 3, 31),
+    }
+
+    assert _parse_sina_finance_summary(payload, target_date=date(2026, 1, 15)) == {}
+
+
+def test_factor_summary_counts_live_and_cache_sources(app_module):
+    from app.services.factor_service import _enrichment_summary
+
+    summary = _enrichment_summary({
+        "LIVE": {"flags_json": "[]", "source": "sina_moneyflow,sina_finance_summary"},
+        "CACHE": {"flags_json": "[]", "source": "money_cache,finance_cache"},
+        "MISSING": {"flags_json": '["money_flow_missing", "finance_missing"]'},
+    }, ["LIVE", "CACHE", "MISSING"])
+
+    assert summary["money_flow_source_counts"] == {"sina_moneyflow": 1, "money_cache": 1}
+    assert summary["finance_source_counts"] == {"sina_finance_summary": 1, "finance_cache": 1}
+
+
+def test_remote_prefetch_concurrently_covers_independent_sina_sources(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    target = latest_trading_day_on_or_before(date.today())
+    calls = []
+
+    def fake_pair(code, **kwargs):
+        calls.append((code, kwargs["wanted"]))
+        return {
+            "money": {"money_flow_as_of": target, "money_source": "sina_moneyflow"},
+            "finance": {"finance_as_of": date(2026, 3, 31), "finance_source": "sina_finance_summary"},
+        }
+
+    monkeypatch.setattr(factor_service, "_fetch_sina_remote_pair", fake_pair)
+    codes = [f"C{i:03d}" for i in range(12)]
+    result = factor_service.prefetch_remote_factor_data(
+        codes,
+        target_date=target,
+        local_factor_map={code: {"flags_json": "[]"} for code in codes},
+        budget_seconds=10,
+        workers=4,
+    )
+
+    assert len(calls) == len(codes)
+    assert all(result[code]["money"]["money_source"] == "sina_moneyflow" for code in codes)
+    assert all(result[code]["finance"]["finance_source"] == "sina_finance_summary" for code in codes)
+
+
+def test_concurrent_prefetch_does_not_cross_stock_circuit_on_out_of_order_failures(
+    app_module, monkeypatch,
+):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    target = latest_trading_day_on_or_before(date.today())
+    codes = [f"P{i:03d}" for i in range(6)]
+
+    monkeypatch.setattr(
+        factor_service,
+        "_fetch_sina_remote_pair",
+        lambda code, **kwargs: {
+            "money": {"money_flow_as_of": target, "money_source": "sina_moneyflow"},
+            "finance": {},
+        },
+    )
+    result = factor_service.prefetch_remote_factor_data(
+        codes,
+        target_date=target,
+        local_factor_map={code: {"flags_json": "[]"} for code in codes},
+        budget_seconds=10,
+        failure_limit=2,
+        workers=2,
+    )
+
+    assert all(result[code]["money"]["money_flow_as_of"] == target for code in codes)
+    assert all(
+        result[code]["remote_status"]["finance"] == "upstream_empty"
+        for code in codes
+    )
+    assert all("remote_skip_sources" not in result[code] for code in codes)
+
+
+def test_sina_market_prefix_and_bse_finance_limitation_are_explicit(app_module):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    target = latest_trading_day_on_or_before(date.today())
+
+    assert factor_service._sina_market_code("430047") == "bj430047"
+    assert factor_service._sina_market_code("600048") == "sh600048"
+    assert factor_service._sina_market_code("000001") == "sz000001"
+
+    result = factor_service.prefetch_remote_factor_data(
+        ["430047"],
+        target_date=target,
+        local_factor_map={"430047": {"flags_json": "[]"}},
+        cached_remote={"430047": {
+            "money": {
+                "money_flow_as_of": target,
+                "money_source": "sina_moneyflow",
+            },
+        }},
+        budget_seconds=1,
+        workers=2,
+    )
+
+    assert result["430047"]["remote_status"]["finance"] == "unsupported_market"
+    assert "finance_unsupported_market" in result["430047"]["remote_skip_sources"]
+
+
+def test_concurrent_prefetch_respects_batch_deadline(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    target = latest_trading_day_on_or_before(date.today())
+
+    def slow_pair(*args, **kwargs):
+        time.sleep(0.2)
+        return {}
+
+    monkeypatch.setattr(factor_service, "_fetch_sina_remote_pair", slow_pair)
+    started = time.monotonic()
+    result = factor_service.prefetch_remote_factor_data(
+        ["D001", "D002", "D003"],
+        target_date=target,
+        local_factor_map={code: {"flags_json": "[]"} for code in ("D001", "D002", "D003")},
+        budget_seconds=0.03,
+        workers=2,
+    )
+
+    assert time.monotonic() - started < 0.15
+    assert all(row["remote_skip_reason"] == "remote_budget_exhausted" for row in result.values())
+
+
+def test_factor_reuses_recent_quarterly_finance(app_module, db):
+    from app.models.factor import StockFactor
+    from app.services.factor_service import _recent_finance_from_db
+
+    db.query(StockFactor).filter(StockFactor.code == "FIN001").delete()
+    db.add(StockFactor(
+        date=date(2026, 7, 14), code="FIN001", finance_as_of=date(2026, 3, 31),
+        roe=8.2, gross_margin=31.0, revenue_yoy=12.0, net_profit_yoy=18.0,
+        debt_to_asset=42.0, source="ohlc_local,adata",
+    ))
+    db.commit()
+
+    recent = _recent_finance_from_db(db, "FIN001", date(2026, 7, 15))
+
+    assert recent["finance_as_of"] == date(2026, 3, 31)
+    assert recent["finance_source"] == "finance_cache"
+    assert recent["net_profit_yoy"] == 18.0
+
+    # 报告期数据不是日频数据，最多复用七天但必须保留 cache 来源标识。
+    assert _recent_finance_from_db(db, "FIN001", date(2026, 7, 21))["finance_source"] == "finance_cache"
+    assert _recent_finance_from_db(db, "FIN001", date(2026, 7, 22)) == {}
+
+    db.add(StockFactor(
+        date=date(2026, 6, 10), code="FIN002", finance_as_of=date(2026, 3, 31),
+        roe=9.1, gross_margin=30.0, revenue_yoy=10.0, net_profit_yoy=16.0,
+        debt_to_asset=40.0, source="ohlc_local,adata",
+    ))
+    db.commit()
+    # 非披露密集期保留最长 7 天复用窗口，但第 8 天必须重新补齐。
+    assert _recent_finance_from_db(db, "FIN002", date(2026, 6, 17))["finance_as_of"] == date(2026, 3, 31)
+    assert _recent_finance_from_db(db, "FIN002", date(2026, 6, 18)) == {}
+
+
+def test_factor_enrichment_summary_splits_money_and_finance_missing_reasons(app_module):
+    from app.services.factor_service import _enrichment_summary
+
+    summary = _enrichment_summary({
+        "FULL": {"flags_json": "[]"},
+        "MONEY": {"flags_json": '["money_flow_missing", "money_circuit_open"]'},
+        "FINANCE": {"flags_json": '["finance_missing", "remote_budget_exhausted"]'},
+        "EMPTY": {"flags_json": '["money_flow_missing", "finance_missing", "money_upstream_empty", "finance_upstream_empty"]'},
+        "FINANCE_DATE": {"flags_json": '["finance_date_missing"]'},
+    }, ["FULL", "MONEY", "FINANCE", "EMPTY", "FINANCE_DATE"])
+
+    assert summary["money_flow_complete_count"] == 3
+    assert summary["money_flow_missing_reasons"] == {
+        "circuit_open": 1,
+        "upstream_empty": 1,
+    }
+    assert summary["finance_complete_count"] == 2
+    assert summary["finance_missing_reasons"] == {
+        "budget_exhausted": 1,
+        "upstream_empty": 1,
+        "date_missing": 1,
+    }
+    assert summary["money_flow_source_counts"] == {}
+    assert summary["finance_source_counts"] == {}
+
+
+def test_factor_summary_keeps_per_source_remote_missing_reason(app_module, db):
+    from app.services.factor_service import _enrichment_summary, build_factor_map
+
+    code = "SPLIT001"
+    factors = build_factor_map(
+        db,
+        [code],
+        snapshot={code: {"name": "分项原因", "price": 10.0, "pe": 10.0, "pb": 1.0}},
+        target_date=date(2026, 7, 20),
+        force=True,
+        persist=False,
+        remote_enrichment={code: {
+            "money": {},
+            "finance": {},
+            "remote_skip_reason": "remote_budget_exhausted",
+            "remote_status": {
+                "money": "upstream_empty",
+                "finance": "budget_exhausted",
+            },
+        }},
+    )
+
+    flags = factors[code]["flags_json"]
+    assert "money_upstream_empty" in flags
+    assert "finance_budget_exhausted" in flags
+    summary = _enrichment_summary(factors, [code])
+    assert summary["money_flow_missing_reasons"] == {"upstream_empty": 1}
+    assert summary["finance_missing_reasons"] == {"budget_exhausted": 1}
+
+
+def test_factor_rejects_stale_sina_money_flow(app_module):
+    from app.services.factor_service import _parse_sina_money_flow
+
+    parsed = _parse_sina_money_flow([
+        {"opendate": "2026-07-16", "r0_net": "1200", "r0_ratio": "0.02"},
+    ], target_date=date(2026, 7, 17))
+
+    assert parsed == {}
+
+
+def test_factor_ranking_uses_uniform_local_map_on_partial_remote(app_module):
+    from app.services.factor_service import ranking_factor_map
+
+    local = {
+        "000001": {"composite_score": 51, "flags_json": "[]"},
+        "000002": {"composite_score": 52, "flags_json": "[]"},
+    }
+    enriched = {
+        "000001": {"composite_score": 90, "flags_json": "[]"},
+        "000002": {"composite_score": 40, "flags_json": '["finance_missing"]'},
+    }
+
+    ranking, meta = ranking_factor_map(local, enriched, ["000001", "000002"])
+
+    assert ranking is local
+    assert meta == {
+        "ranking_mode": "local_uniform_fallback",
+        "remote_complete_count": 1,
+        "remote_expected_count": 2,
+    }
+
+
+def test_local_factor_map_strips_but_persistence_preserves_valid_same_day_remote_cache(app_module, db):
+    from app.models.factor import StockFactor
+    from app.services import factor_service
+    from app.services.factor_service import build_factor_map
+
+    code = "CLR001"
+    target = date(2026, 7, 17)
+    db.query(StockFactor).filter(StockFactor.code == code).delete()
+    db.add(StockFactor(
+        date=target, code=code, name="旧远程因子", price=10.0,
+        main_net_inflow=1234.0, main_net_inflow_pct=8.0, roe=15.0,
+        gross_margin=30.0, revenue_yoy=20.0, net_profit_yoy=20.0,
+        debt_to_asset=40.0, source="ohlc_local,sina_moneyflow,adata",
+        money_flow_as_of=target, finance_as_of=date(2026, 3, 31),
+        roe_as_of=date(2025, 12, 31),
+        flags_json="[]", data_quality="full",
+    ))
+    db.commit()
+    snapshot = {code: {
+        "name": "旧远程因子", "price": 10.0, "change_pct": 0.0,
+        "turnover": 1.0, "mkt_cap": 100, "pe": 10, "pb": 1,
+    }}
+
+    local = build_factor_map(
+        db, [code], snapshot=snapshot, target_date=target,
+        force=True, persist=False,
+    )[code]
+    assert local["main_net_inflow"] is None
+    assert local["roe"] is None
+    assert "money_flow_missing" in local["flags_json"]
+    assert "finance_missing" in local["flags_json"]
+
+    cached = factor_service._remote_factor_cache_map(db, [code], target)
+    assert cached[code]["money"]["money_flow_as_of"] == target
+    assert cached[code]["finance"]["finance_as_of"] == date(2026, 3, 31)
+
+    build_factor_map(
+        db, [code], snapshot=snapshot, target_date=target, force=True,
+        remote_enrichment={code: {"money": {}, "finance": {}}},
+    )
+    db.commit()
+    row = db.query(StockFactor).filter_by(date=target, code=code).one()
+    assert row.main_net_inflow == 1234.0
+    assert row.main_net_inflow_pct == 8.0
+    assert row.roe == 15.0
+    assert row.roe_as_of == date(2025, 12, 31)
+    assert row.finance_as_of == date(2026, 3, 31)
+    assert "sina_moneyflow" in row.source
+    assert "finance_cache" in row.source
+    assert "money_flow_missing" not in row.flags_json
+    assert "finance_missing" not in row.flags_json
+
+
+def test_remote_prefetch_budget_marks_remaining_candidates_missing(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    ticks = iter([0.0, 1.0, 20.0, 20.0, 20.0])
+    monkeypatch.setattr(
+        factor_service, "_fetch_money_flow",
+        lambda code, target_date, **kwargs: {
+            "main_net_inflow": 1, "money_flow_as_of": target_date,
+            "money_source": "test",
+        },
+    )
+    monkeypatch.setattr(
+        factor_service, "_fetch_finance_quality",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("budget should stop finance")),
+    )
+
+    result = factor_service.prefetch_remote_factor_data(
+        ["B001", "B002"],
+        target_date=latest_trading_day_on_or_before(date.today()),
+        local_factor_map={"B001": {"flags_json": "[]"}, "B002": {"flags_json": "[]"}},
+        budget_seconds=10,
+        failure_limit=5,
+        workers=1,
+        clock=lambda: next(ticks),
+    )
+
+    assert result["B001"]["money"]
+    assert result["B001"]["remote_skip_reason"] == "remote_budget_exhausted"
+    assert result["B002"]["remote_skip_reason"] == "remote_budget_exhausted"
+    assert not result["B002"].get("money")
+
+
+def test_remote_prefetch_circuits_each_source_independently(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    calls = []
+    monkeypatch.setattr(
+        factor_service, "_fetch_money_flow",
+        lambda code, target_date, **kwargs: calls.append((code, "money")) or {},
+    )
+    monkeypatch.setattr(
+        factor_service, "_fetch_finance_quality",
+        lambda code, **kwargs: calls.append((code, "finance")) or {},
+    )
+
+    result = factor_service.prefetch_remote_factor_data(
+        ["F001", "F002", "F003"],
+        target_date=latest_trading_day_on_or_before(date.today()),
+        local_factor_map={code: {"flags_json": "[]"} for code in ("F001", "F002", "F003")},
+        budget_seconds=100,
+        failure_limit=2,
+        workers=1,
+        clock=lambda: 0.0,
+    )
+
+    assert calls == [
+        ("F001", "money"), ("F001", "finance"),
+        ("F002", "money"), ("F002", "finance"),
+    ]
+    assert "money_circuit_open" in result["F003"]["remote_skip_sources"]
+    assert "finance_circuit_open" in result["F003"]["remote_skip_sources"]
+
+
+def test_remote_prefetch_keeps_money_running_after_finance_circuit(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.trading_dates import latest_trading_day_on_or_before
+
+    calls = []
+    target = latest_trading_day_on_or_before(date.today())
+    monkeypatch.setattr(
+        factor_service, "_fetch_money_flow",
+        lambda code, target_date, **kwargs: calls.append((code, "money")) or {
+            "main_net_inflow": 1.0,
+            "money_flow_as_of": target_date,
+            "money_source": "test",
+        },
+    )
+    monkeypatch.setattr(
+        factor_service, "_fetch_finance_quality",
+        lambda code, **kwargs: calls.append((code, "finance")) or {},
+    )
+    codes = [f"S{i:03d}" for i in range(6)]
+
+    result = factor_service.prefetch_remote_factor_data(
+        codes,
+        target_date=target,
+        local_factor_map={code: {"flags_json": "[]"} for code in codes},
+        budget_seconds=100,
+        failure_limit=2,
+        workers=1,
+        clock=lambda: 0.0,
+    )
+
+    assert [row for row in calls if row[1] == "money"] == [(code, "money") for code in codes]
+    assert [row for row in calls if row[1] == "finance"] == [
+        ("S000", "finance"), ("S001", "finance"),
+    ]
+    assert result["S005"]["money"]["money_flow_as_of"] == target
+    assert "finance_circuit_open" in result["S005"]["remote_skip_sources"]
+
+
+def test_finance_deadline_does_not_start_abstract_after_indicator_uses_budget(app_module, monkeypatch):
+    import sys
+    import types
+
+    from app.services import factor_service
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    from utils import no_proxy_http
+
+    calls = []
+    fake_akshare = types.SimpleNamespace(
+        stock_financial_analysis_indicator=lambda **kwargs: calls.append("indicator") or None,
+        stock_financial_abstract=lambda **kwargs: calls.append("abstract") or None,
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake_akshare)
+    monkeypatch.setattr(no_proxy_http, "no_proxy_call", lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    ticks = iter([0.0, 0.0, 11.0])
+
+    parsed = factor_service._fetch_finance_quality(
+        "000001", timeout_seconds=10, deadline=10,
+        clock=lambda: next(ticks), allow_adata=False,
+    )
+
+    assert parsed == {}
+    assert calls == ["indicator"]
+
+
+def test_remote_prefetch_reuses_exact_historical_db_cache(app_module, db, monkeypatch):
+    from app.models.factor import StockFactor
+    from app.services import factor_service
+
+    code = "HIST01"
+    target = date(2020, 1, 2)
+    db.query(StockFactor).filter(StockFactor.code == code).delete()
+    db.add(StockFactor(
+        date=target, code=code,
+        main_net_inflow=100.0, main_net_inflow_pct=2.0, money_flow_as_of=target,
+        roe=12.0, roe_as_of=date(2019, 12, 31), gross_margin=20.0,
+        finance_as_of=date(2019, 12, 31), source="sina_moneyflow,akshare_indicator",
+    ))
+    db.commit()
+    cached = factor_service._remote_factor_cache_map(db, [code], target)
+    monkeypatch.setattr(factor_service, "_fetch_money_flow", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must reuse cache")))
+    monkeypatch.setattr(factor_service, "_fetch_finance_quality", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must reuse cache")))
+
+    result = factor_service.prefetch_remote_factor_data(
+        [code], target_date=target, local_factor_map={code: {"flags_json": "[]"}},
+        cached_remote=cached, budget_seconds=1,
+    )
+
+    assert result[code]["money"]["money_flow_as_of"] == target
+    assert result[code]["finance"]["finance_as_of"] == date(2019, 12, 31)
+
+
+def test_remote_factor_cache_rejects_db_money_from_another_date(app_module, db):
+    from app.models.factor import StockFactor
+    from app.services.factor_service import _remote_factor_cache_map
+
+    code = "OLDMON"
+    target = date(2026, 7, 16)
+    db.query(StockFactor).filter(StockFactor.code == code).delete()
+    db.add(StockFactor(
+        date=target, code=code, main_net_inflow=100.0, main_net_inflow_pct=2.0,
+        money_flow_as_of=target - timedelta(days=1), source="sina_moneyflow",
+    ))
+    db.commit()
+
+    assert "money" not in _remote_factor_cache_map(db, [code], target).get(code, {})
+
+
+def test_build_factor_map_rejects_implicit_remote_mode(app_module, db):
+    import pytest
+    from app.services.factor_service import build_factor_map
+
+    with pytest.raises(ValueError, match="build_enriched_factor_map"):
+        build_factor_map(db, ["000001"], allow_remote=True)
+
+
+def test_adata_requires_explicit_enable(app_module, monkeypatch):
+    from app.services import factor_service
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import config as legacy_config
+    monkeypatch.setattr(legacy_config, "ADATA_ENABLED", False, raising=False)
+    assert factor_service._adata_enabled() is False
+    monkeypatch.setattr(legacy_config, "ADATA_ENABLED", True, raising=False)
+    assert factor_service._adata_enabled() is True
+
+
+def test_enriched_factor_prefetch_does_not_write_while_external_session_holds_lock(
+    app_module, db, monkeypatch,
+):
+    import pytest
+    from sqlalchemy import event
+    from app.database import engine
+    from app.models.config import SystemConfig
+    from app.services import factor_service
+
+    class StopAfterNetwork(Exception):
+        pass
+
+    lock_row = SystemConfig(
+        key="test.factor.write_lock", value="true", category="test", description="write lock probe",
+    )
+    db.add(lock_row)
+    db.flush()  # 保持 SQLite 外部写锁，模拟主流程已有 flush 未提交。
+    network_started = False
+    writes_before_network = []
+
+    def observe_sql(conn, cursor, statement, parameters, context, executemany):
+        if not network_started and statement.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")):
+            writes_before_network.append(statement)
+
+    def stop_at_network(*args, **kwargs):
+        nonlocal network_started
+        network_started = True
+        raise StopAfterNetwork()
+
+    event.listen(engine, "before_cursor_execute", observe_sql)
+    monkeypatch.setattr(factor_service, "prefetch_remote_factor_data", stop_at_network)
+    try:
+        with pytest.raises(StopAfterNetwork):
+            factor_service.build_enriched_factor_map(
+                ["SAFE001"],
+                snapshot={"SAFE001": {
+                    "name": "隔离测试", "price": 10.0, "change_pct": 0.0,
+                    "turnover": 1.0, "mkt_cap": 100, "pe": 10, "pb": 1,
+                }},
+                target_date=date.today(),
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_sql)
+        db.rollback()
+
+    assert network_started is True
+    assert writes_before_network == []
 
 
 def test_existing_sparse_factor_confidence_is_corrected_on_read(app_module, db):

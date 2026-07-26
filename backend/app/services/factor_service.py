@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date
+import os
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
@@ -22,6 +25,25 @@ from app.utils.trading_dates import latest_trading_day_on_or_before
 
 logger = logging.getLogger(__name__)
 
+try:
+    REMOTE_FACTOR_BUDGET_SECONDS = max(1.0, float(os.getenv("FACTOR_REMOTE_BUDGET_SECONDS", "90")))
+except ValueError:
+    REMOTE_FACTOR_BUDGET_SECONDS = 90.0
+try:
+    REMOTE_FACTOR_FAILURE_LIMIT = max(1, int(os.getenv("FACTOR_REMOTE_FAILURE_LIMIT", "5")))
+except ValueError:
+    REMOTE_FACTOR_FAILURE_LIMIT = 5
+FINANCE_CACHE_REUSE_DAYS = 7
+try:
+    REMOTE_FACTOR_WORKERS = max(1, min(12, int(os.getenv("FACTOR_REMOTE_WORKERS", "8"))))
+except ValueError:
+    REMOTE_FACTOR_WORKERS = 8
+
+
+def _finance_cache_reuse_days(target_date: date) -> int:
+    """财务指标按报告期披露，最多复用七天且始终标为缓存来源。"""
+    return FINANCE_CACHE_REUSE_DAYS
+
 
 def build_factor_map(
     db: Session,
@@ -31,13 +53,18 @@ def build_factor_map(
     target_date: Optional[date] = None,
     allow_remote: bool = False,
     force: bool = False,
+    remote_enrichment: Optional[Dict[str, dict]] = None,
+    persist: bool = True,
 ) -> Dict[str, dict]:
     """为一组股票构建/读取结构化因子。
 
-    allow_remote=False 时只使用本地 DB + 当前 snapshot，适合 pipeline 大批量候选；
-    allow_remote=True 时允许尝试 AData/AkShare 补个股资金流、财务和历史 K 线，
-    适合持仓/实盘/个股分析这类少量标的。
+    allow_remote=False 时只使用本地 DB + 当前 snapshot。
+    远程补源必须显式使用 ``build_enriched_factor_map``，确保网络请求不持有
+    SQLite 写事务。
     """
+    if allow_remote:
+        raise ValueError("allow_remote=True 已停用，请显式调用 build_enriched_factor_map")
+
     target_date = target_date or local_today()
     snapshot = snapshot or {}
 
@@ -51,22 +78,463 @@ def build_factor_map(
         unique_codes.append(c)
 
     result: Dict[str, dict] = {}
-    for code in unique_codes:
+    for index, code in enumerate(unique_codes, 1):
         try:
             factor = _get_or_build_factor(
                 db, code,
                 snapshot=snapshot,
                 target_date=target_date,
-                allow_remote=allow_remote,
+                remote_enrichment=(remote_enrichment or {}).get(code),
                 force=force,
+                persist=persist,
             )
             if factor:
                 result[code] = factor
         except Exception as e:
             logger.debug(f"[factor] {code} 构建失败: {type(e).__name__} {e}")
-    if result:
+    if result and persist:
         db.flush()
     return result
+
+
+def build_enriched_factor_map(
+    codes: Iterable[str],
+    *,
+    snapshot: Optional[dict] = None,
+    target_date: Optional[date] = None,
+    force: bool = False,
+) -> tuple[Dict[str, dict], Dict[str, dict], dict]:
+    """纯本地计算、远程预取、短事务合并的安全因子构建入口。
+
+    远程行情/财务请求可能逐只等待数分钟。这里使用专用 Session，本地阶段不写库，
+    读取缓存后也会结束事务；只有远程结束后才用一次短事务写入最终因子。返回
+    ``(local_map, enriched_map, enrichment_summary)``；前者仅用于保证候选排序
+    的同质性，后者继续用于展示、诊断和 AI 上下文。
+    """
+    from app.database import SessionLocal
+
+    target_date = target_date or local_today()
+    unique_codes = _unique_codes(codes)
+    if not unique_codes:
+        return {}, {}, _enrichment_summary({}, [])
+
+    factor_db = SessionLocal()
+    try:
+        local_map = build_factor_map(
+            factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
+            allow_remote=False, force=True, persist=False,
+        )
+        cached_remote = _remote_factor_cache_map(factor_db, unique_codes, target_date)
+        # 本地阶段不 add/mutate/flush；结束只读事务后才允许远程网络请求。
+        factor_db.rollback()
+
+        remote_enrichment = prefetch_remote_factor_data(
+            unique_codes,
+            target_date=target_date,
+            local_factor_map=local_map,
+            cached_remote=cached_remote,
+        )
+        enriched_map = build_factor_map(
+            factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
+            allow_remote=False, force=True, remote_enrichment=remote_enrichment, persist=True,
+        )
+        # 第二段只把已经取得的普通 dict 合并回因子表，保持事务很短。
+        factor_db.commit()
+        return local_map, enriched_map, _enrichment_summary(enriched_map, unique_codes)
+    except Exception:
+        factor_db.rollback()
+        raise
+    finally:
+        factor_db.close()
+
+
+def prefetch_remote_factor_data(
+    codes: Iterable[str],
+    *,
+    target_date: date,
+    local_factor_map: Optional[Dict[str, dict]] = None,
+    cached_remote: Optional[Dict[str, dict]] = None,
+    budget_seconds: Optional[float] = None,
+    failure_limit: Optional[int] = None,
+    workers: Optional[int] = None,
+    clock=time.monotonic,
+) -> Dict[str, dict]:
+    """批量路径使用新浪的小报表接口，避免 AkShare 大响应和全局代理锁。"""
+    resolved_workers = REMOTE_FACTOR_WORKERS if workers is None else max(1, int(workers))
+    if resolved_workers == 1:
+        return _prefetch_remote_factor_data_serial(
+            codes,
+            target_date=target_date,
+            local_factor_map=local_factor_map,
+            cached_remote=cached_remote,
+            budget_seconds=budget_seconds,
+            failure_limit=failure_limit,
+            clock=clock,
+        )
+    return _prefetch_remote_factor_data_concurrent(
+        codes,
+        target_date=target_date,
+        local_factor_map=local_factor_map,
+        cached_remote=cached_remote,
+        budget_seconds=budget_seconds,
+        failure_limit=failure_limit,
+        workers=resolved_workers,
+        clock=clock,
+    )
+
+
+def _prefetch_remote_factor_data_serial(
+    codes: Iterable[str],
+    *,
+    target_date: date,
+    local_factor_map: Optional[Dict[str, dict]] = None,
+    cached_remote: Optional[Dict[str, dict]] = None,
+    budget_seconds: Optional[float] = None,
+    failure_limit: Optional[int] = None,
+    clock=time.monotonic,
+) -> Dict[str, dict]:
+    """纯网络因子预取，带整批 deadline 和按来源熔断。
+
+    批量路径只补资金流和财务。技术指标严格来自本地 ``StockKline`` / 快照，
+    不在这里调用历史行情的多源降级链路，以保证整批 deadline 可以被真正约束。
+    """
+    local_factor_map = local_factor_map or {}
+    cached_remote = cached_remote or {}
+    budget = max(0.0, float(
+        REMOTE_FACTOR_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    ))
+    failure_limit = max(1, int(
+        REMOTE_FACTOR_FAILURE_LIMIT if failure_limit is None else failure_limit
+    ))
+    deadline = clock() + budget
+    budget_exhausted = False
+    source_state = {
+        "money": {"failures": 0, "circuit_open": False, "attempt_count": 0},
+        "finance": {"failures": 0, "circuit_open": False, "attempt_count": 0},
+    }
+    network_codes: set[str] = set()
+    latest_market_date = latest_trading_day_on_or_before(local_today())
+    allow_current_remote = target_date >= latest_market_date
+    result: Dict[str, dict] = {}
+    unique_codes = _unique_codes(codes)
+
+    for index, code in enumerate(unique_codes, 1):
+        local_factor = local_factor_map.get(code) or {}
+        flags = _factor_flags(local_factor)
+        payload = {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in (cached_remote.get(code) or {}).items()
+        }
+
+        def fetch(key: str, fn) -> None:
+            nonlocal budget_exhausted
+            status = payload.setdefault("remote_status", {})
+            if payload.get(key):
+                status.setdefault(key, "cache")
+                return
+            state = source_state[key]
+            if state["circuit_open"]:
+                payload.setdefault("remote_skip_sources", []).append(f"{key}_circuit_open")
+                status[key] = "circuit_open"
+                return
+            remaining = deadline - clock()
+            if remaining <= 0:
+                budget_exhausted = True
+                status[key] = "budget_exhausted"
+                return
+            state["attempt_count"] += 1
+            network_codes.add(code)
+            try:
+                value = fn(remaining) or {}
+            except Exception as e:
+                logger.debug("[factor] %s %s 远程补源异常: %s %s", code, key, type(e).__name__, e)
+                value = {}
+            payload[key] = value
+            if value:
+                status[key] = "fetched"
+                state["failures"] = 0
+            else:
+                status[key] = "upstream_empty"
+                state["failures"] += 1
+                if state["failures"] >= failure_limit:
+                    state["circuit_open"] = True
+        if allow_current_remote:
+            fetch("money", lambda remaining: _fetch_money_flow(
+                code, target_date=target_date,
+                timeout_seconds=min(8.0, remaining),
+            ))
+            fetch("finance", lambda remaining: _fetch_finance_quality(
+                code, deadline=deadline, clock=clock,
+                timeout_seconds=min(10.0, remaining),
+                allow_adata=False,
+            ))
+        if budget_exhausted:
+            payload["remote_skip_reason"] = "remote_budget_exhausted"
+        result[code] = payload
+        if len(unique_codes) >= 20 and (index % 10 == 0 or index == len(unique_codes)):
+            logger.info("[factor] 远程因子预取进度 %s/%s", index, len(unique_codes))
+
+    money_state = source_state["money"]
+    finance_state = source_state["finance"]
+    logger.info(
+        "[factor] 远程因子预取完成: 网络股票 %s/%s，资金流请求 %s，财务请求 %s",
+        len(network_codes), len(unique_codes),
+        money_state["attempt_count"], finance_state["attempt_count"],
+    )
+    if budget_exhausted or money_state["circuit_open"] or finance_state["circuit_open"]:
+        logger.warning(
+            "[factor] 远程补源受限: deadline=%s，资金流熔断=%s(%s)，财务熔断=%s(%s)，"
+            "网络股票 %s/%s，资金流请求 %s，财务请求 %s",
+            budget_exhausted,
+            money_state["circuit_open"], money_state["failures"],
+            finance_state["circuit_open"], finance_state["failures"],
+            len(network_codes), len(unique_codes),
+            money_state["attempt_count"], finance_state["attempt_count"],
+        )
+    return result
+
+
+def _prefetch_remote_factor_data_concurrent(
+    codes: Iterable[str],
+    *,
+    target_date: date,
+    local_factor_map: Optional[Dict[str, dict]] = None,
+    cached_remote: Optional[Dict[str, dict]] = None,
+    budget_seconds: Optional[float] = None,
+    failure_limit: Optional[int] = None,
+    workers: int = REMOTE_FACTOR_WORKERS,
+    clock=time.monotonic,
+) -> Dict[str, dict]:
+    """用有限线程并发补新浪资金流和轻量财报，整批仍受同一 deadline 约束。"""
+    cached_remote = cached_remote or {}
+    budget = max(0.0, float(
+        REMOTE_FACTOR_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    ))
+    deadline = clock() + budget
+    wall_deadline = time.monotonic() + budget
+    unique_codes = _unique_codes(codes)
+    latest_market_date = latest_trading_day_on_or_before(local_today())
+    allow_current_remote = target_date >= latest_market_date
+    result: Dict[str, dict] = {
+        code: {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in (cached_remote.get(code) or {}).items()
+        }
+        for code in unique_codes
+    }
+    if not allow_current_remote:
+        return result
+
+    source_state = {
+        "money": {"attempt_count": 0},
+        "finance": {"attempt_count": 0},
+    }
+    network_codes: set[str] = set()
+    queue = list(unique_codes)
+    pending = {}
+    budget_exhausted = False
+
+    def set_result(code: str, key: str, value: dict) -> None:
+        payload = result[code]
+        status = payload.setdefault("remote_status", {})
+        state = source_state[key]
+        payload[key] = value
+        if value:
+            status[key] = "fetched"
+            return
+        status[key] = "upstream_empty"
+
+    def mark_skipped(code: str, key: str, reason: str) -> None:
+        payload = result[code]
+        if payload.get(key):
+            payload.setdefault("remote_status", {}).setdefault(key, "cache")
+            return
+        status = payload.setdefault("remote_status", {})
+        if reason == "budget_exhausted":
+            payload["remote_skip_reason"] = "remote_budget_exhausted"
+        else:
+            payload.setdefault("remote_skip_sources", []).append(f"{key}_{reason}")
+        status[key] = reason
+
+    def schedule(executor: ThreadPoolExecutor) -> None:
+        nonlocal budget_exhausted
+        while queue and len(pending) < workers:
+            code = queue.pop(0)
+            payload = result[code]
+            wanted = []
+            for key in ("money", "finance"):
+                if payload.get(key):
+                    payload.setdefault("remote_status", {}).setdefault(key, "cache")
+                else:
+                    wanted.append(key)
+            if not wanted:
+                continue
+            remaining = deadline - clock()
+            if remaining <= 0:
+                budget_exhausted = True
+                for key in wanted:
+                    mark_skipped(code, key, "budget_exhausted")
+                continue
+            for key in wanted:
+                source_state[key]["attempt_count"] += 1
+            network_codes.add(code)
+            future = executor.submit(
+                _fetch_sina_remote_pair,
+                code,
+                target_date=target_date,
+                wanted=tuple(wanted),
+                deadline=wall_deadline,
+            )
+            pending[future] = (code, tuple(wanted))
+
+    def consume(done) -> None:
+        for future in done:
+            code, wanted = pending.pop(future)
+            try:
+                values = future.result()
+            except Exception as exc:
+                logger.debug("[factor] %s 新浪远程补源异常: %s %s", code, type(exc).__name__, exc)
+                values = {}
+            unsupported = set(values.get("unsupported_sources") or [])
+            for key in wanted:
+                if key in unsupported:
+                    mark_skipped(code, key, "unsupported_market")
+                else:
+                    set_result(code, key, values.get(key) or {})
+
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="factor-sina")
+    try:
+        while queue or pending:
+            schedule(executor)
+            if not pending:
+                break
+            remaining = deadline - clock()
+            if remaining <= 0:
+                budget_exhausted = True
+                break
+            done, _ = wait(
+                pending,
+                timeout=max(0.0, remaining),
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                budget_exhausted = True
+                break
+            consume(done)
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    for code in queue:
+        for key in ("money", "finance"):
+            if not result[code].get(key):
+                mark_skipped(code, key, "budget_exhausted")
+    if budget_exhausted:
+        for code, payload in result.items():
+            for key in ("money", "finance"):
+                if not payload.get(key) and key not in (payload.get("remote_status") or {}):
+                    mark_skipped(code, key, "budget_exhausted")
+
+    money_state = source_state["money"]
+    finance_state = source_state["finance"]
+    logger.info(
+        "[factor] 新浪远程因子预取完成: 网络股票 %s/%s，资金流请求 %s，财务请求 %s，workers=%s",
+        len(network_codes), len(unique_codes), money_state["attempt_count"],
+        finance_state["attempt_count"], workers,
+    )
+    if budget_exhausted:
+        logger.warning(
+            "[factor] 新浪远程补源受限: deadline=%s，资金流请求=%s，财务请求=%s",
+            budget_exhausted, money_state["attempt_count"], finance_state["attempt_count"],
+        )
+    return result
+
+
+def ranking_factor_map(
+    local_factor_map: Dict[str, dict],
+    enriched_factor_map: Dict[str, dict],
+    candidate_codes: Iterable[str],
+) -> tuple[Dict[str, dict], dict]:
+    """只要远程资金流/财务未全覆盖，排序就整批回退本地因子。"""
+    codes = _unique_codes(candidate_codes)
+    complete = sum(
+        1 for code in codes
+        if enriched_factor_map.get(code)
+        and not (_factor_flags(enriched_factor_map[code]) & {
+            "history_short", "technical_close_only", "technical_close_tail", "technical_stale",
+            "money_flow_missing", "finance_missing", "finance_date_missing",
+        })
+    )
+    full_coverage = bool(codes) and complete == len(codes)
+    meta = {
+        "ranking_mode": "remote_enriched" if full_coverage else "local_uniform_fallback",
+        "remote_complete_count": complete,
+        "remote_expected_count": len(codes),
+    }
+    return (enriched_factor_map if full_coverage else local_factor_map), meta
+
+
+def _unique_codes(codes: Iterable[str]) -> List[str]:
+    unique_codes = []
+    seen = set()
+    for code in codes or []:
+        c = str(code or "").strip()
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        unique_codes.append(c)
+    return unique_codes
+
+
+def _enrichment_summary(factor_map: Dict[str, dict], codes: Iterable[str]) -> dict:
+    unique_codes = _unique_codes(codes)
+    _, meta = ranking_factor_map(factor_map, factor_map, unique_codes)
+    for field, missing_flags, source in (
+        ("money_flow", {"money_flow_missing"}, "money"),
+        ("finance", {"finance_missing", "finance_date_missing"}, "finance"),
+    ):
+        reasons: dict[str, int] = {}
+        missing = 0
+        for code in unique_codes:
+            flags = _factor_flags(factor_map.get(code) or {})
+            if not (missing_flags & flags):
+                continue
+            missing += 1
+            if field == "finance" and "finance_date_missing" in flags:
+                reason = "date_missing"
+            elif f"{source}_budget_exhausted" in flags:
+                reason = "budget_exhausted"
+            elif f"{source}_circuit_open" in flags:
+                reason = "circuit_open"
+            elif f"{source}_upstream_empty" in flags:
+                reason = "upstream_empty"
+            elif f"{source}_unsupported_market" in flags:
+                reason = "unsupported_market"
+            elif "remote_budget_exhausted" in flags:
+                reason = "budget_exhausted"
+            else:
+                reason = "unavailable"
+            reasons[reason] = reasons.get(reason, 0) + 1
+        meta[f"{field}_complete_count"] = len(unique_codes) - missing
+        meta[f"{field}_missing_count"] = missing
+        meta[f"{field}_missing_reasons"] = reasons
+        source_counts: dict[str, int] = {}
+        for code in unique_codes:
+            factor = factor_map.get(code) or {}
+            if _factor_flags(factor) & missing_flags:
+                continue
+            parts = [item.strip() for item in str(factor.get("source") or "").split(",")]
+            prefixes = (
+                ("sina_moneyflow", "money_cache")
+                if field == "money_flow"
+                else ("sina_finance_summary", "finance_cache", "akshare", "adata")
+            )
+            source_value = next((item for item in parts if item.startswith(prefixes)), "")
+            if source_value:
+                source_counts[source_value] = source_counts.get(source_value, 0) + 1
+        meta[f"{field}_source_counts"] = source_counts
+    return meta
 
 
 def factor_brief(factor: Optional[dict]) -> str:
@@ -90,6 +558,8 @@ def factor_brief(factor: Optional[dict]) -> str:
         bits.append(f"资{factor['money_flow_score']:.0f}")
     if "finance_missing" in flags:
         bits.append("质缺")
+    elif "finance_date_missing" in flags:
+        bits.append("质期缺")
     elif factor.get("quality_score") is not None:
         bits.append(f"质{factor['quality_score']:.0f}")
     if factor.get("composite_score") is not None:
@@ -120,8 +590,9 @@ def _get_or_build_factor(
     *,
     snapshot: dict,
     target_date: date,
-    allow_remote: bool,
+    remote_enrichment: Optional[dict],
     force: bool,
+    persist: bool,
 ) -> Optional[dict]:
     existing = (
         db.query(StockFactor)
@@ -129,7 +600,12 @@ def _get_or_build_factor(
           .first()
     )
     snap = snapshot.get(code, {}) if snapshot else {}
-    should_enrich_sparse = allow_remote and existing and existing.data_quality != "full"
+    existing_flags = _factor_flags(_row_to_dict(existing)) if existing else set()
+    should_enrich_sparse = bool(
+        remote_enrichment is not None
+        and existing
+        and existing_flags & {"money_flow_missing", "finance_missing"}
+    )
     local_history_stale = bool(
         existing
         and "ohlc_local" in str(existing.source or "")
@@ -148,15 +624,16 @@ def _get_or_build_factor(
 
     base = _base_from_snapshot_or_db(db, code, snap, target_date)
     if not base:
-        return _row_to_dict(existing) if existing else None
+        # 纯本地排序映射绝不能回传同日旧远程字段。
+        return _row_to_dict(existing) if existing and persist else None
 
     history, history_source = _history_from_db(db, code, target_date=target_date, limit=90)
     history_needs_refresh = (
         len(history) < 35
         or history_source in {"ohlc_local_stale", "ohlc_local_close_tail"}
     )
-    if history_needs_refresh and allow_remote:
-        remote_hist = _history_from_legacy(code, days=120)
+    if history_needs_refresh and remote_enrichment is not None:
+        remote_hist = remote_enrichment.get("history") or []
         remote_latest = _history_latest_date(remote_hist)
         local_latest = _history_latest_date(history)
         if (
@@ -168,10 +645,11 @@ def _get_or_build_factor(
             history_source = "ohlc_remote" if remote_latest >= target_date else "ohlc_remote_stale"
 
     technical = _compute_technical(history, source=history_source)
-    latest_market_date = latest_trading_day_on_or_before(local_today())
-    allow_current_remote = allow_remote and target_date >= latest_market_date
-    money = _fetch_money_flow(code) if allow_current_remote else {}
-    finance = _fetch_finance_quality(code) if allow_current_remote else {}
+    # 本次临时失败时保留目标日已验证缓存；过期资金流不会进入 cached_remote。
+    remote = remote_enrichment or {}
+    cached_remote = _remote_from_factor_row(existing, target_date) if existing and persist else {}
+    money = remote.get("money") or cached_remote.get("money") or {}
+    finance = remote.get("finance") or cached_remote.get("finance") or {}
 
     flags = []
     if len(history) < 35:
@@ -186,6 +664,27 @@ def _get_or_build_factor(
         flags.append("money_flow_missing")
     if not finance:
         flags.append("finance_missing")
+    elif not finance.get("finance_as_of"):
+        flags.append("finance_date_missing")
+    if remote.get("remote_skip_reason") and (not money or not finance):
+        flags.append(str(remote["remote_skip_reason"]))
+    remote_status = remote.get("remote_status") if isinstance(remote.get("remote_status"), dict) else {}
+    for source, present in (("money", bool(money)), ("finance", bool(finance))):
+        if present:
+            continue
+        status = remote_status.get(source)
+        if status == "upstream_empty":
+            flags.append(f"{source}_upstream_empty")
+        elif status == "budget_exhausted":
+            flags.append(f"{source}_budget_exhausted")
+        elif status == "circuit_open":
+            flags.append(f"{source}_circuit_open")
+        elif status == "unsupported_market":
+            flags.append(f"{source}_unsupported_market")
+    flags.extend(
+        str(value) for value in (remote.get("remote_skip_sources") or [])
+        if str(value).strip()
+    )
     if base.get("pe") in (None, 0) or base.get("pb") in (None, 0):
         flags.append("valuation_partial")
 
@@ -193,8 +692,15 @@ def _get_or_build_factor(
     payload = {
         **base,
         **technical,
-        **money,
-        **finance,
+        # 远程失败时显式置空，避免 ORM 旧列残留后与 flags/source 不一致。
+        "main_net_inflow": money.get("main_net_inflow"),
+        "main_net_inflow_pct": money.get("main_net_inflow_pct"),
+        "roe": finance.get("roe"),
+        "roe_as_of": finance.get("roe_as_of"),
+        "gross_margin": finance.get("gross_margin"),
+        "revenue_yoy": finance.get("revenue_yoy"),
+        "net_profit_yoy": finance.get("net_profit_yoy"),
+        "debt_to_asset": finance.get("debt_to_asset"),
         **scores,
         "technical_as_of": _history_latest_date(history),
         "money_flow_as_of": money.get("money_flow_as_of"),
@@ -204,12 +710,13 @@ def _get_or_build_factor(
         "flags_json": json.dumps(flags, ensure_ascii=False),
     }
 
-    row = existing or StockFactor(date=target_date, code=code)
-    for key, val in payload.items():
-        if hasattr(row, key):
-            setattr(row, key, val)
-    if existing is None:
-        db.add(row)
+    if persist:
+        row = existing or StockFactor(date=target_date, code=code)
+        for key, val in payload.items():
+            if hasattr(row, key):
+                setattr(row, key, val)
+        if existing is None:
+            db.add(row)
     return {**payload, "date": str(target_date), "code": code}
 
 
@@ -361,16 +868,6 @@ def _history_latest_date(history: List[dict]) -> Optional[date]:
     return latest
 
 
-def _history_from_legacy(code: str, days: int = 120) -> List[dict]:
-    try:
-        init_legacy_path()
-        from collectors.stock_universe import StockUniverse
-        return StockUniverse().get_price_history(code, days=days, use_cache=True) or []
-    except Exception as e:
-        logger.debug(f"[factor] {code} 历史K线补源失败: {type(e).__name__} {e}")
-        return []
-
-
 def _compute_technical(history: List[dict], source: str = "history") -> dict:
     closes = [_f(x.get("close")) for x in history if _f(x.get("close")) > 0]
     highs = [_f(x.get("high")) for x in history if _f(x.get("close")) > 0]
@@ -404,36 +901,190 @@ def _compute_technical(history: List[dict], source: str = "history") -> dict:
     }
 
 
-def _fetch_money_flow(code: str) -> dict:
-    # AData 是显式 opt-in 增强源；默认用 AkShare，避免“装没装都静默尝试”造成启用状态混乱。
-    if _adata_enabled():
-        try:
-            import adata  # type: ignore
-            df = adata.stock.market.get_capital_flow(stock_code=code)
-            parsed = _parse_money_flow_df(df)
-            if parsed:
-                parsed["money_source"] = "adata"
-                return parsed
-        except Exception as e:
-            logger.debug(f"[factor] {code} AData资金流失败，回退AkShare: {type(e).__name__} {e}")
-
+def _fetch_money_flow(
+    code: str, *, target_date: date, timeout_seconds: float = 8.0,
+) -> dict:
+    """新浪资金流不依赖当前不稳定的东财 push2 链路。"""
+    if timeout_seconds <= 0:
+        return {}
     try:
         init_legacy_path()
-        import akshare as ak
-        from utils.no_proxy_http import no_proxy_call
-        market = "sh" if code.startswith(("6", "9")) else "sz"
-        df = no_proxy_call(ak.stock_individual_fund_flow, stock=code, market=market)
-        parsed = _parse_money_flow_df(df)
+        from utils.no_proxy_http import no_proxy_session
+        market_code = _sina_market_code(code)
+        response = no_proxy_session().get(
+            "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            "MoneyFlow.ssl_qsfx_zjlrqs",
+            params={
+                "page": 1, "num": 5, "sort": "opendate", "asc": 0,
+                "daima": market_code,
+            },
+            headers={"Referer": "https://finance.sina.com.cn/"},
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+        parsed = _parse_sina_money_flow(response.json(), target_date=target_date)
         if parsed:
-            parsed["money_source"] = "akshare"
+            parsed["money_source"] = "sina_moneyflow"
             return parsed
     except Exception as e:
         logger.debug(f"[factor] {code} 资金流失败: {type(e).__name__} {e}")
     return {}
 
 
-def _fetch_finance_quality(code: str) -> dict:
-    if _adata_enabled():
+def _fetch_sina_remote_pair(
+    code: str,
+    *,
+    target_date: date,
+    wanted: tuple[str, ...],
+    deadline: float,
+) -> dict:
+    """同一候选的两类新浪轻量补源；每次请求都在共享 deadline 内。"""
+    result: dict = {}
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    if "money" in wanted:
+        timeout = min(8.0, remaining())
+        if timeout > 0:
+            result["money"] = _fetch_money_flow(
+                code, target_date=target_date, timeout_seconds=timeout,
+            )
+    if "finance" in wanted:
+        if _sina_market_code(code).startswith("bj"):
+            result.setdefault("unsupported_sources", []).append("finance")
+        else:
+            timeout = min(5.0, remaining())
+            if timeout > 0:
+                result["finance"] = _fetch_sina_finance_quality(
+                    code, target_date=target_date, timeout_seconds=timeout,
+                )
+    return result
+
+
+def _fetch_sina_finance_quality(
+    code: str, *, target_date: date, timeout_seconds: float = 5.0,
+) -> dict:
+    """读取新浪最近五期财报，避免 AkShare 的千期大响应和代理全局锁。"""
+    if timeout_seconds <= 0:
+        return {}
+    try:
+        init_legacy_path()
+        from utils.no_proxy_http import no_proxy_session
+
+        market_code = _sina_market_code(code)
+        response = no_proxy_session().get(
+            "https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022",
+            params={
+                "paperCode": market_code,
+                "source": "gjzb",
+                "type": "0",
+                "page": "1",
+                "num": "5",
+            },
+            headers={"Referer": "https://vip.stock.finance.sina.com.cn/"},
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+        parsed = _parse_sina_finance_summary(response.json(), target_date=target_date)
+        if parsed:
+            parsed["finance_source"] = "sina_finance_summary"
+            return parsed
+    except Exception as exc:
+        logger.debug("[factor] %s 新浪轻量财报失败: %s %s", code, type(exc).__name__, exc)
+    return {}
+
+
+def _sina_market_code(code: str) -> str:
+    normalized = str(code or "").strip()
+    if normalized.startswith(("4", "8", "92")):
+        return f"bj{normalized}"
+    if normalized.startswith(("6", "9")):
+        return f"sh{normalized}"
+    return f"sz{normalized}"
+
+
+def _parse_sina_finance_summary(payload: Any, *, target_date: date) -> dict:
+    """报告期和实际披露日都不得晚于目标日，避免回测前视偏差。"""
+    try:
+        report_list = payload["result"]["data"]["report_list"]
+    except (KeyError, TypeError):
+        return {}
+    if not isinstance(report_list, dict):
+        return {}
+
+    reports = []
+    for raw_date, report in report_list.items():
+        report_date = _parse_date(raw_date)
+        rows = report.get("data") if isinstance(report, dict) else None
+        publish_date = _parse_date(report.get("publish_date")) if isinstance(report, dict) else None
+        # 缺发布日无法确认历史时点，宁可缺失也不能把后知数据带入回测。
+        if (
+            not report_date or report_date > target_date
+            or not publish_date or publish_date > target_date
+            or not isinstance(rows, list)
+        ):
+            continue
+        values = {
+            str(row.get("item_field") or "").strip(): row
+            for row in rows if isinstance(row, dict)
+        }
+        reports.append((report_date, values))
+    if not reports:
+        return {}
+
+    latest_date, latest = max(reports, key=lambda item: item[0])
+    annual = [item for item in reports if item[0].month == 12 and item[0].day == 31]
+    annual_date, annual_values = max(annual, key=lambda item: item[0]) if annual else (None, {})
+
+    def value(rows: dict, field: str) -> Optional[float]:
+        row = rows.get(field) or {}
+        return _optional_float(row.get("item_value"))
+
+    def yoy(rows: dict, field: str) -> Optional[float]:
+        row = rows.get(field) or {}
+        raw = _optional_float(row.get("item_tongbi"))
+        return _round(raw * 100 if raw is not None else None)
+
+    parsed = {
+        "roe": _round(value(annual_values, "ROEWEIGHTED")) if annual_date else None,
+        "roe_as_of": annual_date,
+        "gross_margin": _round(value(latest, "SGPMARGIN")),
+        "revenue_yoy": yoy(latest, "BIZTOTINCO"),
+        "net_profit_yoy": yoy(latest, "PARENETP"),
+        "debt_to_asset": _round(value(latest, "ASSLIABRT")),
+        "finance_as_of": latest_date,
+    }
+    if not any(parsed.get(key) is not None for key in (
+        "roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset",
+    )):
+        return {}
+    return parsed
+
+
+def _fetch_finance_quality(
+    code: str,
+    *,
+    timeout_seconds: float = 10.0,
+    deadline: Optional[float] = None,
+    clock=time.monotonic,
+    allow_adata: bool = False,
+) -> dict:
+    """获取财务质量，批量路径的每次降级请求都不越过 deadline。
+
+    AData 的内部请求没有可传递的硬超时，因此只允许未来明确的单股、无 deadline
+    调用主动开启；当前候选批量补源固定走可限时的 AkShare 路径。
+    """
+    started_at = clock()
+
+    def remaining_timeout() -> float:
+        now = clock()
+        elapsed_budget = timeout_seconds - (now - started_at)
+        if deadline is not None:
+            elapsed_budget = min(elapsed_budget, deadline - now)
+        return max(0.0, elapsed_budget)
+
+    if allow_adata and deadline is None and _adata_enabled():
         try:
             import adata  # type: ignore
             df = adata.stock.finance.get_core_index(stock_code=code)
@@ -445,16 +1096,41 @@ def _fetch_finance_quality(code: str) -> dict:
             logger.debug(f"[factor] {code} AData财务质量失败，回退AkShare: {type(e).__name__} {e}")
 
     try:
+        remaining = remaining_timeout()
+        if remaining <= 0:
+            return {}
         init_legacy_path()
         import akshare as ak
         from utils.no_proxy_http import no_proxy_call
-        df = no_proxy_call(ak.stock_financial_analysis_indicator, symbol=code)
+        df = no_proxy_call(
+            ak.stock_financial_analysis_indicator, symbol=code,
+            timeout=remaining, retries=0,
+        )
         parsed = _parse_finance_df(df)
         if parsed:
-            parsed["finance_source"] = "akshare"
+            parsed["finance_source"] = "akshare_indicator"
             return parsed
     except Exception as e:
-        logger.debug(f"[factor] {code} 财务质量失败: {type(e).__name__} {e}")
+        logger.debug(f"[factor] {code} AkShare财务指标失败，继续尝试摘要: {type(e).__name__} {e}")
+
+    try:
+        # 指标接口失败后重新计算余量；budget 用尽时绝不开始摘要降级请求。
+        remaining = remaining_timeout()
+        if remaining <= 0:
+            return {}
+        init_legacy_path()
+        import akshare as ak
+        from utils.no_proxy_http import no_proxy_call
+        df = no_proxy_call(
+            ak.stock_financial_abstract, symbol=code,
+            timeout=remaining, retries=0,
+        )
+        parsed = _parse_financial_abstract_df(df)
+        if parsed:
+            parsed["finance_source"] = "akshare_abstract"
+            return parsed
+    except Exception as e:
+        logger.debug(f"[factor] {code} AkShare财务摘要失败: {type(e).__name__} {e}")
     return {}
 
 
@@ -467,40 +1143,180 @@ def _adata_enabled() -> bool:
         return False
 
 
-def _parse_money_flow_df(df: Any) -> dict:
-    if df is None or getattr(df, "empty", True):
+def _recent_finance_from_db(db: Session, code: str, target_date: date) -> dict:
+    """复用近期且带报告期的财务缓存；资金流仍由目标日单独校验。"""
+    row = (
+        db.query(StockFactor)
+          .filter(
+              StockFactor.code == code,
+              StockFactor.date < target_date,
+              StockFactor.date >= target_date - timedelta(days=_finance_cache_reuse_days(target_date)),
+              StockFactor.finance_as_of.isnot(None),
+          )
+          .order_by(StockFactor.date.desc())
+          .first()
+    )
+    return _finance_from_factor_row(row, target_date) if row else {}
+
+
+def _remote_factor_cache_map(
+    db: Session, codes: Iterable[str], target_date: date,
+) -> Dict[str, dict]:
+    """读取目标日有效远程因子；资金流必须精确匹配目标交易日。"""
+    unique_codes = _unique_codes(codes)
+    rows = (
+        db.query(StockFactor)
+          .filter(StockFactor.date == target_date, StockFactor.code.in_(unique_codes))
+          .all()
+    ) if unique_codes else []
+    by_code = {row.code: row for row in rows}
+    result: Dict[str, dict] = {}
+    for code in unique_codes:
+        row = by_code.get(code)
+        payload = _remote_from_factor_row(row, target_date) if row else {}
+        finance = payload.get("finance") or {}
+        if not finance:
+            finance = _recent_finance_from_db(db, code, target_date)
+        if finance:
+            payload["finance"] = finance
+        if payload:
+            result[code] = payload
+    return result
+
+
+def _remote_from_factor_row(row: StockFactor, target_date: date) -> dict:
+    payload: dict = {}
+    if row.money_flow_as_of == target_date and (
+        row.main_net_inflow is not None or row.main_net_inflow_pct is not None
+    ):
+        payload["money"] = {
+            "main_net_inflow": row.main_net_inflow,
+            "main_net_inflow_pct": row.main_net_inflow_pct,
+            "money_flow_as_of": row.money_flow_as_of,
+            "money_source": _source_part(row.source, ("sina_moneyflow",)) or "money_cache",
+        }
+    finance = _finance_from_factor_row(row, target_date)
+    if finance:
+        payload["finance"] = finance
+    return payload
+
+
+def _finance_from_factor_row(row: StockFactor, target_date: date) -> dict:
+    if (
+        not row.finance_as_of
+        or row.finance_as_of > target_date
+        or "finance_date_missing" in _factor_flags(_row_to_dict(row))
+    ):
         return {}
-    row = _latest_row(df, ["日期", "date", "trade_date", "交易日期"])
-    amount = _pick(row, [
-        "主力净流入", "主力净流入-净额", "主力净额", "main_net_inflow",
-        "主力净流入净额", "主力净流入额",
-    ])
-    pct = _pick(row, [
-        "主力净流入占比", "主力净占比", "主力净流入-净占比",
-        "main_net_inflow_pct", "主力净比",
-    ])
-    parsed = {
-        "main_net_inflow": _round(amount),
-        "main_net_inflow_pct": _round(pct),
-        "money_flow_as_of": _row_date(row, ["日期", "date", "trade_date", "交易日期"]) or local_today(),
+    values = {
+        "roe": row.roe if row.roe_as_of else None,
+        "roe_as_of": row.roe_as_of,
+        "gross_margin": row.gross_margin,
+        "revenue_yoy": row.revenue_yoy,
+        "net_profit_yoy": row.net_profit_yoy,
+        "debt_to_asset": row.debt_to_asset,
+        "finance_as_of": row.finance_as_of,
     }
-    return parsed if any(parsed.get(k) is not None for k in ("main_net_inflow", "main_net_inflow_pct")) else {}
+    if not any(values.get(key) is not None for key in (
+        "roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset"
+    )):
+        return {}
+    # 存量财务数据是报告期缓存，不应伪装成本轮实时网络补源。
+    values["finance_source"] = "finance_cache"
+    return values
+
+
+def _source_part(source: str, prefixes: tuple[str, ...]) -> str:
+    return next(
+        (item for item in str(source or "").split(",") if item.startswith(prefixes)),
+        "",
+    )
+
+
+def _parse_sina_money_flow(rows: Any, *, target_date: Optional[date] = None) -> dict:
+    if not isinstance(rows, list) or not rows:
+        return {}
+    row = max(rows, key=lambda item: str(item.get("opendate") or ""))
+    as_of = _parse_date(row.get("opendate"))
+    # 不能把非法日期或上一交易日的数据伪装成“今日资金流”。
+    if as_of is None or (target_date is not None and as_of != target_date):
+        return {}
+    amount = _optional_float(row.get("r0_net"))
+    ratio = _optional_float(row.get("r0_ratio"))
+    if amount is None and ratio is None:
+        return {}
+    return {
+        "main_net_inflow": _round(amount),
+        "main_net_inflow_pct": _round(ratio * 100 if ratio is not None else None),
+        "money_flow_as_of": as_of,
+    }
 
 
 def _parse_finance_df(df: Any) -> dict:
     if df is None or getattr(df, "empty", True):
         return {}
-    row = _latest_row(df, ["日期", "报告期", "report_date", "date"])
+    date_columns = ["日期", "报告期", "report_date", "date"]
+    row = _latest_row(df, date_columns)
+    annual_row = _latest_annual_row(df, date_columns)
+    finance_date = _row_date(row, date_columns)
+    roe_date = _row_date(annual_row, date_columns) if annual_row is not None else None
     parsed = {
-        "roe": _round(_pick(row, ["净资产收益率", "ROE", "roe", "加权净资产收益率"])),
+        # AData 的 roe_wtd 是年内累计值。只拿最近 12-31 年报与年度阈值比较；
+        # 没有可比年报时明确缺失，不能把一季/中报 ROE 当全年 ROE。
+        "roe": _round(_pick(annual_row, ["净资产收益率", "ROE", "roe", "roe_wtd", "加权净资产收益率"])) if annual_row is not None else None,
+        "roe_as_of": roe_date,
         "gross_margin": _round(_pick(row, ["销售毛利率", "毛利率", "gross_margin"])),
-        "revenue_yoy": _round(_pick(row, ["营业收入同比增长率", "营收同比", "revenue_yoy"])),
-        "net_profit_yoy": _round(_pick(row, ["净利润同比增长率", "净利同比", "net_profit_yoy"])),
-        "debt_to_asset": _round(_pick(row, ["资产负债率", "debt_to_asset"])),
-        "finance_as_of": _row_date(row, ["日期", "报告期", "report_date", "date"]) or local_today(),
+        "revenue_yoy": _round(_pick(row, ["营业收入同比增长率", "营收同比", "revenue_yoy", "total_rev_yoy_gr"])),
+        "net_profit_yoy": _round(_pick(row, ["净利润同比增长率", "净利同比", "net_profit_yoy", "net_profit_yoy_gr"])),
+        "debt_to_asset": _round(_pick(row, ["资产负债率", "debt_to_asset", "asset_liab_ratio"])),
+        "finance_as_of": finance_date,
     }
     metric_keys = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset")
     return parsed if any(parsed.get(k) is not None for k in metric_keys) else {}
+
+
+def _parse_financial_abstract_df(df: Any) -> dict:
+    """AKShare 财务摘要是指标按行、报告期按列的转置表。"""
+    if df is None or getattr(df, "empty", True) or "指标" not in df.columns:
+        return {}
+    report_columns = sorted(
+        (str(col) for col in df.columns if str(col).isdigit() and len(str(col)) == 8),
+        reverse=True,
+    )
+    if not report_columns:
+        return {}
+    report_date = report_columns[0]
+    annual_columns = [col for col in report_columns if col.endswith("1231")]
+    annual_roe_date = annual_columns[0] if annual_columns else None
+    metrics = {
+        str(row.get("指标") or "").strip(): row
+        for _, row in df.iterrows()
+    }
+
+    def metric(*names: str, report_column: Optional[str] = None) -> Optional[float]:
+        column = report_column or report_date
+        if not column:
+            return None
+        for name in names:
+            if name in metrics:
+                value = _optional_float(metrics[name].get(column))
+                if value is not None:
+                    return value
+        return None
+
+    parsed = {
+        "roe": _round(metric(
+            "净资产收益率(ROE)", "净资产收益率", report_column=annual_roe_date,
+        )) if annual_roe_date else None,
+        "roe_as_of": _parse_date(annual_roe_date) if annual_roe_date else None,
+        "gross_margin": _round(metric("销售毛利率", "毛利率")),
+        "revenue_yoy": _round(metric("营业总收入增长率", "营业收入增长率")),
+        "net_profit_yoy": _round(metric("归属母公司净利润增长率", "净利润增长率")),
+        "debt_to_asset": _round(metric("资产负债率")),
+        "finance_as_of": _parse_date(report_date),
+    }
+    metric_keys = ("roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset")
+    return parsed if any(parsed.get(key) is not None for key in metric_keys) else {}
 
 
 def _score_all(base: dict, tech: dict, money: dict, finance: dict, flags: List[str]) -> dict:
@@ -673,11 +1489,11 @@ def _row_to_dict(row: StockFactor) -> dict:
         "revenue_yoy", "net_profit_yoy", "debt_to_asset", "technical_score",
         "money_flow_score", "valuation_score", "quality_score", "composite_score",
         "data_confidence", "source", "technical_as_of", "money_flow_as_of",
-        "finance_as_of", "data_quality", "flags_json",
+        "finance_as_of", "roe_as_of", "data_quality", "flags_json",
     ]
     out = {k: getattr(row, k, None) for k in keys}
     out["date"] = str(out["date"]) if out.get("date") else ""
-    for key in ("technical_as_of", "money_flow_as_of", "finance_as_of"):
+    for key in ("technical_as_of", "money_flow_as_of", "finance_as_of", "roe_as_of"):
         out[key] = str(out[key]) if out.get(key) else ""
     flags = _factor_flags(out)
     expected_confidence = _data_confidence(list(flags))
@@ -710,11 +1526,33 @@ def _row_date(row: Any, names: List[str]) -> Optional[date]:
             return value.date()
         if isinstance(value, date):
             return value
-        try:
-            return date.fromisoformat(str(value)[:10])
-        except ValueError:
-            continue
+        parsed = _parse_date(value)
+        if parsed:
+            return parsed
     return None
+
+
+def _parse_date(value: Any) -> Optional[date]:
+    text = str(value or "").strip()
+    if len(text) >= 8 and text[:8].isdigit():
+        try:
+            return datetime.strptime(text[:8], "%Y%m%d").date()
+        except ValueError:
+            pass
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if value in (None, "", "--", "-"):
+        return None
+    try:
+        result = float(value)
+        return result if result == result else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _latest_row(df: Any, date_columns: List[str]):
@@ -725,6 +1563,20 @@ def _latest_row(df: Any, date_columns: List[str]):
         row = df.iloc[i]
         row_date = _row_date(row, date_columns)
         if row_date and (best_date is None or row_date > best_date):
+            best_row, best_date = row, row_date
+    return best_row
+
+
+def _latest_annual_row(df: Any, date_columns: List[str]):
+    """返回最近 12-31 报告行；季度/中报没有年度可比 ROE 时返回 None。"""
+    best_row = None
+    best_date = None
+    for i in range(len(df)):
+        row = df.iloc[i]
+        row_date = _row_date(row, date_columns)
+        if not row_date or (row_date.month, row_date.day) != (12, 31):
+            continue
+        if best_date is None or row_date > best_date:
             best_row, best_date = row, row_date
     return best_row
 
@@ -755,6 +1607,7 @@ def _data_confidence(flags: List[str]) -> float:
         "technical_stale": 24.0,
         "money_flow_missing": 14.0,
         "finance_missing": 16.0,
+        "finance_date_missing": 16.0,
         "valuation_partial": 10.0,
     }
     score = 100.0

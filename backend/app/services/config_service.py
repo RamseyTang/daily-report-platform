@@ -56,6 +56,15 @@ SECRET_KEYS = frozenset({
     "api_keys.finnhub",
 })
 MASKED = "********"
+RETIRED_NEWS_SOURCE_KEYS = frozenset({
+    "news.cls_telegraph",
+    "news.sse_announcements",
+    "news.szse_announcements",
+})
+
+
+def _normalize_config_value(full_key: str, value):
+    return False if full_key in RETIRED_NEWS_SOURCE_KEYS else value
 
 
 def _is_secret(full_key: str) -> bool:
@@ -143,7 +152,7 @@ DEFAULT_CONFIGS = {
     "news.eastmoney_breakfast": {"value": True, "category": "news_sources", "description": "东方财富财经早餐"},
     "news.ths_news": {"value": True, "category": "news_sources", "description": "同花顺快讯"},
     "news.cninfo_news": {"value": True, "category": "news_sources", "description": "巨潮资讯快讯/公告"},
-    "news.cls_telegraph": {"value": True, "category": "news_sources", "description": "财联社电报"},
+    "news.cls_telegraph": {"value": False, "category": "news_sources", "description": "财联社电报（旧直连接口已失效，默认停用）"},
     "news.announcement": {"value": True, "category": "news_sources", "description": "上市公司公告"},
     "news.research_report": {"value": True, "category": "news_sources", "description": "研报摘要"},
     "news.tradingeasy_report": {"value": True, "category": "news_sources", "description": "TradingEasy短线挖掘研报（账号凭据从本机环境变量读取）"},
@@ -151,8 +160,8 @@ DEFAULT_CONFIGS = {
     "news.sina_global_news": {"value": True, "category": "news_sources", "description": "新浪7x24全局快讯"},
     "news.futu_news": {"value": True, "category": "news_sources", "description": "富途快讯"},
     "news.wallstreetcn": {"value": True, "category": "news_sources", "description": "华尔街见闻快讯"},
-    "news.sse_announcements": {"value": True, "category": "news_sources", "description": "上交所公告"},
-    "news.szse_announcements": {"value": True, "category": "news_sources", "description": "深交所公告"},
+    "news.sse_announcements": {"value": False, "category": "news_sources", "description": "上交所公告（旧接口已失效，已由巨潮覆盖）"},
+    "news.szse_announcements": {"value": False, "category": "news_sources", "description": "深交所公告（旧接口已失效，已由巨潮覆盖）"},
     "news.tushare_news": {"value": False, "category": "news_sources", "description": "Tushare新闻（需 Token 且开通 news 权限）"},
     "scoring.market_impact": {"value": 0.30, "category": "scoring", "description": "市场影响面权重"},
     "scoring.certainty": {"value": 0.25, "category": "scoring", "description": "信号确定性权重"},
@@ -195,9 +204,9 @@ def get_config(db: Session, key: str) -> Optional[any]:
     """获取配置值"""
     record = db.query(SystemConfig).filter_by(key=key).first()
     if record:
-        return json.loads(record.value)
+        return _normalize_config_value(key, json.loads(record.value))
     default = DEFAULT_CONFIGS.get(key)
-    return default["value"] if default else None
+    return _normalize_config_value(key, default["value"]) if default else None
 
 
 def get_configs_by_category(db: Session, category: str, mask_secrets: bool = False) -> dict:
@@ -218,7 +227,7 @@ def get_configs_by_category(db: Session, category: str, mask_secrets: bool = Fal
     result = {}
     for r in records:
         short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
-        raw_value = json.loads(r.value)
+        raw_value = _normalize_config_value(r.key, json.loads(r.value))
         out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
         item = {
             "key": r.key,
@@ -244,7 +253,7 @@ def get_all_configs(db: Session, mask_secrets: bool = False) -> dict:
         if cat not in result:
             result[cat] = {}
         short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
-        raw_value = json.loads(r.value)
+        raw_value = _normalize_config_value(r.key, json.loads(r.value))
         out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
         item = {
             "key": r.key,
@@ -260,6 +269,7 @@ def get_all_configs(db: Session, mask_secrets: bool = False) -> dict:
 
 def update_config(db: Session, key: str, value) -> bool:
     """更新配置。密钥类字段若收到 MASKED 占位串则跳过（保留真值）。"""
+    value = _normalize_config_value(key, value)
     if _is_secret(key) and isinstance(value, str) and value == MASKED:
         return False
     record = db.query(SystemConfig).filter_by(key=key).first()

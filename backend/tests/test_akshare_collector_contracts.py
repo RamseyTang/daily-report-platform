@@ -68,28 +68,46 @@ def test_akshare_collector_uses_continuous_global_contracts(monkeypatch):
     assert result["source"] == "akshare_futures_global_spot_em"
 
 
-def test_sector_flow_fallback_uses_current_sector_type(monkeypatch):
+def test_sector_flow_fallback_uses_independent_ths_source(monkeypatch):
     import akshare as ak
     from legacy.collectors.akshare_collector import AkshareCollector
 
     seen = {}
 
-    def fake_rank(indicator, sector_type):
-        seen.update({"indicator": indicator, "sector_type": sector_type})
+    def fake_industry(symbol):
+        seen["symbol"] = symbol
         return pd.DataFrame([{
-            "名称": "半导体",
-            "主力净流入-净额": 2e8,
-            "今日涨跌幅": 1.5,
+            "行业": "半导体",
+            "净额": 2.0,
+            "行业-涨跌幅": 1.5,
         }])
 
-    monkeypatch.setattr(ak, "stock_sector_fund_flow_rank", fake_rank)
+    monkeypatch.setattr(ak, "stock_fund_flow_industry", fake_industry)
     collector = AkshareCollector()
     monkeypatch.setattr(collector, "_get_sector_flow_direct", lambda: [])
 
     result = collector._get_sector_flow()
 
-    assert seen["sector_type"] == "行业资金流"
+    assert seen["symbol"] == "即时"
     assert result[0]["name"] == "半导体"
+    assert result[0]["source"] == "ths_industry_fund_flow"
+    assert result[0]["trust_level"] == "secondary_low_transport"
+
+
+def test_hot_sectors_requires_flow_contract_not_name_list(monkeypatch):
+    import akshare as ak
+    from legacy.collectors.akshare_collector import AkshareCollector
+
+    monkeypatch.setattr(
+        ak, "stock_fund_flow_concept",
+        lambda symbol: pd.DataFrame([{"行业": "机器人", "净额": 3.2, "行业-涨跌幅": 2.1}]),
+    )
+    result = AkshareCollector()._get_hot_sectors()
+
+    assert result[0]["name"] == "机器人"
+    assert result[0]["change_pct"] == 2.1
+    assert result[0]["source"] == "ths_concept_fund_flow"
+    assert result[0]["trust_level"] == "secondary_low_transport"
 
 
 def test_forex_uses_sina_quote_without_paid_currency_api(monkeypatch):

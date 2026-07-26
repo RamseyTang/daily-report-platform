@@ -32,6 +32,8 @@ MODEL_NAME_LIGHT = os.getenv("MODEL_NAME_LIGHT") or os.getenv("AI_MODEL_NAME_LIG
 # Prompt caching：1=用 Anthropic ephemeral cache_control 标记 system 部分；
 # 0=只靠 OpenAI 风格 prefix cache（仍有效）。出问题可关闭。
 PROMPT_CACHE_ENABLED = os.getenv("PROMPT_CACHE_ENABLED", "1") not in ("0", "false", "False", "")
+# AData 会在一次调用内发起多段请求，默认关闭；只有显式配置才参与财务补源。
+ADATA_ENABLED = os.getenv("ADATA_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 try:
     MAX_TOKENS = int(os.getenv("MAX_TOKENS") or os.getenv("AI_MAX_TOKENS") or "2000")
 except ValueError:
@@ -69,7 +71,7 @@ NEWS_SOURCES = {
     "eastmoney_breakfast":   True,   # 东方财富财经早餐
     "ths_news":              True,   # 同花顺快讯
     "cninfo_news":           True,   # 巨潮资讯快讯/公告
-    "cls_telegraph":         True,   # 财联社电报
+    "cls_telegraph":         False,  # 旧直连接口已失效，默认停用
     "announcement":          True,   # 上市公司公告
     "research_report":       True,   # 研报摘要
     "tradingeasy_report":    True,   # TradingEasy 登录后短线挖掘研报
@@ -77,8 +79,8 @@ NEWS_SOURCES = {
     "sina_global_news":      True,   # 新浪7x24全局快讯
     "futu_news":             True,   # 富途快讯
     "wallstreetcn":          True,   # 华尔街见闻
-    "sse_announcements":     True,   # 上交所公告
-    "szse_announcements":    True,   # 深交所公告
+    "sse_announcements":     False,  # 旧接口已失效，已由巨潮公告覆盖
+    "szse_announcements":    False,  # 旧接口已失效，已由巨潮公告覆盖
     "tushare_news":          False,  # Tushare新闻（需 Token 且开通 news 权限）
     # ── 国际财经API（需填写对应 API Key 才会生效）──
     "alpha_vantage_news": False,  # Alpha Vantage 全球财经新闻+情感分析
@@ -91,10 +93,6 @@ NEWS_SOURCES = {
 #   Finnhub       : https://finnhub.io/register                   (60次/分钟)
 ALPHA_VANTAGE_KEY = os.getenv("ALPHA_VANTAGE_KEY", "")    # Alpha Vantage API Key
 FINNHUB_KEY       = os.getenv("FINNHUB_KEY", "")          # Finnhub API Key
-
-# AData 个股资金流/财务增强源：默认关闭，避免未安装依赖时让人误以为已启用。
-# 需要验证字段映射后再显式打开：ADATA_ENABLED=1
-ADATA_ENABLED = os.getenv("ADATA_ENABLED", "0").lower() in ("1", "true", "yes", "on")
 
 # 新浪财经 RSS 订阅地址
 SINA_RSS_FEEDS = [

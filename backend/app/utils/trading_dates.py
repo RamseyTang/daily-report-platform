@@ -28,6 +28,26 @@ def is_trading_day_safe(day: date | None = None) -> bool:
         return target.weekday() < 5
 
 
+def verified_trading_day(day: date | None = None) -> tuple[bool | None, str]:
+    """Return a calendar-backed answer for automatic trading.
+
+    ``None`` means the authoritative calendar/cache is unavailable. Callers that
+    can execute trades must fail closed instead of treating a weekday as proof.
+    """
+    target = day or local_today()
+    try:
+        init_legacy_path()
+        from utils.trading_calendar import _calendar
+
+        dates = _calendar._get_trade_dates(target.year)
+        if not dates:
+            return None, "交易日历缓存与上游均不可用"
+        return target.isoformat() in dates, "交易日历缓存/上游"
+    except Exception as e:
+        logger.warning("[trading-dates] verified calendar unavailable: %s", e)
+        return None, f"交易日历不可用：{type(e).__name__}"
+
+
 def next_trading_day_safe(day: date | None = None) -> date:
     """Return the next A-share trading day after *day*."""
     target = day or local_today()

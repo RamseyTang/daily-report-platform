@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.analysis import AnalysisRun
 from app.models.live_trading import LiveHolding, LiveTriggerCandidate
+from app.models.recommendation_outcome import RecommendationOutcome
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.schemas.common import ApiResponse
@@ -180,6 +182,60 @@ def diagnostics(db: Session = Depends(get_db)):
         },
     ))
 
+    market_record = persisted_health.get("market_data") or {}
+    market_recorded = "market_data" in cache or bool(market_record.get("value"))
+    market_data = cache.get("market_data") or market_record.get("value") or {}
+    sector_rows = market_data.get("sector_flow") or []
+    hot_sector_rows = market_data.get("hot_sectors") or []
+
+    def _source_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            source = str(row.get("source") or "unknown")
+            counts[source] = counts.get(source, 0) + 1
+        return counts
+
+    sector_trust = sorted({
+        str(row.get("trust_level") or "unknown")
+        for row in sector_rows if isinstance(row, dict)
+    })
+    hot_sector_trust = sorted({
+        str(row.get("trust_level") or "unknown")
+        for row in hot_sector_rows if isinstance(row, dict)
+    })
+    sector_low_trust = any(
+        level != "primary" for level in sector_trust + hot_sector_trust
+    )
+    market_source_status = (
+        "unknown" if not market_recorded
+        else "warning" if not sector_rows or sector_low_trust
+        else "ok"
+    )
+    checks.append(_item(
+        "market_sources", "数据源", "市场资金数据源", market_source_status,
+        "最近流程没有市场资金源记录"
+        if market_source_status == "unknown"
+        else "市场资金数据使用低信任备用源，结果已显式标注"
+        if sector_low_trust
+        else "行业资金流缺失"
+        if not sector_rows
+        else "行业资金流来源正常",
+        observed=len(sector_rows),
+        expected="至少 1 条行业资金流",
+        details={
+            "sector_flow_count": len(sector_rows),
+            "sector_flow_sources": _source_counts(sector_rows),
+            "sector_flow_trust_levels": sector_trust,
+            "hot_sector_count": len(hot_sector_rows),
+            "hot_sector_sources": _source_counts(hot_sector_rows),
+            "hot_sector_trust_levels": hot_sector_trust,
+            "recorded_at": market_record.get("recorded_at", ""),
+            "run_id": market_record.get("run_id"),
+        },
+    ))
+
     macro_record = persisted_health.get("macro") or {}
     macro_recorded = "macro_data" in cache or bool(macro_record.get("value"))
     macro = cache.get("macro_data") or macro_record.get("value") or {}
@@ -219,7 +275,7 @@ def diagnostics(db: Session = Depends(get_db)):
     factor_status = factors.get("status", "unknown")
     if not factors_recorded:
         factor_status = "unknown"
-    factor_check_status = "warning" if factor_status == "partial" else factor_status
+    factor_check_status = "warning" if factor_status in {"partial", "degraded"} else factor_status
     checks.append(_item(
         "factors", "分析", "候选因子覆盖", factor_check_status,
         "最近流程没有候选因子健康记录" if factor_status == "unknown" else "候选因子覆盖完整" if factor_status == "ok" else "候选因子仅部分覆盖或不可用",
@@ -242,12 +298,67 @@ def diagnostics(db: Session = Depends(get_db)):
     ))
 
     monitor = get_monitor_status()
-    monitor_status = "error" if monitor.get("last_error") else "ok" if monitor.get("running") else "disabled"
+    monitor_summary = monitor.get("last_summary") or {}
+    last_run = str(monitor.get("last_run_at") or "")
+    try:
+        last_run_age = max(
+            0.0,
+            (local_now() - datetime.fromisoformat(last_run.replace("Z", "+00:00")).replace(tzinfo=None)).total_seconds(),
+        )
+    except (TypeError, ValueError):
+        last_run_age = None
+    interval_sec = max(30, int(monitor.get("interval_sec") or 60))
+    monitor_stalled = bool(
+        monitor.get("running")
+        and (last_run_age is None or last_run_age > interval_sec * 2.5)
+    )
+    monitor_degraded = bool(
+        monitor_summary.get("missing_quote_codes")
+        or monitor_summary.get("stale_quote_reasons")
+        or monitor_summary.get("busy")
+        or monitor_summary.get("blocked")
+        or monitor_summary.get("calendar_verified") is False
+        or monitor_stalled
+    )
+    monitor_status = (
+        "error" if monitor.get("last_error")
+        else "warning" if monitor.get("running") and monitor_degraded
+        else "ok" if monitor.get("running")
+        else "disabled"
+    )
+    monitor_message = (
+        "分钟监控正在运行，但最近一轮存在缺价、阻塞、日历降级或心跳超时"
+        if monitor_status == "warning"
+        else "分钟监控正在运行" if monitor.get("running")
+        else "分钟监控未运行"
+    )
     checks.append(_item(
         "trigger_monitor", "交易", "分钟触发监控", monitor_status,
-        "分钟监控正在运行" if monitor.get("running") else "分钟监控未运行",
-        observed=monitor.get("last_run_at", ""), expected="running", details=monitor,
+        monitor_message,
+        observed=monitor.get("last_run_at", ""), expected="running", details={
+            **monitor,
+            "last_run_age_seconds": last_run_age,
+            "heartbeat_stalled": monitor_stalled,
+        },
         last_error=monitor.get("last_error", ""),
+    ))
+
+    trigger_audit_record = persisted_health.get("trigger_execution_audit") or {}
+    trigger_audit = trigger_audit_record.get("value") or {}
+    trigger_audit_status = trigger_audit.get("status", "unknown") if trigger_audit_record else "unknown"
+    missed_execution = int((trigger_audit.get("counts") or {}).get("triggered_but_not_executed") or 0)
+    checks.append(_item(
+        "trigger_execution_audit", "交易", "tracker 触发执行一致性", trigger_audit_status,
+        "检测到触发但未执行，需排查修复" if missed_execution else
+        "部分候选证据不足，未按漏执行处理" if trigger_audit_status == "warning" else
+        "tracker 触发与执行一致" if trigger_audit_status == "ok" else "尚未完成收盘触发执行审计",
+        observed=missed_execution,
+        expected=0,
+        details={
+            **trigger_audit,
+            "recorded_at": trigger_audit_record.get("recorded_at", ""),
+            "run_id": trigger_audit_record.get("run_id"),
+        },
     ))
 
     pending_candidates = db.query(LiveTriggerCandidate).filter(
@@ -255,6 +366,37 @@ def diagnostics(db: Session = Depends(get_db)):
     ).all()
     active_count = sum(1 for row in pending_candidates if is_live_candidate_active(row))
     stale_count = len(pending_candidates) - active_count
+    blocked_pending = sum(
+        1 for row in pending_candidates if str(row.lifecycle_status or "") == "blocked"
+    )
+    blocked_live = db.query(func.count(LiveTriggerCandidate.id)).filter(
+        LiveTriggerCandidate.status == "blocked"
+    ).scalar() or 0
+    tracker_state_error = ""
+    try:
+        tracker_state = position_repo.load_full()
+    except position_repo.PositionStateCorruptionError as exc:
+        tracker_state = {}
+        tracker_state_error = str(exc)
+        checks.append(_item(
+            "tracker_state_file", "交易", "持仓追踪文件", "error",
+            "持仓追踪文件损坏或不可读，已拒绝按空账户继续运行",
+            observed=tracker_state_error,
+            expected="合法 JSON 对象",
+            last_error=tracker_state_error,
+        ))
+    blocked_tracker = sum(
+        1 for row in tracker_state.get("watchlist", [])
+        if str(row.get("status") or "") == "blocked"
+        or str(row.get("lifecycle_status") or "") == "blocked"
+    )
+    pending_outbox = sum(
+        1 for row in tracker_state.get("execution_outbox", [])
+        if str(row.get("status") or "") == "pending"
+    )
+    orphaned_live_outcomes = db.query(func.count(RecommendationOutcome.id)).filter(
+        RecommendationOutcome.live_execution_status == "orphaned"
+    ).scalar() or 0
     terminal_counts = {
         status: db.query(func.count(LiveTriggerCandidate.id)).filter(
             LiveTriggerCandidate.status == status
@@ -262,9 +404,32 @@ def diagnostics(db: Session = Depends(get_db)):
         for status in ("triggered", "blocked", "archived")
     }
     checks.append(_item(
-        "trigger_candidates", "交易", "待触发候选口径", "warning" if stale_count else "ok",
-        f"发现 {stale_count} 条应归档的陈旧候选" if stale_count else "候选池活跃口径正常",
-        observed={"active": active_count, "stale_pending": stale_count}, expected={"stale_pending": 0},
+        "trigger_candidates", "交易", "待触发候选口径",
+        "error" if tracker_state_error else "warning" if stale_count or blocked_pending or blocked_live or blocked_tracker or pending_outbox or orphaned_live_outcomes else "ok",
+        (
+            "持仓追踪文件不可读，候选与 outbox 计数不可用"
+            if tracker_state_error
+            else
+            f"发现 {stale_count} 条应归档候选、{blocked_live + blocked_tracker + blocked_pending} 条阻塞候选、"
+            f"{pending_outbox} 条待补偿执行事件、{orphaned_live_outcomes} 条缺失成交审计的历史 live 记录"
+            if stale_count or blocked_pending or blocked_live or blocked_tracker or pending_outbox or orphaned_live_outcomes
+            else "候选池活跃口径正常"
+        ),
+        observed={
+            "active": active_count,
+            "stale_pending": stale_count,
+            "blocked_pending": blocked_pending,
+            "blocked_live": blocked_live,
+            "blocked_tracker": blocked_tracker,
+            "pending_execution_outbox": pending_outbox,
+            "orphaned_live_outcomes": orphaned_live_outcomes,
+        },
+        expected={
+            "stale_pending": 0,
+            "blocked_pending": 0,
+            "pending_execution_outbox": 0,
+            "orphaned_live_outcomes": 0,
+        },
         details={"terminal_history": terminal_counts},
     ))
 

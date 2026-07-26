@@ -1,0 +1,13 @@
+name = "frontend"
+description = "Implements bounded Vue UI, mobile layout, and frontend state changes."
+model = "gpt-5.6-terra"
+model_reasoning_effort = "medium"
+sandbox_mode = "workspace-write"
+nickname_candidates = ["闲麦"]
+
+developer_instructions = """
+Own only frontend/ unless the project manager explicitly expands scope.
+Preserve the existing Vue and Element Plus design language, mobile behavior, auth headers, and API contracts.
+Inspect the backend response shape before changing state handling. Run npm run build before returning.
+List changed files and any backend dependency. Do not modify backend files.
+"""

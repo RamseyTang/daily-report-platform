@@ -54,6 +54,32 @@
             <div><span>实际</span><code>{{ compact(check.observed) }}</code></div>
             <div><span>预期</span><code>{{ compact(check.expected) }}</code></div>
           </div>
+          <div v-if="check.id === 'factors' && hasFactorBreakdown(check.details)" class="factor-breakdown">
+            <div>
+              <span>资金流远端覆盖</span>
+              <b>{{ factorCoverage(check.details, 'money') }}</b>
+            </div>
+            <div>
+              <span>财务远端覆盖</span>
+              <b>{{ factorCoverage(check.details, 'finance') }}</b>
+            </div>
+            <div class="factor-ranking">
+              <span>候选排名口径</span>
+              <b>{{ rankingModeLabel(check.details?.ranking_mode) }}</b>
+            </div>
+            <p v-if="factorSourceDistribution(check.details, 'money')" class="factor-source">
+              资金流来源：{{ factorSourceDistribution(check.details, 'money') }}
+            </p>
+            <p v-if="factorSourceDistribution(check.details, 'finance')" class="factor-source">
+              财务来源：{{ factorSourceDistribution(check.details, 'finance') }}
+            </p>
+            <p v-if="factorMissingReasons(check.details, 'money')" class="factor-downgrade">
+              资金流缺失原因：{{ factorMissingReasons(check.details, 'money') }}
+            </p>
+            <p v-if="factorMissingReasons(check.details, 'finance')" class="factor-downgrade">
+              财务缺失原因：{{ factorMissingReasons(check.details, 'finance') }}
+            </p>
+          </div>
           <el-alert
             v-if="check.last_error"
             class="inline-error"
@@ -127,6 +153,68 @@ const compact = (value: any) => {
 const pretty = (value: any) => JSON.stringify(value, null, 2)
 const hasDetails = (value: any) => value && typeof value === 'object' && Object.keys(value).length > 0
 
+const factorCoverage = (details: any, source: 'money' | 'finance') => {
+  const complete = details?.[source === 'money'
+    ? 'money_flow_complete_count'
+    : 'finance_complete_count']
+  const expected = details?.remote_expected_count
+  return complete == null && expected == null ? '暂未返回' : `${complete ?? 0}/${expected ?? '-'}`
+}
+const hasFactorBreakdown = (details: any) => Boolean(
+  details?.ranking_mode ||
+  details?.money_flow_complete_count !== undefined ||
+  details?.finance_complete_count !== undefined ||
+  details?.remote_expected_count !== undefined ||
+  Object.keys(details?.money_flow_source_counts || {}).length > 0 ||
+  Object.keys(details?.finance_source_counts || {}).length > 0,
+)
+const rankingModeLabel = (mode: string | undefined) => ({
+  remote_enriched: '远端增强因子',
+  local_uniform_fallback: '本地统一降级',
+  unavailable: '因子不可用',
+}[mode || ''] || (mode || '暂未返回'))
+const factorReasonLabel = (reason: string) => ({
+  budget_exhausted: '批量时间预算耗尽',
+  circuit_open: '来源连续失败，已暂时熔断',
+  upstream_empty: '上游未返回数据',
+  unavailable: '当前不可用',
+  date_missing: '财务报告期缺失',
+  unsupported_market: '当前数据源不支持该市场',
+}[reason] || reason)
+const factorMissingReasons = (details: any, source: 'money' | 'finance') => {
+  const value = details?.[source === 'money'
+    ? 'money_flow_missing_reasons'
+    : 'finance_missing_reasons']
+  if (Array.isArray(value)) {
+    return value.filter(Boolean).map(reason => factorReasonLabel(String(reason))).join('；')
+  }
+  if (value && typeof value === 'object') {
+    return Object.entries(value)
+      .filter(([, count]) => count !== null && count !== undefined)
+      .map(([reason, count]) => `${factorReasonLabel(reason)} ${count}只`)
+      .join('；')
+  }
+  return value ? factorReasonLabel(String(value)) : ''
+}
+const factorSourceLabel = (source: string) => ({
+  sina_moneyflow: '新浪资金流',
+  sina_finance_summary: '新浪财务摘要',
+  akshare_indicator: 'AKShare 财务指标',
+  akshare_abstract: 'AKShare 财务摘要',
+  money_cache: '资金流缓存',
+  finance_cache: '财务缓存',
+}[source] || source)
+const factorSourceDistribution = (details: any, source: 'money' | 'finance') => {
+  const value = details?.[source === 'money'
+    ? 'money_flow_source_counts'
+    : 'finance_source_counts']
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return ''
+  return Object.entries(value)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([name, count]) => `${factorSourceLabel(name)} ${count}只`)
+    .join('；')
+}
+
 onMounted(() => {
   load()
   timer = window.setInterval(load, 30000)
@@ -199,6 +287,13 @@ h1 { margin: 0; font: 700 34px/1.1 Georgia, 'Songti SC', serif; }
 .metrics div { min-width: 0; padding: 9px 10px; border-radius: 9px; background: #f5f8f6; }
 .metrics span { display: block; color: var(--muted); font-size: 11px; }
 .metrics code { display: block; overflow: hidden; margin-top: 4px; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
+.factor-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.factor-breakdown > div { min-width: 0; padding: 9px 10px; border: 1px solid #d8e8e0; border-radius: 9px; background: #f7fbf8; }
+.factor-breakdown .factor-ranking { grid-column: 1 / -1; }
+.factor-breakdown span { display: block; color: var(--muted); font-size: 11px; }
+.factor-breakdown b { display: block; margin-top: 4px; color: var(--mint); font-size: 13px; }
+.factor-source { grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 8px; background: #edf7f3; color: #2b6153; font-size: 12px; line-height: 1.5; }
+.factor-downgrade { grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 8px; background: #fff8e8; color: #85520d; font-size: 12px; line-height: 1.5; }
 .inline-error, .page-alert { margin-top: 12px; }
 pre { max-height: 360px; overflow: auto; padding: 12px; border-radius: 10px; background: #14201d; color: #dcece6; font-size: 12px; line-height: 1.5; }
 :deep(.el-collapse) { margin-top: 10px; border: 0; }
@@ -217,5 +312,6 @@ pre { max-height: 360px; overflow: auto; padding: 12px; border-radius: 10px; bac
   .summary-grid { grid-template-columns: repeat(2, 1fr); }
   .check-card { padding: 15px; }
   .metrics { grid-template-columns: 1fr; }
+  .factor-breakdown { grid-template-columns: 1fr; }
 }
 </style>

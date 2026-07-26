@@ -29,9 +29,9 @@ def test_macro_failure_never_returns_hardcoded_values(monkeypatch):
         raise RuntimeError("upstream down")
 
     monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
-        macro_china_cpi_monthly=fail,
-        macro_china_ppi_monthly=fail,
-        macro_china_pmi_monthly=fail,
+        macro_china_cpi=fail,
+        macro_china_ppi=fail,
+        macro_china_pmi=fail,
         macro_china_lpr=fail,
     ))
     collector = MacroCollector()
@@ -40,6 +40,49 @@ def test_macro_failure_never_returns_hardcoded_values(monkeypatch):
     assert collector._get_ppi() == {}
     assert collector._get_pmi() == {}
     assert collector._get_lpr() == {}
+
+
+def test_macro_uses_current_akshare_contract_and_latest_month(monkeypatch):
+    import sys
+    import pandas as pd
+    from legacy.collectors.macro_collector import MacroCollector
+
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
+        macro_china_cpi=lambda: pd.DataFrame([
+            {"月份": "2026年05月份", "全国-当月": 100.1, "全国-同比增长": 0.7, "全国-环比增长": -0.2},
+            {"月份": "2026年06月份", "全国-当月": 100.4, "全国-同比增长": 1.0, "全国-环比增长": -0.1},
+        ]),
+        macro_china_ppi=lambda: pd.DataFrame([
+            {"月份": "2026年06月份", "当月": 98.8, "当月同比增长": -1.2},
+            {"月份": "2026年05月份", "当月": 98.5, "当月同比增长": -1.5},
+        ]),
+        macro_china_pmi=lambda: pd.DataFrame([
+            {"月份": "2026年05月份", "制造业-指数": 49.5, "非制造业-指数": 50.2},
+            {"月份": "2026年06月份", "制造业-指数": 49.8, "非制造业-指数": 50.5},
+        ]),
+    ))
+    collector = MacroCollector()
+
+    assert collector._get_cpi() == {"date": "2026年06月份", "value": 1.0, "index": 100.4, "mom": -0.1}
+    assert collector._get_ppi() == {"date": "2026年06月份", "value": -1.2, "index": 98.8}
+    assert collector._get_pmi() == {"date": "2026年06月份", "manufacturing": 49.8, "services": 50.5}
+
+
+def test_macro_lpr_uses_latest_trade_date_not_provider_order(monkeypatch):
+    import sys
+    import pandas as pd
+    from legacy.collectors.macro_collector import MacroCollector
+
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
+        macro_china_lpr=lambda: pd.DataFrame([
+            {"TRADE_DATE": "2026-07-20", "LPR1Y": 3.0, "LPR5Y": 3.5},
+            {"TRADE_DATE": "2026-06-20", "LPR1Y": 3.1, "LPR5Y": 3.6},
+        ]),
+    ))
+
+    assert MacroCollector()._get_lpr() == {
+        "date": "2026-07-20", "1y_lpr": 3.0, "5y_lpr": 3.5,
+    }
 
 
 def test_news_health_marks_records_outside_window_stale(tmp_path, monkeypatch):
@@ -111,9 +154,64 @@ def test_diagnostics_requires_admin_and_exposes_checks(client, auth_headers):
     data = response.json()["data"]
     assert data["status"] in {"ok", "warning", "error"}
     ids = {row["id"] for row in data["checks"]}
-    assert {"database", "snapshot", "live_prices", "news_sources", "macro", "factors", "kline_sync", "trigger_monitor"} <= ids
+    assert {
+        "database", "snapshot", "live_prices", "news_sources", "market_sources",
+        "macro", "factors", "kline_sync", "trigger_monitor",
+        "trigger_execution_audit",
+    } <= ids
     candidate_check = next(row for row in data["checks"] if row["id"] == "trigger_candidates")
     assert "terminal_history" in candidate_check["details"]
+
+
+def test_diagnostics_warns_when_trigger_monitor_heartbeat_is_stale(
+    client, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+
+    monkeypatch.setattr(diagnostics, "get_monitor_status", lambda: {
+        "running": True,
+        "interval_sec": 60,
+        "last_run_at": "2000-01-01T00:00:00",
+        "last_summary": {},
+        "last_error": "",
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(
+        row for row in response.json()["data"]["checks"]
+        if row["id"] == "trigger_monitor"
+    )
+
+    assert check["status"] == "warning"
+    assert check["details"]["heartbeat_stalled"] is True
+
+
+def test_diagnostics_maps_fully_degraded_factors_to_warning(
+    client, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+
+    monkeypatch.setattr(diagnostics, "_latest_stage_cache", lambda db: (None, {}))
+    monkeypatch.setattr(diagnostics, "load_operational_health", lambda: {
+        "candidate_factors": {
+            "run_id": 99,
+            "recorded_at": "2026-07-24T18:00:00",
+            "value": {
+                "status": "degraded",
+                "selected_count": 80,
+                "factor_covered": 0,
+                "factor_full": 0,
+            },
+        },
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(
+        row for row in response.json()["data"]["checks"]
+        if row["id"] == "factors"
+    )
+
+    assert check["status"] == "warning"
 
 
 def test_diagnostics_candidate_active_excludes_executed_and_expired():
@@ -159,3 +257,55 @@ def test_operational_health_survives_stage_cache_cleanup(tmp_path, monkeypatch):
     assert saved["run_id"] == 84
     assert saved["value"]["summary"]["healthy"] == 8
     assert saved["recorded_at"]
+
+
+def test_diagnostics_counts_persisted_blocked_candidates(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.live_trading import LiveAccount, LiveTriggerCandidate
+
+    db.query(LiveTriggerCandidate).delete()
+    db.query(LiveAccount).delete()
+    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveTriggerCandidate(
+        account_id=1, code="000107", name="阻塞股", status="blocked",
+        lifecycle_status="blocked", lifecycle_reason="规则待补",
+    ))
+    db.commit()
+    monkeypatch.setattr(diagnostics.position_repo, "load_full", lambda: {
+        "open": [], "closed": [], "pending_sells": [], "execution_outbox": [{
+            "id": "pending-event", "status": "pending",
+        }], "watchlist": [{
+            "id": "blocked-tracker", "status": "blocked", "lifecycle_status": "blocked",
+        }],
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "trigger_candidates")
+
+    assert check["status"] == "warning"
+    assert check["observed"]["blocked_live"] >= 1
+    assert check["observed"]["blocked_tracker"] == 1
+    assert check["observed"]["pending_execution_outbox"] == 1
+
+
+def test_diagnostics_exposes_corrupt_tracker_state(client, auth_headers, monkeypatch):
+    from app.api import diagnostics
+
+    monkeypatch.setattr(
+        diagnostics.position_repo,
+        "load_full",
+        lambda: (_ for _ in ()).throw(
+            diagnostics.position_repo.PositionStateCorruptionError("positions.json 损坏")
+        ),
+    )
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    data = response.json()["data"]
+    file_check = next(row for row in data["checks"] if row["id"] == "tracker_state_file")
+    candidate_check = next(row for row in data["checks"] if row["id"] == "trigger_candidates")
+
+    assert data["status"] == "error"
+    assert file_check["status"] == "error"
+    assert candidate_check["status"] == "error"

@@ -18,8 +18,10 @@ backend/*.sqlite*
 backend/data/*.db
 backend/data/*.sqlite*
 backend/data/*.json
+backend/data/*.lock
 backend/data/archive/
 backend/legacy/data/*.json
+backend/legacy/data/*.lock
 backend/legacy/data/*.bak_*
 backend/legacy/data/*.bak
 backend/legacy/output/*.pdf

@@ -31,6 +31,38 @@ def test_schema_version_at_head(app_module):
     assert v == SCHEMA_HEAD, f"DB 版本 {v} 应等于代码中 SCHEMA_HEAD {SCHEMA_HEAD}"
 
 
+def test_live_account_strategy_profile_column_exists(app_module):
+    from app.database import engine
+
+    columns = {column["name"] for column in inspect(engine).get_columns("live_accounts")}
+    assert "strategy_profile" in columns
+
+
+def test_v35_upgrades_v34_live_account_idempotently(app_module, tmp_path, monkeypatch):
+    from app import database
+
+    migration_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v34.db'}")
+    with migration_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE live_accounts ("
+            "id INTEGER PRIMARY KEY, name TEXT, initial_capital FLOAT, cash_balance FLOAT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO _schema_version(key, value) VALUES('current', 34)"
+        ))
+
+    monkeypatch.setattr(database, "engine", migration_engine)
+    database._migrate_runtime_columns()
+    database._migrate_runtime_columns()
+
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+    columns = {column["name"] for column in inspect(migration_engine).get_columns("live_accounts")}
+    assert "strategy_profile" in columns
+
+
 def test_migrate_is_idempotent(app_module):
     """重复跑 _migrate_runtime_columns 不应改变版本号或破坏 schema"""
     from app.database import _migrate_runtime_columns, _get_schema_version, SCHEMA_HEAD
@@ -85,6 +117,23 @@ def test_v1_migration_adds_advice_columns(app_module):
     cols = {c["name"] for c in insp.get_columns("live_advices")}
     assert "verified_conditions" in cols
     assert "invalidated_conditions" in cols
+
+
+def test_v33_manual_apply_recovery_columns_and_unique_result_indexes_exist(app_module):
+    from app.database import engine
+
+    inspector = inspect(engine)
+    task_cols = {column["name"] for column in inspector.get_columns("manual_ai_tasks")}
+    advice_cols = {column["name"] for column in inspector.get_columns("live_advices")}
+    analysis_cols = {column["name"] for column in inspector.get_columns("stock_analyses")}
+    advice_indexes = {index["name"] for index in inspector.get_indexes("live_advices")}
+    analysis_indexes = {index["name"] for index in inspector.get_indexes("stock_analyses")}
+
+    assert {"apply_token", "applying_at", "notification_state"} <= task_cols
+    assert "manual_task_id" in advice_cols
+    assert "manual_task_id" in analysis_cols
+    assert "uq_live_advice_manual_task_id" in advice_indexes
+    assert "uq_stock_analysis_manual_task_id" in analysis_indexes
 
 
 def test_source_evidence_and_post_exit_columns_exist(app_module):
@@ -537,3 +586,83 @@ def test_v31_repairs_live_trade_links_and_deduplicates_holdings(
                 "INSERT INTO live_holdings(id, account_id, code, quantity, avg_cost) "
                 "VALUES (3, 1, '000001', 100, 11)"
             ))
+
+
+def test_v34_cancels_older_active_manual_tasks_and_enforces_unique_index(
+    app_module, tmp_path, monkeypatch,
+):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v34.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 33)"))
+        conn.execute(text(
+            "CREATE TABLE manual_ai_tasks ("
+            "id INTEGER PRIMARY KEY, run_id INTEGER, task_type TEXT, status TEXT, "
+            "result_ref TEXT, error_msg TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO manual_ai_tasks VALUES "
+            "(1, 88, 'live_advice', 'submitted', NULL, NULL), "
+            "(2, 88, 'live_advice', 'pending', NULL, NULL), "
+            "(3, 88, 'pipeline_decision', 'applied', NULL, NULL)"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    with isolated_engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, status FROM manual_ai_tasks ORDER BY id"
+        )).fetchall()
+    assert rows == [(1, "submitted"), (2, "cancelled"), (3, "applied")]
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+    with pytest.raises(IntegrityError):
+        with isolated_engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO manual_ai_tasks(id, run_id, task_type, status) "
+                "VALUES (4, 88, 'live_advice', 'applying')"
+            ))
+
+
+def test_v36_adds_structured_live_t_accounting_columns(
+    app_module, tmp_path, monkeypatch,
+):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v36.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 35)"))
+        conn.execute(text(
+            "CREATE TABLE live_accounts (id INTEGER PRIMARY KEY, strategy_profile TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE live_trades (id INTEGER PRIMARY KEY, account_id INTEGER)"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    with isolated_engine.connect() as conn:
+        account_columns = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(live_accounts)"))
+        }
+        trade_columns = {
+            row[1] for row in conn.execute(text("PRAGMA table_info(live_trades)"))
+        }
+        indexes = {
+            row[1] for row in conn.execute(text("PRAGMA index_list(live_trades)"))
+        }
+
+    assert {"strategy_code", "core_quantity", "max_t_quantity", "economic_break_even"} <= account_columns
+    assert {
+        "fees", "slippage", "strategy_bucket", "t_matched_quantity", "t_cycle_id",
+    } <= trade_columns
+    assert "ix_live_trades_t_cycle_id" in indexes
+    assert database._get_schema_version() == database.SCHEMA_HEAD

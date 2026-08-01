@@ -42,6 +42,31 @@
         />
       </div>
 
+      <!-- T+0 单独核算，避免与账户总盈亏混淆。 -->
+      <div v-if="hasTradingPlan || tAccounting" class="stat-card" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+          <strong>底仓与 T+0 对账</strong>
+          <span v-if="tAccounting?.basis" style="font-size:12px;color:#909399">{{ tAccounting.basis }}</span>
+        </div>
+        <div class="t-accounting-grid">
+          <div class="t-accounting-item"><span>策略标的</span><strong>{{ account.strategy_code || '未绑定' }}</strong></div>
+          <div class="t-accounting-item"><span>底仓边界</span><strong>{{ fmtQuantity(account.core_quantity) }} 股</strong></div>
+          <div class="t-accounting-item"><span>T 仓上限</span><strong>{{ fmtQuantity(account.max_t_quantity) }} 股</strong></div>
+          <div class="t-accounting-item"><span>经济盈亏平衡</span><strong>{{ fmtPrice(account.economic_break_even) }}</strong></div>
+          <div class="t-accounting-item"><span>T 闭环股数</span><strong>{{ fmtQuantity(tAccounting?.closed_quantity) }} 股</strong></div>
+          <div class="t-accounting-item"><span>T 毛收益</span><strong :class="pnlClass(tAccounting?.gross_pnl)">{{ fmtPnl(tAccounting?.gross_pnl) }}</strong></div>
+          <div class="t-accounting-item">
+            <span>T 净收益</span>
+            <strong v-if="tAccounting?.costs_complete" :class="pnlClass(tAccounting?.net_pnl)">{{ fmtPnl(tAccounting?.net_pnl) }}</strong>
+            <el-tag v-else type="warning" size="small">净收益待核</el-tag>
+          </div>
+        </div>
+        <div v-if="tAccounting && (Number(tAccounting.open_buy_quantity) || Number(tAccounting.open_sell_quantity))"
+             style="font-size:12px;color:#e6a23c;margin-top:10px">
+          尚未闭环：待卖 {{ fmtQuantity(tAccounting.open_buy_quantity) }} 股 / 待回补 {{ fmtQuantity(tAccounting.open_sell_quantity) }} 股
+        </div>
+      </div>
+
       <!-- 最新 AI 建议（含策略思路 + 与前期关系） -->
       <div v-if="advice" class="stat-card" style="margin-bottom:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -251,6 +276,20 @@
                   <span v-else>-</span>
                 </template>
               </el-table-column>
+              <el-table-column label="策略桶 / T计入" width="125">
+                <template #default="{ row }">
+                  <div>{{ strategyBucketLabel(row.strategy_bucket) }}</div>
+                  <div v-if="Number(row.t_matched_quantity) > 0" style="font-size:12px;color:#909399">
+                    T计入 {{ fmtQuantity(row.t_matched_quantity) }} 股
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="费用 / 滑点" width="120">
+                <template #default="{ row }">
+                  <span v-if="hasKnownCosts(row)">{{ fmtPrice(row.fees) }} / {{ fmtPrice(row.slippage) }}</span>
+                  <el-tag v-else size="small" type="warning">待核</el-tag>
+                </template>
+              </el-table-column>
               <el-table-column label="来源" width="70">
                 <template #default="{ row }">
                   <el-tag size="small" :type="row.source === 'trigger_monitor' ? 'success' : (row.source === 'ai' ? 'warning' : 'info')">
@@ -396,6 +435,7 @@ const trades = ref<any[]>([])
 const triggerCandidates = ref<any[]>([])
 const activeTab = ref('holdings')
 const snapshotInfo = ref<any>(null)   // P2-1: 现价时效（has_data/age_seconds/label/is_stale）
+const tAccounting = ref<any>(null)
 
 const refreshing = ref(false)
 const adviceLoading = ref(false)
@@ -429,6 +469,37 @@ const triggerStatusTag = (s: string) => {
 const fmt = (v: any) => {
   const n = Number(v || 0)
   return n > 0 ? n.toFixed(2) : '-'
+}
+
+const fmtPrice = (v: any) => {
+  if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return '-'
+  return Number(v).toFixed(2)
+}
+
+const fmtQuantity = (v: any) => {
+  if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return '-'
+  return Number(v).toLocaleString('zh-CN')
+}
+
+const fmtPnl = (v: any) => {
+  if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return '-'
+  const n = Number(v)
+  return `${n >= 0 ? '+' : ''}${n.toFixed(2)}`
+}
+
+const pnlClass = (v: any) => Number(v) >= 0 ? 'price-up' : 'price-down'
+const hasKnownCosts = (row: any) => row?.fees !== null && row?.fees !== undefined
+  && row?.slippage !== null && row?.slippage !== undefined
+const hasTradingPlan = computed(() => Number(account.value?.core_quantity) > 0
+  || Number(account.value?.max_t_quantity) > 0 || Number(account.value?.economic_break_even) > 0)
+
+const strategyBucketLabel = (bucket: string) => {
+  switch (bucket) {
+    case 'core': return '底仓'
+    case 't': return 'T 仓'
+    case 'mixed': return '底仓 + T'
+    default: return '未标注'
+  }
 }
 
 const fmtTime = (v: string) => {
@@ -485,10 +556,12 @@ const loadAccount = async () => {
       account.value = res.data.account
       holdings.value = res.data.holdings
       snapshotInfo.value = res.data.snapshot ?? null
+      tAccounting.value = res.data.t_accounting ?? null
     } else {
       account.value = null
       holdings.value = []
       snapshotInfo.value = null
+      tAccounting.value = null
     }
   } catch {}
 }
@@ -544,6 +617,7 @@ const onInitAccount = async () => {
     account.value = res.data.account
     holdings.value = res.data.holdings
     snapshotInfo.value = res.data.snapshot ?? null
+    tAccounting.value = res.data.t_accounting ?? null
     trades.value = []
     advices.value = []
     triggerCandidates.value = []
@@ -589,6 +663,7 @@ const onSubmitTrade = async () => {
     account.value = res.data.account
     holdings.value = res.data.holdings
     snapshotInfo.value = res.data.snapshot ?? null
+    tAccounting.value = res.data.t_accounting ?? null
     tradeDialogVisible.value = false
     ElMessage.success('交易已执行')
     loadTrades()
@@ -611,6 +686,7 @@ const onRefreshPrices = async () => {
     account.value = res.data.account
     holdings.value = res.data.holdings
     snapshotInfo.value = res.data.snapshot ?? null
+    tAccounting.value = res.data.t_accounting ?? null
     ElMessage.success(res.message || '已刷新')
   } catch (e: any) {
     ElMessage.error(e.response?.data?.detail || '刷新失败')
@@ -663,3 +739,35 @@ onMounted(async () => {
   }
 })
 </script>
+
+<style scoped>
+.t-accounting-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.t-accounting-item {
+  min-width: 0;
+  padding: 9px 10px;
+  border-radius: 5px;
+  background: #f5f7fa;
+}
+
+.t-accounting-item span {
+  display: block;
+  margin-bottom: 4px;
+  color: #909399;
+  font-size: 12px;
+}
+
+.t-accounting-item strong {
+  font-size: 15px;
+}
+
+@media (max-width: 640px) {
+  .t-accounting-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.analysis import AnalysisRun
-from app.models.live_trading import LiveHolding, LiveTriggerCandidate
+from app.config import settings
+from app.models.live_trading import LiveAccount, LiveHolding, LiveTriggerCandidate
 from app.models.recommendation_outcome import RecommendationOutcome
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
@@ -297,6 +298,29 @@ def diagnostics(db: Session = Depends(get_db)):
         last_error=kline.get("last_error", ""),
     ))
 
+    warmup = kline.get("factor_warmup") or {}
+    warmup_status = str(warmup.get("status") or "unknown")
+    requested = int(warmup.get("requested_count") or 0)
+    remote_complete = int(warmup.get("remote_complete") or 0)
+    if warmup_status in {"completed", "already_completed"}:
+        factor_warmup_status = "ok" if not requested or remote_complete >= requested else "warning"
+        factor_warmup_message = "收盘候选因子预热完成" if factor_warmup_status == "ok" else "收盘候选因子预热完成，但远程覆盖不完整"
+    elif warmup_status == "disabled":
+        factor_warmup_status, factor_warmup_message = "disabled", "收盘候选因子预热已关闭"
+    elif warmup_status in {"failed", "retry_wait"}:
+        factor_warmup_status, factor_warmup_message = "warning", "收盘候选因子预热失败或等待重试"
+    elif warmup_status == "skipped_no_candidates":
+        factor_warmup_status, factor_warmup_message = "unknown", "没有可用于收盘因子预热的阶段候选"
+    else:
+        factor_warmup_status, factor_warmup_message = "unknown", "收盘候选因子预热尚未运行"
+    checks.append(_item(
+        "factor_warmup", "行情", "收盘候选因子预热", factor_warmup_status,
+        factor_warmup_message,
+        observed=remote_complete, expected=requested or None,
+        details=warmup,
+        last_error=warmup.get("error", ""),
+    ))
+
     monitor = get_monitor_status()
     monitor_summary = monitor.get("last_summary") or {}
     last_run = str(monitor.get("last_run_at") or "")
@@ -374,13 +398,26 @@ def diagnostics(db: Session = Depends(get_db)):
     ).scalar() or 0
     tracker_state_error = ""
     try:
-        tracker_state = position_repo.load_full()
-    except position_repo.PositionStateCorruptionError as exc:
+        tracker_state = position_repo.require_tracker_state_ready(
+            db,
+            operation="系统诊断",
+        )
+        if position_repo.state_file_status() == "primary_backup_stale":
+            checks.append(_item(
+                "tracker_state_backup", "交易", "持仓追踪恢复备份", "warning",
+                "主状态可用，但 last-good 备份缺失或落后；业务继续运行，恢复能力已降级",
+                observed="primary_backup_stale",
+                expected="primary 与 last-good 同步",
+            ))
+    except (
+        position_repo.PositionStateCorruptionError,
+        position_repo.PositionStateRecoveryRequiredError,
+    ) as exc:
         tracker_state = {}
         tracker_state_error = str(exc)
         checks.append(_item(
             "tracker_state_file", "交易", "持仓追踪文件", "error",
-            "持仓追踪文件损坏或不可读，已拒绝按空账户继续运行",
+            "持仓追踪状态不可恢复，已拒绝按空账户继续运行",
             observed=tracker_state_error,
             expected="合法 JSON 对象",
             last_error=tracker_state_error,
@@ -432,6 +469,54 @@ def diagnostics(db: Session = Depends(get_db)):
         },
         details={"terminal_history": terminal_counts},
     ))
+
+    live_account = db.query(LiveAccount).filter(LiveAccount.id == 1).first()
+    if live_account:
+        live_holdings = db.query(LiveHolding).filter(
+            LiveHolding.account_id == live_account.id,
+            LiveHolding.quantity > 0,
+        ).all()
+        market_values = [
+            ((row.current_price or row.avg_cost or 0) * row.quantity, row)
+            for row in live_holdings
+        ]
+        holdings_value = sum(value for value, _ in market_values)
+        total_value = holdings_value + float(live_account.cash_balance or 0)
+        max_value, max_holding = max(market_values, default=(0.0, None), key=lambda item: item[0])
+        max_position_pct = max_value / total_value * 100 if total_value > 0 else 0.0
+        cash_pct = float(live_account.cash_balance or 0) / total_value * 100 if total_value > 0 else 0.0
+        core = int(live_account.core_quantity or 0)
+        max_t = int(live_account.max_t_quantity or 0)
+        strategy_code = str(live_account.strategy_code or "").strip()
+        quantity_limit = core + max_t if core > 0 else 0
+        quantity_overrides = [
+            {"code": row.code, "quantity": row.quantity, "limit": quantity_limit}
+            for _, row in market_values
+            if quantity_limit > 0 and row.code == strategy_code and row.quantity > quantity_limit
+        ]
+        concentration_warning = max_position_pct > settings.LIVE_SINGLE_POSITION_WARNING_PCT
+        cash_warning = cash_pct < settings.LIVE_MIN_CASH_BUFFER_PCT
+        live_risk_status = "error" if quantity_overrides else "warning" if concentration_warning or cash_warning else "ok"
+        checks.append(_item(
+            "live_account_risk", "交易", "实盘集中度与底仓/T仓边界", live_risk_status,
+            "持仓超过已配置的底仓与T仓总上限" if quantity_overrides else
+            "单票集中度或现金缓冲超过预警阈值" if concentration_warning or cash_warning else
+            "实盘集中度、现金缓冲和底仓/T仓边界正常",
+            observed={
+                "max_code": max_holding.code if max_holding else "",
+                "max_single_position_pct": round(max_position_pct, 2),
+                "cash_pct": round(cash_pct, 2),
+                "core_quantity": core,
+                "max_t_quantity": max_t,
+                "strategy_code": strategy_code,
+                "quantity_overrides": quantity_overrides,
+            },
+            expected={
+                "max_single_position_pct_lte": settings.LIVE_SINGLE_POSITION_WARNING_PCT,
+                "cash_pct_gte": settings.LIVE_MIN_CASH_BUFFER_PCT,
+                "quantity_lte": quantity_limit or "未配置",
+            },
+        ))
 
     notification = get_notification_config_dict(db)
     webhooks = [x.strip() for x in re.split(r"[\n,;]+", str(notification.get("dingtalk_webhook") or "")) if x.strip()]

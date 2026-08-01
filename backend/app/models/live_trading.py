@@ -18,6 +18,11 @@ class LiveAccount(Base):
     name = Column(String(50), default="实盘模拟账户")
     initial_capital = Column(Float, nullable=False)
     cash_balance = Column(Float, nullable=False)
+    strategy_profile = Column(Text)  # 用户长期有效的底仓/T仓纪律，供建议与复盘共用
+    strategy_code = Column(String(10))
+    core_quantity = Column(Integer, default=0, server_default="0", nullable=False)
+    max_t_quantity = Column(Integer, default=0, server_default="0", nullable=False)
+    economic_break_even = Column(Float)
     created_at = Column(DateTime, default=local_now)
     updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
@@ -47,6 +52,9 @@ class LiveAdvice(Base):
     后续生成会把最近若干条思路喂给 AI，让它辩证判断"延续 / 转向"。
     """
     __tablename__ = "live_advices"
+    __table_args__ = (
+        Index("uq_live_advice_manual_task_id", "manual_task_id", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     account_id = Column(Integer, ForeignKey("live_accounts.id"), index=True, nullable=False)
@@ -59,6 +67,7 @@ class LiveAdvice(Base):
     actions_json = Column(Text)                           # 校验后的 actions 数组
     account_snapshot = Column(Text)                       # 当时账户快照 JSON（cash/total/pos%）
     run_id = Column(Integer)                              # 触发的 pipeline run（pipeline 来源时填）
+    manual_task_id = Column(Integer)
     raw_response = Column(Text)                           # AI 原始返回，便于排查
     # 第三批：连续性补强——AI 主动列出"前期判断中已被验证 / 已被打脸"的论点
     # 都是 JSON list[str]，可空；前端用红绿徽章展示。
@@ -80,6 +89,11 @@ class LiveTrade(Base):
     quantity = Column(Integer, nullable=False)
     amount = Column(Float, nullable=False)        # price * quantity
     realized_pnl = Column(Float)                  # 卖出时记录本笔已实现盈亏
+    fees = Column(Float)                          # 费用未知时必须为 NULL，不能伪装为 0
+    slippage = Column(Float)                      # 可核验滑点金额；未知时为 NULL
+    strategy_bucket = Column(String(20))          # core | t | mixed | unclassified
+    t_matched_quantity = Column(Integer)          # 本笔纳入 T 配对的股数
+    t_cycle_id = Column(String(80), index=True)
     reason = Column(Text)
     source = Column(String(20), default="manual") # manual | ai
     traded_at = Column(DateTime, default=local_now)

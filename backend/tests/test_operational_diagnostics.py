@@ -85,6 +85,59 @@ def test_macro_lpr_uses_latest_trade_date_not_provider_order(monkeypatch):
     }
 
 
+def test_macro_history_uses_only_observations_available_by_target_date(tmp_path, monkeypatch):
+    import sys
+    import pandas as pd
+    from legacy.collectors import macro_collector
+    from legacy.collectors.macro_collector import MacroCollector
+
+    monkeypatch.setattr(macro_collector, "_CACHE_FILE", str(tmp_path / "macro.json"))
+    monkeypatch.setitem(sys.modules, "akshare", SimpleNamespace(
+        macro_china_cpi=lambda: pd.DataFrame([
+            {"月份": "2026年05月份", "全国-当月": 100.1, "全国-同比增长": 0.7, "全国-环比增长": -0.2},
+            {"月份": "2026年06月份", "全国-当月": 100.4, "全国-同比增长": 1.0, "全国-环比增长": -0.1},
+        ]),
+        macro_china_ppi=lambda: pd.DataFrame([
+            {"月份": "2026年05月份", "当月": 98.5, "当月同比增长": -1.5},
+            {"月份": "2026年06月份", "当月": 98.8, "当月同比增长": -1.2},
+        ]),
+        macro_china_pmi=lambda: pd.DataFrame([
+            {"月份": "2026年05月份", "制造业-指数": 49.5, "非制造业-指数": 50.2},
+            {"月份": "2026年06月份", "制造业-指数": 49.8, "非制造业-指数": 50.5},
+        ]),
+        macro_china_lpr=lambda: pd.DataFrame([
+            {"TRADE_DATE": "2026-06-20", "LPR1Y": 3.1, "LPR5Y": 3.6},
+            {"TRADE_DATE": "2026-07-20", "LPR1Y": 3.0, "LPR5Y": 3.5},
+        ]),
+    ))
+
+    data = MacroCollector().collect(target_date=date(2026, 7, 11))
+
+    assert data["cpi"]["date"] == "2026年05月份"
+    assert data["ppi"]["date"] == "2026年05月份"
+    assert data["pmi"]["date"] == "2026年06月份"
+    assert data["lpr"]["date"] == "2026-06-20"
+    assert data["cpi"]["period"] == "2026年05月份"
+    assert data["cpi"]["available_at"] == "2026-06-12T09:30:00"
+    assert data["cpi"]["fetched_at"]
+    assert data["cpi"]["cached"] is False
+
+
+def test_macro_history_rejects_cache_not_available_by_target_date(monkeypatch):
+    from legacy.collectors.macro_collector import MacroCollector
+
+    collector = MacroCollector()
+    monkeypatch.setattr(collector, "_load_cache", lambda: {
+        "cpi": {"date": "2026年07月份", "value": 1.0},
+    })
+    for name in ("_get_cpi", "_get_ppi", "_get_pmi", "_get_lpr"):
+        monkeypatch.setattr(collector, name, lambda **kwargs: {})
+
+    data = collector.collect(target_date=date(2026, 7, 31))
+
+    assert data["cpi"] == {}
+
+
 def test_news_health_marks_records_outside_window_stale(tmp_path, monkeypatch):
     from app.utils.legacy_bridge import init_legacy_path
     from legacy.collectors import news_collector
@@ -157,7 +210,7 @@ def test_diagnostics_requires_admin_and_exposes_checks(client, auth_headers):
     assert {
         "database", "snapshot", "live_prices", "news_sources", "market_sources",
         "macro", "factors", "kline_sync", "trigger_monitor",
-        "trigger_execution_audit",
+        "trigger_execution_audit", "factor_warmup",
     } <= ids
     candidate_check = next(row for row in data["checks"] if row["id"] == "trigger_candidates")
     assert "terminal_history" in candidate_check["details"]

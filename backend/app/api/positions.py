@@ -3,10 +3,11 @@
 import json
 from collections import Counter, defaultdict
 from statistics import median
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, asc
 
+from app.config import settings, tracker_position_strategy_version
 from app.database import get_db
 from app.models.position import Position
 from app.models.kline import StockKline
@@ -17,6 +18,16 @@ from app.repositories import position_repo
 from app.utils.auth import require_admin
 
 router = APIRouter(prefix="/api/positions", tags=["Positions"])
+
+
+def _require_tracker_state(db: Session, operation: str) -> None:
+    try:
+        position_repo.require_tracker_state_ready(db, operation=operation)
+    except (
+        position_repo.PositionStateCorruptionError,
+        position_repo.PositionStateRecoveryRequiredError,
+    ) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 def _num(value, default=None):
@@ -291,6 +302,7 @@ def get_watchlist(db: Session = Depends(get_db)):
 
     同时返回 is_add_position / target_position_id，前端区分 "加仓待执行" vs "新建仓待执行"。
     """
+    _require_tracker_state(db, "读取持仓追踪待买区")
     items = position_repo.list_watchlist(only_active=True)
     snapshot_prices = _latest_snapshot_price_map(db, [w.get("code") for w in items])
     # 用于补充加仓目标持仓的当前信息
@@ -367,6 +379,7 @@ def get_watchlist(db: Session = Depends(get_db)):
 @router.get("/pending-sells")
 def get_pending_sells(db: Session = Depends(get_db)):
     """获取待卖区（卖出/减仓建议，等待盘中分钟监控触发执行）"""
+    _require_tracker_state(db, "读取持仓追踪待卖区")
     items = position_repo.list_pending_sells(only_pending=True)
     snapshot_prices = _latest_snapshot_price_map(db, [s.get("code") for s in items])
     # 同时返回对应持仓的额外信息
@@ -429,6 +442,7 @@ def get_pending_sells(db: Session = Depends(get_db)):
 def get_stats(db: Session = Depends(get_db)):
     """获取持仓统计"""
     open_count = db.query(Position).filter(Position.status == "open").count()
+    _require_tracker_state(db, "读取持仓追踪统计")
     closed_positions = db.query(Position).filter(Position.status == "closed").all()
     closed_count = len(closed_positions)
 
@@ -464,6 +478,15 @@ def get_stats(db: Session = Depends(get_db)):
         "high_medium": _performance_summary(trusted_rows),
         "all": _performance_summary(closed_positions),
     }
+    expected_strategy_version = tracker_position_strategy_version()
+    version_groups = defaultdict(list)
+    for position in closed_positions:
+        version_groups[position.strategy_version or "legacy-unknown"].append(position)
+    version_cohorts = {
+        version: _performance_summary(rows)
+        for version, rows in sorted(version_groups.items())
+    }
+    qualified_closed_count = len(version_groups.get(expected_strategy_version, []))
     attributions = [_position_attribution(db, p) for p in closed_positions]
     attributed = [a for a in attributions if a.get("mfe_pct") is not None]
     benchmark_attributed = [
@@ -535,12 +558,27 @@ def get_stats(db: Session = Depends(get_db)):
         "medium_confidence_count": medium_confidence_count,
         "low_confidence_count": low_confidence_count,
         "performance_groups": performance_groups,
+        "aggregate_scope": "all_historical_positions_including_legacy",
+        "version_cohorts": version_cohorts,
         "risk_budget": performance_groups["all"],
         "trade_attribution": trade_attribution,
         "avg_unrealized_pnl": round(avg_unrealized, 2),
         "watchlist_count": watchlist_count,
         "pending_sells_count": pending_sells_count,
         "horizon_summary": horizon_summary,
+        "measurement_policy": {
+            "version": settings.TRACKER_METRIC_VERSION,
+            "strategy_version": expected_strategy_version,
+            "cost_policy": settings.TRACKER_COST_POLICY,
+            "fees_included": False,
+            "slippage_included": False,
+            "benchmark_policy": settings.TRACKER_BENCHMARK_POLICY,
+            "return_formula": "position_weighted_gross_return_v1",
+            "applies_to": "forward_positions_with_matching_strategy_version",
+            "qualified_closed_count": qualified_closed_count,
+            "legacy_unqualified_closed_count": closed_count - qualified_closed_count,
+            "success_metric_ready": qualified_closed_count > 0,
+        },
     })
 
 

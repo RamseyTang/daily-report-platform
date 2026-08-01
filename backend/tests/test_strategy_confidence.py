@@ -6,13 +6,19 @@ def test_strategy_version_freezes_model_and_thresholds():
 
     version = compose_strategy_version("tracker-v2", "manual/codex", 9.0, 8.0)
 
-    assert version == "tracker-v2|manual/codex|h9|m8"
+    assert version == (
+        "tracker-v2|manual/codex|h9|m8|gross-v1|fees_slippage_excluded|"
+        "matched_board_index_v1"
+    )
 
 
 def test_current_strategy_baseline_is_v2(app_module):
-    from app.config import settings
+    from app.config import settings, tracker_position_strategy_version
 
     assert settings.STRATEGY_VERSION == "tracker-v2"
+    assert tracker_position_strategy_version() == (
+        "tracker-v2|gross-v1|fees_slippage_excluded|matched_board_index_v1"
+    )
 
 
 def test_outcome_backfill_calculates_verified_benchmark_excess(app_module, db):

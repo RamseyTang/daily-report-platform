@@ -150,6 +150,8 @@ class TestLiveTradePriceValidation:
             "price": 10.4, "quantity": 100,  # 偏离 4%
         }, headers=auth_headers)
         assert r.status_code == 200, f"4% 偏离应通过: {r.text}"
+        holding = next(row for row in r.json()["data"]["holdings"] if row["code"] == "TEST01")
+        assert holding["avg_cost"] == 10.0
 
     def test_account_view_syncs_current_price_from_latest_snapshot(self, client, auth_headers):
         """打开实盘账户页时，应把持仓现价从最新 StockSnapshot 同步过来。"""

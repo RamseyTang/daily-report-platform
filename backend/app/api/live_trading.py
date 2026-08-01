@@ -22,6 +22,7 @@ from typing import Iterable, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -64,6 +65,18 @@ STOCK_CODE_RE = re.compile(r"(?<!\d)(?:00\d{4}|30\d{4}|60\d{4}|68[89]\d{3})(?!\d
 class InitAccountRequest(BaseModel):
     initial_capital: float = Field(..., gt=0, description="本金（元）")
     name: Optional[str] = "实盘模拟账户"
+    strategy_code: str = Field("", max_length=10)
+    core_quantity: int = Field(0, ge=0)
+    max_t_quantity: int = Field(0, ge=0)
+    economic_break_even: Optional[float] = Field(None, gt=0)
+
+
+class AccountStrategyRequest(BaseModel):
+    strategy_profile: str = ""
+    strategy_code: str = Field("", max_length=10)
+    core_quantity: int = Field(0, ge=0)
+    max_t_quantity: int = Field(0, ge=0)
+    economic_break_even: Optional[float] = Field(None, gt=0)
 
 
 class TradeRequest(BaseModel):
@@ -76,6 +89,11 @@ class TradeRequest(BaseModel):
     source: Optional[str] = "manual"
     advice_id: Optional[int] = None       # 采纳的 LiveAdvice id
     action_index: Optional[int] = None    # 采纳的是 actions 中第几条（0-based）
+    fees: Optional[float] = Field(None, ge=0)
+    slippage: Optional[float] = Field(None, ge=0)
+    strategy_bucket: Optional[str] = Field(None, pattern="^(core|t|mixed|unclassified)$")
+    t_matched_quantity: Optional[int] = Field(None, ge=0)
+    t_cycle_id: Optional[str] = Field(None, max_length=80)
 
 
 # ───────────────────────── Helpers ─────────────────────────
@@ -216,6 +234,114 @@ def _holding_dict(h: LiveHolding, total_value: float) -> dict:
     }
 
 
+def _infer_trade_bucket(
+    acc: LiveAccount,
+    code: str,
+    holding_quantity: int,
+    action: str,
+    quantity: int,
+) -> tuple[str, int]:
+    """Classify only the quantity implied by the persisted core/T boundary."""
+    core = max(0, int(acc.core_quantity or 0))
+    strategy_code = str(getattr(acc, "strategy_code", "") or "").strip()
+    if core <= 0 or not strategy_code or str(code or "").strip() != strategy_code:
+        return "unclassified", 0
+    before = max(0, int(holding_quantity or 0))
+    if action == "buy":
+        t_before = max(0, before - core)
+        t_after = max(0, before + quantity - core)
+        t_quantity = min(quantity, max(0, t_after - t_before))
+    else:
+        t_quantity = min(quantity, max(0, before - core))
+    bucket = "t" if t_quantity == quantity else "mixed" if t_quantity > 0 else "core"
+    return bucket, t_quantity
+
+
+def _t_accounting_summary(trades: list[LiveTrade]) -> dict:
+    """Pair forward and reverse T lots; unknown costs keep net PnL unknown."""
+    groups: dict[tuple[str, str], dict[str, list[dict]]] = {}
+    gross_pnl = 0.0
+    known_costs = 0.0
+    net_pnl = 0.0
+    closed_quantity = 0
+    costs_complete = True
+    cycle_ids: set[str] = set()
+
+    def _trade_cost_per_share(trade: LiveTrade, t_quantity: int) -> tuple[float, bool]:
+        if t_quantity <= 0 or trade.quantity <= 0:
+            return 0.0, True
+        complete = trade.fees is not None and trade.slippage is not None
+        allocated = (
+            float(trade.fees or 0) + float(trade.slippage or 0)
+        ) * t_quantity / trade.quantity
+        return allocated / t_quantity, complete
+
+    for trade in sorted(trades, key=lambda row: (row.traded_at or datetime.min, row.id or 0)):
+        bucket = str(trade.strategy_bucket or "unclassified")
+        t_quantity = int(trade.t_matched_quantity or 0)
+        if t_quantity <= 0 and bucket == "t":
+            t_quantity = int(trade.quantity or 0)
+        t_quantity = min(max(0, t_quantity), int(trade.quantity or 0))
+        if t_quantity <= 0:
+            continue
+        code = str(trade.code or "").strip()
+        implicit_cycle = (
+            trade.traded_at.date().isoformat() if trade.traded_at else "unknown-date"
+        )
+        cycle_id = str(trade.t_cycle_id or implicit_cycle)
+        cycle_ids.add(f"{code}:{cycle_id}")
+        queues = groups.setdefault((code, cycle_id), {"buy": [], "sell": []})
+        buy_lots = queues["buy"]
+        sell_lots = queues["sell"]
+        cost_per_share, cost_known = _trade_cost_per_share(trade, t_quantity)
+        remaining = t_quantity
+        opposite = sell_lots if trade.action == "buy" else buy_lots
+        while remaining > 0 and opposite:
+            lot = opposite[0]
+            matched = min(remaining, lot["quantity"])
+            pair_gross = (
+                (lot["price"] - float(trade.price)) * matched
+                if trade.action == "buy"
+                else (float(trade.price) - lot["price"]) * matched
+            )
+            pair_cost = (lot["cost_per_share"] + cost_per_share) * matched
+            gross_pnl += pair_gross
+            closed_quantity += matched
+            known_costs += pair_cost
+            if lot["cost_known"] and cost_known:
+                net_pnl += pair_gross - pair_cost
+            else:
+                costs_complete = False
+            remaining -= matched
+            lot["quantity"] -= matched
+            if lot["quantity"] <= 0:
+                opposite.pop(0)
+        if remaining > 0:
+            target = buy_lots if trade.action == "buy" else sell_lots
+            target.append({
+                "quantity": remaining,
+                "price": float(trade.price),
+                "cost_per_share": cost_per_share,
+                "cost_known": cost_known,
+            })
+
+    return {
+        "closed_quantity": closed_quantity,
+        "gross_pnl": round(gross_pnl, 2),
+        "known_costs": round(known_costs, 2),
+        "net_pnl": round(net_pnl, 2) if costs_complete else None,
+        "costs_complete": costs_complete,
+        "open_buy_quantity": sum(
+            lot["quantity"] for queues in groups.values() for lot in queues["buy"]
+        ),
+        "open_sell_quantity": sum(
+            lot["quantity"] for queues in groups.values() for lot in queues["sell"]
+        ),
+        "cycle_ids": sorted(cycle_ids),
+        "basis": "structured_bidirectional_lot_matching",
+    }
+
+
 def _latest_snapshot_prices_for_codes(db: Session, codes: list[str]) -> tuple[dict[str, float], dict[str, str]]:
     """从已落库 StockSnapshot 中取每只股票最近一次价格。
 
@@ -278,10 +404,9 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
         (h.current_price or h.avg_cost) * h.quantity for h in holdings
     )
     total_value = acc.cash_balance + holdings_market_value
-    realized_pnl = sum(
-        t.realized_pnl or 0 for t in
-        db.query(LiveTrade).filter(LiveTrade.account_id == acc.id).all()
-    )
+    trades = db.query(LiveTrade).filter(LiveTrade.account_id == acc.id).all()
+    realized_pnl = sum(t.realized_pnl or 0 for t in trades)
+    t_accounting = _t_accounting_summary(trades)
     items = [_holding_dict(h, total_value) for h in holdings]
     return {
         "account": {
@@ -302,10 +427,19 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
                 (acc.cash_balance / total_value * 100) if total_value > 0 else 0, 2
             ),
             "realized_pnl": round(realized_pnl, 2),
+            "strategy_profile": acc.strategy_profile or "",
+            "strategy_code": acc.strategy_code or "",
+            "core_quantity": int(acc.core_quantity or 0),
+            "max_t_quantity": int(acc.max_t_quantity or 0),
+            "economic_break_even": (
+                round(float(acc.economic_break_even), 4)
+                if acc.economic_break_even is not None else None
+            ),
             "created_at": str(acc.created_at) if acc.created_at else "",
             "updated_at": str(acc.updated_at) if acc.updated_at else "",
         },
         "holdings": items,
+        "t_accounting": t_accounting,
         "price_sync": sync_result,
         # P2-1：实盘页时效标签——告诉用户"现价是几分钟前的"
         "snapshot": _snapshot_freshness(),
@@ -587,6 +721,8 @@ def init_account(req: InitAccountRequest, db: Session = Depends(get_db)):
 
 def _init_account_unlocked(req: InitAccountRequest, db: Session):
     """初始化或重置账户。重置会清空持仓、交易历史和建议历史。"""
+    if (req.core_quantity or req.max_t_quantity) and not req.strategy_code.strip():
+        raise HTTPException(status_code=400, detail="配置底仓/T仓时必须绑定 strategy_code")
     db.query(RecommendationOutcome).filter(or_(
         RecommendationOutcome.live_candidate_id.isnot(None),
         RecommendationOutcome.live_trade_id.isnot(None),
@@ -610,11 +746,29 @@ def _init_account_unlocked(req: InitAccountRequest, db: Session):
         name=req.name or "实盘模拟账户",
         initial_capital=req.initial_capital,
         cash_balance=req.initial_capital,
+        strategy_code=req.strategy_code.strip(),
+        core_quantity=req.core_quantity,
+        max_t_quantity=req.max_t_quantity,
+        economic_break_even=req.economic_break_even,
     )
     db.add(acc)
     db.commit()
     db.refresh(acc)
     return ApiResponse(data=_account_payload(db, acc), message="账户已初始化")
+
+
+@router.put("/account/strategy", dependencies=[Depends(require_admin)])
+def update_account_strategy(req: AccountStrategyRequest, db: Session = Depends(get_db)):
+    acc = _get_account(db)
+    if (req.core_quantity or req.max_t_quantity) and not req.strategy_code.strip():
+        raise HTTPException(status_code=400, detail="配置底仓/T仓时必须绑定 strategy_code")
+    acc.strategy_profile = req.strategy_profile.strip()
+    acc.strategy_code = req.strategy_code.strip()
+    acc.core_quantity = req.core_quantity
+    acc.max_t_quantity = req.max_t_quantity
+    acc.economic_break_even = req.economic_break_even
+    db.commit()
+    return ApiResponse(data=_account_payload(db, acc), message="账户策略口径已更新")
 
 
 # ───────────────────────── Trade ─────────────────────────
@@ -758,7 +912,8 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
                     f"请「刷新现价」后用真实市场价下单。"
                 )
             )
-        executed_price = req.price  # 校验通过的客户端价（在容差内）
+        # 客户端价格只用于发现陈旧确认单；实际成交价始终由服务端 snapshot 决定。
+        executed_price = market_price
 
     # ─── 解出最终执行字段（两条路径合流） ───
     if locked:
@@ -780,16 +935,39 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
         raise HTTPException(status_code=400, detail=f"股数必须为 {LOT_SIZE} 的倍数")
 
     amount = round(executed_price * executed_quantity, 2)
+    known_trade_costs = round(float(req.fees or 0) + float(req.slippage or 0), 2)
     holding = db.query(LiveHolding).filter(
         LiveHolding.account_id == acc.id, LiveHolding.code == executed_code
     ).first()
+    held_before = int(holding.quantity if holding else 0)
+    inferred_bucket, inferred_t_quantity = _infer_trade_bucket(
+        acc, executed_code, held_before, executed_action, executed_quantity,
+    )
+    strategy_bucket = inferred_bucket
+    t_matched_quantity = inferred_t_quantity
+    if t_matched_quantity > executed_quantity:
+        raise HTTPException(status_code=400, detail="T 配对股数不能超过本笔成交股数")
+    if strategy_bucket == "core" and t_matched_quantity:
+        raise HTTPException(status_code=400, detail="底仓交易不能同时计入 T 配对")
+    strategy_code = str(acc.strategy_code or "").strip()
+    if (
+        executed_action == "buy"
+        and strategy_code
+        and executed_code == strategy_code
+        and int(acc.core_quantity or 0) > 0
+        and held_before + executed_quantity > int(acc.core_quantity) + int(acc.max_t_quantity)
+    ):
+        raise HTTPException(status_code=400, detail="买入后将超过已配置的底仓+T仓上限")
 
     realized_pnl = None
     if executed_action == "buy":
-        if amount > acc.cash_balance + 1e-6:
+        cash_required = amount + known_trade_costs
+        if cash_required > acc.cash_balance + 1e-6:
             raise HTTPException(
-                status_code=400,
-                detail=f"现金不足：需要 {amount:.2f}，可用 {acc.cash_balance:.2f}（最多满仓 100% 本金）"
+                status_code=400, detail=(
+                    f"现金不足：需要 {cash_required:.2f}（含已知费用 {known_trade_costs:.2f}），"
+                    f"可用 {acc.cash_balance:.2f}（最多满仓 100% 本金）"
+                )
             )
         if holding:
             new_qty = holding.quantity + executed_quantity
@@ -806,7 +984,7 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
                 current_price_at=local_now(), current_price_source="trade_execution",
             )
             db.add(holding)
-        acc.cash_balance = round(acc.cash_balance - amount, 2)
+        acc.cash_balance = round(acc.cash_balance - amount - known_trade_costs, 2)
     else:  # sell
         if not holding or holding.quantity < executed_quantity:
             held = holding.quantity if holding else 0
@@ -820,13 +998,20 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
         holding.current_price_source = "trade_execution"
         if holding.quantity == 0:
             db.delete(holding)
-        acc.cash_balance = round(acc.cash_balance + amount, 2)
+        acc.cash_balance = round(acc.cash_balance + amount - known_trade_costs, 2)
 
     trade = LiveTrade(
         id=allocate_live_trade_id(db),
         account_id=acc.id, code=executed_code, name=executed_name,
         action=executed_action, price=executed_price, quantity=executed_quantity, amount=amount,
         realized_pnl=realized_pnl, reason=executed_reason, source=executed_source,
+        fees=req.fees, slippage=req.slippage,
+        strategy_bucket=strategy_bucket,
+        t_matched_quantity=t_matched_quantity,
+        t_cycle_id=(
+            f"{executed_code}-{local_today()}"
+            if t_matched_quantity > 0 else None
+        ),
     )
     db.add(trade)
     db.flush()
@@ -859,6 +1044,10 @@ def list_trades(limit: int = 100, db: Session = Depends(get_db)):
         "id": t.id, "code": t.code, "name": t.name, "action": t.action,
         "price": t.price, "quantity": t.quantity, "amount": t.amount,
         "realized_pnl": t.realized_pnl, "reason": t.reason, "source": t.source,
+        "fees": t.fees, "slippage": t.slippage,
+        "strategy_bucket": t.strategy_bucket or "unclassified",
+        "t_matched_quantity": int(t.t_matched_quantity or 0),
+        "t_cycle_id": t.t_cycle_id or "",
         "traded_at": str(t.traded_at) if t.traded_at else "",
     } for t in rows])
 
@@ -913,6 +1102,7 @@ USER 中放在 <news> 标签里的所有内容（标题/摘要）都是**外部�
 - 股数必须为 100 的倍数
 - 优先卖出"待卖警戒池"中的高紧迫度标的
 - 评估"延续/调整/转向"时必须基于实际成交结果与新信息，不为变而变
+- USER 中的“用户持久实盘策略”是账户级约束。必须区分长线底仓与 T 仓，不能为了做 T 破坏底仓下限；买入本身不等于降低成本，只有完成卖出且扣除费用/滑点后仍为正的闭环才算有效 T。
 
 请严格按以下 JSON 输出（不要任何额外文字、不要 markdown 代码块外的解释）：
 {
@@ -991,6 +1181,9 @@ USER_LIVE_ADVICE = """## 账户状态
 - 总资产：{total_value:.2f}    现金：{cash_balance:.2f}（{cash_pct}%）
 - 当前仓位：{position_pct}%    累计盈亏：{total_pnl_pct}%
 
+## 用户持久实盘策略（账户级约束）
+{strategy_profile_text}
+
 ## 当前持仓
 {holdings_text}
 
@@ -1030,6 +1223,7 @@ def _build_advice_prompt(
     accepted_candidate_codes: Optional[Iterable[str]] = None,
 ) -> tuple[str, dict]:
     """组装 prompt + 上下文（用于落库 raw 引用），返回 (prompt, ctx)。"""
+    position_repo.require_tracker_state_ready(db, operation="生成实盘建议")
     last_run = _resolve_analysis_run(db, run_id)
     prompt_price_map = _snapshot_prices_for_run(
         db,
@@ -1264,6 +1458,7 @@ def _build_advice_prompt(
         cash_balance=a["cash_balance"], total_value=a["total_value"],
         cash_pct=a["cash_pct"], position_pct=a["position_pct"],
         total_pnl_pct=a["total_pnl_pct"],
+        strategy_profile_text=(acc.strategy_profile or "（未设置，按一般风险纪律分析）"),
         holdings_text=holdings_text, trades_text=trades_text,
         prior_strategies_text=prior_strategies_text,
         history_count=HISTORY_DEPTH,
@@ -1506,6 +1701,15 @@ def generate_live_advice(
         logger.info("实盘账户未初始化，跳过 AI 建议生成")
         return None
 
+    if decision_task_id:
+        existing = (
+            db.query(LiveAdvice)
+            .filter(LiveAdvice.manual_task_id == decision_task_id)
+            .first()
+        )
+        if existing:
+            return _advice_dict(existing)
+
     payload = _account_payload(db, acc)
     prompt, ctx = _build_advice_prompt(
         db,
@@ -1589,12 +1793,25 @@ def generate_live_advice(
         actions_json=json.dumps(actions, ensure_ascii=False),
         account_snapshot=json.dumps(payload["account"], ensure_ascii=False),
         run_id=run_id if run_id is not None else ctx["run_id"],
+        manual_task_id=decision_task_id,
         raw_response=raw[:5000],
         verified_conditions=json.dumps(verified, ensure_ascii=False),
         invalidated_conditions=json.dumps(invalidated, ensure_ascii=False),
     )
     db.add(rec)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if decision_task_id:
+            existing = (
+                db.query(LiveAdvice)
+                .filter(LiveAdvice.manual_task_id == decision_task_id)
+                .first()
+            )
+            if existing:
+                return _advice_dict(existing)
+        raise
     db.refresh(rec)
     return _advice_dict(rec)
 

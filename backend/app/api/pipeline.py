@@ -116,6 +116,16 @@ def _reconciled_pipeline_state(db: Session) -> dict:
         "persisted_manual_waiting": None,
         "state_recovery_required": False,
     }
+
+    def _manual_task_message(task: ManualAITask) -> str:
+        if task.status == "finalizing":
+            if task.error_msg:
+                return f"手动 AI 收尾失败（task#{task.id}）：{task.error_msg}"
+            return f"正在收尾手动 AI 任务（task#{task.id}）"
+        if task.status == "applying":
+            return f"正在应用手动 AI 任务（task#{task.id}）"
+        return f"等待手动 AI 任务（task#{task.id}）"
+
     if run.status == "completed":
         unfinished_task = (
             db.query(ManualAITask)
@@ -126,7 +136,7 @@ def _reconciled_pipeline_state(db: Session) -> dict:
                     "pipeline_decision",
                     "live_advice",
                 )),
-                ManualAITask.status.in_(("pending", "submitted", "failed")),
+                ManualAITask.status.in_(("pending", "submitted", "applying", "finalizing", "failed")),
             )
             .order_by(desc(ManualAITask.id))
             .first()
@@ -139,7 +149,7 @@ def _reconciled_pipeline_state(db: Session) -> dict:
             }.get(unfinished_task.task_type, 0)
             updates.update(
                 running=False,
-                current_step=f"等待手动 AI 任务（task#{unfinished_task.id}）",
+                current_step=_manual_task_message(unfinished_task),
                 progress=progress,
                 manual_task_id=unfinished_task.id,
                 manual_task_type=unfinished_task.task_type,
@@ -150,7 +160,7 @@ def _reconciled_pipeline_state(db: Session) -> dict:
                     "task_id": unfinished_task.id,
                     "task_type": unfinished_task.task_type,
                     "phase": "database_recovery",
-                    "message": f"等待手动 AI 任务（task#{unfinished_task.id}）",
+                    "message": _manual_task_message(unfinished_task),
                     "at": "",
                 },
             )
@@ -184,12 +194,15 @@ def _reconciled_pipeline_state(db: Session) -> dict:
             progress = int(raw_progress)
         except (TypeError, ValueError):
             progress = int(default_progress or 0)
+        task_id = meta.get("task_id")
+        manual_task = db.get(ManualAITask, task_id) if task_id else None
+        message = _manual_task_message(manual_task) if manual_task and manual_task.status in {"applying", "finalizing"} else meta.get("message") or "等待手动 AI"
         updates.update(
             running=False,
-            current_step=meta.get("message") or "等待手动 AI",
+            current_step=message,
             progress=progress,
-            manual_task_id=meta.get("task_id"),
-            manual_task_type=meta.get("task_type"),
+            manual_task_id=manual_task.id if manual_task else task_id,
+            manual_task_type=(manual_task.task_type if manual_task else meta.get("task_type")),
             paused_run_id=None,
         )
     elif run.status == "paused":

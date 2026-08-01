@@ -1,6 +1,5 @@
 """个股分析 API"""
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import json
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -26,35 +25,17 @@ router = APIRouter(prefix="/api/stock-analysis", tags=["Stock Analysis"])
 def _prepare_manual_stock_input_with_timeout(
     code: str,
     context: str = "",
-    timeout_seconds: int = 8,
 ) -> dict:
-    """Build manual stock-analysis context without letting slow collectors block navigation."""
+    """Build a manual task from persisted evidence only.
 
-    def _build() -> dict:
-        local_db = SessionLocal()
-        try:
-            service = StockAnalysisService()
-            return service.prepare_manual_task_input(local_db, code, context)
-        finally:
-            local_db.close()
-
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(_build)
+    The manual path must not start a collector/factor worker that can outlive
+    the request and contend with task creation on SQLite.
+    """
+    local_db = SessionLocal()
     try:
-        return future.result(timeout=timeout_seconds)
-    except TimeoutError:
-        future.cancel()
-        return {
-            "code": code,
-            "context": context or "",
-            "basic_info": {"code": code},
-            "factor": {},
-            "related_news": [],
-            "history_context": "个股分析上下文采集超时，已先创建手动任务；如需更完整上下文，可稍后重试或补充人工说明。",
-            "context_warning": f"prepare_manual_task_input timeout after {timeout_seconds}s",
-        }
+        return StockAnalysisService().prepare_manual_task_input(local_db, code, context)
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        local_db.close()
 
 
 @router.post("", dependencies=[Depends(require_admin)])

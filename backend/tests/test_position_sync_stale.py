@@ -1,6 +1,6 @@
 """持仓 DB / tracker JSON 同步回归测试。"""
 
-from datetime import date
+from datetime import date, datetime
 import json
 
 
@@ -170,6 +170,7 @@ def test_restore_db_positions_into_tracker_rehydrates_missing_open_and_stale(app
             id="db_open_only", code="000111", name="库里未平仓",
             entry_price=10.0, entry_date=date(2026, 4, 1), report_date=date(2026, 4, 1),
             position_size="轻仓5%", status="open", current_price=10.8, unrealized_pnl=8.0,
+            current_price_at=datetime(2026, 5, 1, 15, 0), current_price_source="snapshot_test",
             days_held=10, last_updated=date(2026, 5, 1), sector="测试板块",
         ),
         Position(
@@ -191,6 +192,9 @@ def test_restore_db_positions_into_tracker_rehydrates_missing_open_and_stale(app
     statuses = {p["id"]: p["status"] for p in tracker.get_open_positions()}
     assert statuses["db_open_only"] == "open"
     assert statuses["db_stale_only"] == "open"
+    restored_open = next(p for p in tracker.get_open_positions() if p["id"] == "db_open_only")
+    assert restored_open["current_price_at"] == "2026-05-01 15:00:00"
+    assert restored_open["current_price_source"] == "snapshot_test"
     row = db.query(Position).filter_by(id="db_stale_only").first()
     assert row.status == "open"
     assert tracker.saved is True
@@ -208,6 +212,7 @@ def test_restore_db_closed_positions_into_tracker_rehydrates_history(app_module,
             id="closed_missing", code="000333", name="缺失平仓",
             entry_price=10.0, entry_date=date(2026, 4, 1), report_date=date(2026, 4, 1),
             status="closed", current_price=11.0, exit_price=11.0,
+            current_price_at=datetime(2026, 4, 10, 15, 0), current_price_source="snapshot_test",
             exit_date=date(2026, 4, 10), exit_reason="止盈",
             realized_pnl=10.0, days_held=9, last_updated=date(2026, 4, 10),
         ),
@@ -238,6 +243,9 @@ def test_restore_db_closed_positions_into_tracker_rehydrates_history(app_module,
     assert restored == 1
     ids = {p["id"] for p in tracker.get_closed_positions()}
     assert ids == {"closed_existing", "closed_missing"}
+    restored_closed = next(p for p in tracker.get_closed_positions() if p["id"] == "closed_missing")
+    assert restored_closed["current_price_at"] == "2026-04-10 15:00:00"
+    assert restored_closed["current_price_source"] == "snapshot_test"
     assert tracker.saved is True
     stats = tracker._data["history_stats"]
     assert stats["total_trades"] == 2

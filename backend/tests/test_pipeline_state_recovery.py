@@ -124,6 +124,68 @@ def test_unapplied_core_task_prevents_false_completed_state(app_module, db):
         _restore_state(_pipeline_state, original)
 
 
+def test_applying_core_task_prevents_false_completed_state(app_module, db):
+    from app.api.pipeline import _reconciled_pipeline_state
+    from app.models.analysis import AnalysisRun
+    from app.models.manual_ai import ManualAITask
+    from app.services.pipeline.state import _pipeline_state
+
+    run = AnalysisRun(run_date=date.today(), status="completed", trigger="manual")
+    db.add(run)
+    db.commit()
+    task = ManualAITask(
+        task_type="live_advice",
+        run_id=run.id,
+        status="applying",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+
+    original = _pipeline_state.copy()
+    try:
+        state = _reconciled_pipeline_state(db)
+
+        assert state["progress"] == 95
+        assert state["progress"] < 100
+        assert state["manual_task_id"] == task.id
+        assert "正在应用" in state["current_step"]
+    finally:
+        _restore_state(_pipeline_state, original)
+
+
+def test_finalizing_core_task_shows_recoverable_finalization_state(app_module, db):
+    from app.api.pipeline import _reconciled_pipeline_state
+    from app.models.analysis import AnalysisRun
+    from app.models.manual_ai import ManualAITask
+    from app.services.pipeline.state import _pipeline_state
+
+    run = AnalysisRun(run_date=date.today(), status="completed", trigger="manual")
+    db.add(run)
+    db.commit()
+    task = ManualAITask(
+        task_type="live_advice",
+        run_id=run.id,
+        status="finalizing",
+        result_ref='{"id": 1}',
+        error_msg="DingTalk timeout",
+    )
+    db.add(task)
+    db.commit()
+
+    original = _pipeline_state.copy()
+    try:
+        state = _reconciled_pipeline_state(db)
+
+        assert state["progress"] == 95
+        assert state["progress"] < 100
+        assert state["manual_task_id"] == task.id
+        assert "收尾失败" in state["current_step"]
+    finally:
+        _restore_state(_pipeline_state, original)
+
+
 def test_cancelled_core_task_does_not_block_completed_run(app_module, db):
     from app.api.pipeline import _reconciled_pipeline_state
     from app.models.analysis import AnalysisRun
@@ -223,6 +285,55 @@ def test_manual_waiting_progress_recovers_from_database(app_module, db):
         assert state["progress"] == 65
         assert state["manual_task_id"] == 188
         assert state["manual_task_type"] == "pipeline_decision"
+    finally:
+        _restore_state(_pipeline_state, original)
+
+
+def test_manual_waiting_shows_applying_task_from_database(app_module, db):
+    from app.api.pipeline import _reconciled_pipeline_state
+    from app.models.analysis import AnalysisRun
+    from app.models.manual_ai import ManualAITask
+    from app.services.pipeline.state import _pipeline_state
+
+    run = AnalysisRun(
+        run_date=date.today(),
+        status="manual_waiting",
+        trigger="manual",
+        error_msg=json.dumps({
+            "__manual_ai__": True,
+            "task_id": 0,
+            "task_type": "pipeline_decision",
+            "message": "等待手动 AI 综合决策",
+            "progress": 65,
+        }),
+    )
+    db.add(run)
+    db.flush()
+    task = ManualAITask(
+        task_type="pipeline_decision",
+        run_id=run.id,
+        status="applying",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.flush()
+    run.error_msg = json.dumps({
+        "__manual_ai__": True,
+        "task_id": task.id,
+        "task_type": "pipeline_decision",
+        "message": f"等待手动 AI 综合决策（task#{task.id}）",
+        "progress": 65,
+    })
+    db.commit()
+
+    original = _pipeline_state.copy()
+    try:
+        state = _reconciled_pipeline_state(db)
+
+        assert state["progress"] == 65
+        assert state["manual_task_id"] == task.id
+        assert "正在应用" in state["current_step"]
     finally:
         _restore_state(_pipeline_state, original)
 

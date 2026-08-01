@@ -74,6 +74,7 @@ def build_tracker_today_context(
         live_holdings: 当前实盘持仓，用于筛出今日 hold/reduce/sell 的相关交集
         run_id: 指定分析 run；为空则取最新 completed run
     """
+    position_repo.require_tracker_state_ready(db, operation="生成 tracker 摘要")
     if run_id is None:
         run = (
             db.query(AnalysisRun)

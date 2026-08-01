@@ -29,6 +29,8 @@
           <el-select v-model="filters.status" size="small" placeholder="状态" clearable @change="loadTasks">
             <el-option label="待提交" value="pending" />
             <el-option label="已提交" value="submitted" />
+            <el-option label="应用中" value="applying" />
+            <el-option label="正在收尾" value="finalizing" />
             <el-option label="已应用" value="applied" />
             <el-option label="失败" value="failed" />
             <el-option label="已取消" value="cancelled" />
@@ -52,7 +54,7 @@
           <div class="task-meta">
             run#{{ task.run_id || '—' }} · {{ task.created_at?.slice(0, 19) || '—' }}
           </div>
-          <div v-if="task.error_msg" class="task-error">{{ task.error_msg }}</div>
+          <div v-if="taskWarning(task)" class="task-error">{{ taskWarning(task) }}</div>
         </button>
       </div>
 
@@ -68,6 +70,15 @@
               <el-tag :type="statusType(selected.status)">{{ statusText(selected.status) }}</el-tag>
             </div>
           </div>
+
+          <el-alert
+            v-if="selectedWarning"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-top: 12px"
+            :title="selectedWarning"
+          />
 
           <div v-if="hasScoringThresholds" class="scoring-threshold-panel">
             <div>
@@ -189,17 +200,18 @@
                 type="textarea"
                 :rows="18"
                 spellcheck="false"
+                :disabled="isActionLocked"
                 placeholder="粘贴 JSON 输出"
               />
             </el-tab-pane>
           </el-tabs>
 
           <div class="actions">
-            <el-button :loading="submitting" @click="submitOutput">提交 JSON</el-button>
-            <el-button type="success" :loading="applying" :disabled="!canApply" @click="applyTask">
+            <el-button :loading="submitting" :disabled="isActionLocked" @click="submitOutput">提交 JSON</el-button>
+            <el-button type="success" :loading="applying" :disabled="!canApply || isActionLocked" @click="applyTask">
               应用入库
             </el-button>
-            <el-button type="danger" plain :disabled="selected.status === 'applied'" @click="cancelTask">
+            <el-button type="danger" plain :disabled="isActionLocked || ['applying', 'finalizing', 'applied'].includes(selected.status)" @click="cancelTask">
               取消任务
             </el-button>
           </div>
@@ -265,6 +277,9 @@ const applying = ref(false)
 const refreshingAudit = ref(false)
 
 const canApply = computed(() => selected.value && ['submitted', 'failed'].includes(selected.value.status))
+const isProcessing = computed(() => ['applying', 'finalizing'].includes(selected.value?.status))
+const isActionLocked = computed(() => isProcessing.value || submitting.value || applying.value)
+const selectedWarning = computed(() => selected.value ? taskWarning(selected.value) : '')
 const inputPayload = computed(() => selected.value?.input_json || {})
 const scoringConfig = computed(() => inputPayload.value?.scoring_config || {})
 const scoringThresholds = computed(() => scoringConfig.value?.thresholds || {})
@@ -320,11 +335,17 @@ function taskName(type: string) {
 }
 
 function statusText(status: string) {
-  return ({ pending: '待提交', submitted: '已提交', applied: '已应用', failed: '失败', cancelled: '已取消' } as any)[status] || status
+  return ({ pending: '待提交', submitted: '已提交', applying: '应用中', finalizing: '正在收尾', applied: '已应用', failed: '失败', cancelled: '已取消' } as any)[status] || status
 }
 
 function statusType(status: string) {
-  return ({ pending: 'warning', submitted: 'primary', applied: 'success', failed: 'danger', cancelled: 'info' } as any)[status] || 'info'
+  return ({ pending: 'warning', submitted: 'primary', applying: 'warning', finalizing: 'primary', applied: 'success', failed: 'danger', cancelled: 'info' } as any)[status] || 'info'
+}
+
+function taskWarning(task: any) {
+  if (task?.error_msg) return '系统处理出现异常，请刷新确认状态；若持续存在，请查看系统诊断。'
+  if (task?.notification_state === 'unknown') return '通知结果未确认，请勿重复应用；可刷新后再确认。'
+  return ''
 }
 
 async function loadModes() {

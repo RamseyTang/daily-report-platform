@@ -17,9 +17,11 @@ os.environ.setdefault("MODEL_NAME", "test-model")
 os.environ["DAILY_KLINE_SYNC_ENABLED"] = "0"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
-_TEST_DB_FILE = os.path.join(tempfile.gettempdir(), "daily_report_test.db")
-if os.path.exists(_TEST_DB_FILE):
-    os.remove(_TEST_DB_FILE)
+_TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"daily_report_test_{os.getpid()}.db")
+for _suffix in ("", "-wal", "-shm"):
+    _path = f"{_TEST_DB_FILE}{_suffix}"
+    if os.path.exists(_path):
+        os.remove(_path)
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_FILE}"
 
 # 让测试目录上一级（backend/）在 sys.path 上

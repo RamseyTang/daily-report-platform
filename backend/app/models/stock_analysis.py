@@ -1,15 +1,19 @@
 """个股分析模型"""
 
-from sqlalchemy import Column, Integer, String, Date, DateTime, Text
+from sqlalchemy import Column, Integer, String, Date, DateTime, Text, Index
 from app.database import Base
 from app.utils.time_utils import local_now
 
 
 class StockAnalysis(Base):
     __tablename__ = "stock_analyses"
+    __table_args__ = (
+        Index("uq_stock_analysis_manual_task_id", "manual_task_id", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     code = Column(String(10), nullable=False, index=True)
+    manual_task_id = Column(Integer)
     name = Column(String(50))
     analysis_date = Column(Date, nullable=False)
     request_context = Column(Text)

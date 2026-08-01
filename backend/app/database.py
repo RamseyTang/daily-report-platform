@@ -14,16 +14,36 @@
   - 起始 v=1 含项目历史所有改动（首次启用版本号时一次性补登）
 """
 
-from sqlalchemy import create_engine, text, inspect
+from sqlalchemy import create_engine, event, text, inspect
 from sqlalchemy.orm import sessionmaker, DeclarativeBase
 
 from app.config import settings
 
+_IS_SQLITE = settings.DATABASE_URL.startswith("sqlite")
 engine = create_engine(
     settings.DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
+    connect_args={"check_same_thread": False, "timeout": 5} if _IS_SQLITE else {},
     echo=False,
 )
+
+
+if _IS_SQLITE:
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_connection(dbapi_connection, _connection_record):
+        """Make short concurrent reads/writes wait instead of failing immediately."""
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout = 5000")
+        finally:
+            cursor.close()
+
+
+def _ensure_sqlite_wal():
+    """Enable WAL once during app initialization; non-SQLite databases are untouched."""
+    if not _IS_SQLITE:
+        return
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA journal_mode=WAL")
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -44,7 +64,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 32   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 37   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -90,6 +110,7 @@ def init_db():
         stock_analysis, live_trading, recommendation_outcome,
         daily_retrospect, factor, manual_ai, kline, post_exit_outcome,
     )
+    _ensure_sqlite_wal()
     Base.metadata.create_all(bind=engine)
     _migrate_runtime_columns()
 
@@ -1279,6 +1300,116 @@ def _migrate_runtime_columns():
         _ensure_column("live_trigger_candidates", "account_epoch", "DATETIME")
         _set_schema_version(32)
         log.info("[schema] 升级到 v32（账户重置代际栅栏）")
+
+    if v < 33:
+        _ensure_column("manual_ai_tasks", "apply_token", "TEXT")
+        _ensure_column("manual_ai_tasks", "applying_at", "DATETIME")
+        _ensure_column("manual_ai_tasks", "notification_state", "TEXT DEFAULT 'pending'")
+        _ensure_column("live_advices", "manual_task_id", "INTEGER")
+        _ensure_column("stock_analyses", "manual_task_id", "INTEGER")
+        with engine.begin() as conn:
+            # Partial historical schema fixtures may not contain every newer
+            # business table. Migrations must remain safe for those databases.
+            if inspect(engine).has_table("live_advices"):
+                conn.execute(text("""
+                    UPDATE live_advices
+                    SET manual_task_id = NULL
+                    WHERE manual_task_id IS NOT NULL
+                      AND id NOT IN (
+                          SELECT MIN(id) FROM live_advices
+                          WHERE manual_task_id IS NOT NULL
+                          GROUP BY manual_task_id
+                      )
+                """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_live_advice_manual_task_id
+                    ON live_advices(manual_task_id)
+                """))
+            if inspect(engine).has_table("stock_analyses"):
+                conn.execute(text("""
+                    UPDATE stock_analyses
+                    SET manual_task_id = NULL
+                    WHERE manual_task_id IS NOT NULL
+                      AND id NOT IN (
+                          SELECT MIN(id) FROM stock_analyses
+                          WHERE manual_task_id IS NOT NULL
+                          GROUP BY manual_task_id
+                      )
+                """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_analysis_manual_task_id
+                    ON stock_analyses(manual_task_id)
+                """))
+        _set_schema_version(33)
+        log.info("[schema] 升级到 v33（手动任务可恢复应用/结果唯一）")
+
+    if v < 34:
+        if insp.has_table("manual_ai_tasks"):
+            with engine.begin() as conn:
+                # Preserve the task carrying the most business progress, not
+                # merely the newest id. Older duplicates remain as cancelled
+                # audit records and are never deleted.
+                conn.execute(text("""
+                    WITH ranked AS (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY run_id, task_type
+                                   ORDER BY
+                                       CASE WHEN COALESCE(result_ref, '') <> '' THEN 1 ELSE 0 END DESC,
+                                       CASE status
+                                           WHEN 'finalizing' THEN 4
+                                           WHEN 'applying' THEN 3
+                                           WHEN 'submitted' THEN 2
+                                           WHEN 'pending' THEN 1
+                                           ELSE 0
+                                       END DESC,
+                                       id DESC
+                               ) AS rn
+                        FROM manual_ai_tasks
+                        WHERE run_id IS NOT NULL
+                          AND status IN ('pending','submitted','applying','finalizing')
+                    )
+                    UPDATE manual_ai_tasks
+                    SET status = 'cancelled',
+                        error_msg = COALESCE(error_msg, '同一 run/stage 存在较新活动任务，迁移时已取消')
+                    WHERE id IN (SELECT id FROM ranked WHERE rn > 1)
+                """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_manual_ai_active_run_task
+                    ON manual_ai_tasks(run_id, task_type)
+                    WHERE run_id IS NOT NULL
+                      AND status IN ('pending','submitted','applying','finalizing')
+                """))
+        _set_schema_version(34)
+        log.info("[schema] 升级到 v34（同一 run/stage 活动手动任务唯一）")
+
+    if v < 35:
+        _ensure_column("live_accounts", "strategy_profile", "TEXT")
+        _set_schema_version(35)
+        log.info("[schema] 升级到 v35（实盘账户持久策略档案）")
+
+    if v < 36:
+        _ensure_column("live_accounts", "core_quantity", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column("live_accounts", "max_t_quantity", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column("live_accounts", "economic_break_even", "FLOAT")
+        _ensure_column("live_trades", "fees", "FLOAT")
+        _ensure_column("live_trades", "slippage", "FLOAT")
+        _ensure_column("live_trades", "strategy_bucket", "TEXT")
+        _ensure_column("live_trades", "t_matched_quantity", "INTEGER")
+        _ensure_column("live_trades", "t_cycle_id", "TEXT")
+        if inspect(engine).has_table("live_trades"):
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_live_trades_t_cycle_id "
+                    "ON live_trades(t_cycle_id)"
+                ))
+        _set_schema_version(36)
+        log.info("[schema] 升级到 v36（实盘底仓/T仓与交易成本结构化审计）")
+
+    if v < 37:
+        _ensure_column("live_accounts", "strategy_code", "TEXT")
+        _set_schema_version(37)
+        log.info("[schema] 升级到 v37（实盘底仓/T仓边界绑定单一股票）")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

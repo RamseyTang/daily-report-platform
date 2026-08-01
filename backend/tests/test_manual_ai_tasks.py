@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import date
 
 import pytest
@@ -434,8 +435,21 @@ def test_manual_pipeline_decision_blocks_buy_without_trigger_contract(app_module
         apply_task(db, task.id, push_dingtalk=False)
 
     db.refresh(task)
-    assert task.status == "submitted"
+    assert task.status == "failed"
     assert "buy_candidate_missing_contract_fields" in (task.error_msg or "")
+
+    retried = submit_task(db, task.id, {
+        "summary": [],
+        "risks": [],
+        "operations": [],
+        "review_result": {
+            "hold_reviews": [],
+            "reduce_recommendations": [],
+            "sell_recommendations": [],
+        },
+        "rec_result": {"buy_recommendations": []},
+    })
+    assert retried.status == "submitted"
 
 
 def test_manual_pipeline_decision_blocks_breakout_without_confirmation(app_module):
@@ -996,7 +1010,7 @@ def test_refresh_manual_task_audit_endpoint(app_module, db, client, auth_headers
     assert data["output_json"] is None
 
 
-def test_create_task_refreshes_pending_but_not_submitted(app_module, db):
+def test_create_task_versions_changed_pending_input_and_preserves_submitted(app_module, db):
     from app.services.manual_ai_service import (
         TASK_LIVE_ADVICE,
         create_task,
@@ -1016,7 +1030,9 @@ def test_create_task_refreshes_pending_but_not_submitted(app_module, db):
         input_json={"version": 2},
     )
 
-    assert refreshed.id == pending.id
+    db.refresh(pending)
+    assert refreshed.id != pending.id
+    assert pending.status == "cancelled"
     assert refreshed.input_json
     assert '"version": 2' in refreshed.input_json
 
@@ -1028,9 +1044,532 @@ def test_create_task_refreshes_pending_but_not_submitted(app_module, db):
         input_json={"version": 3},
     )
 
-    assert newer.id != refreshed.id
-    assert newer.status == "pending"
-    assert '"version": 3' in newer.input_json
+    assert newer.id == refreshed.id
+    assert newer.status == "submitted"
+    assert '"version": 2' in newer.input_json
+
+
+def test_create_task_dedupes_active_pipeline_task_without_overwriting_submission(app_module, db):
+    from app.services import manual_ai_service
+
+    task = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=991001,
+        input_json={"version": 1},
+        dedupe_active=True,
+    )
+    manual_ai_service.submit_task(db, task.id, {"summary": "已提交"})
+
+    same = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=991001,
+        input_json={"version": 2},
+        dedupe_active=True,
+    )
+
+    assert same.id == task.id
+    assert same.status == "submitted"
+    assert '"version": 1' in same.input_json
+
+
+def test_new_task_supersedes_failed_same_stage(app_module, db):
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+
+    failed = ManualAITask(
+        task_type=manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=991002,
+        status="failed",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(failed)
+    db.commit()
+
+    replacement = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=991002,
+        input_json={"version": 2},
+    )
+
+    db.refresh(failed)
+    assert replacement.id != failed.id
+    assert failed.status == "cancelled"
+    with pytest.raises(manual_ai_service.ManualTaskStateConflictError):
+        manual_ai_service.submit_task(db, failed.id, {})
+
+
+def test_apply_heartbeat_advances_lease_timestamp(app_module, db, monkeypatch):
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+    from app.utils.time_utils import local_now
+
+    task = ManualAITask(
+        task_type=manual_ai_service.TASK_STOCK_ANALYSIS,
+        status="applying",
+        apply_token="heartbeat-owner",
+        applying_at=local_now(),
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+    original_at = task.applying_at
+    monkeypatch.setattr(manual_ai_service, "APPLY_HEARTBEAT_SECONDS", 0.01)
+
+    heartbeat = manual_ai_service._start_apply_heartbeat(task.id, "heartbeat-owner")
+    try:
+        time.sleep(0.05)
+    finally:
+        manual_ai_service._stop_apply_heartbeat(heartbeat)
+    db.expire_all()
+    refreshed = db.get(ManualAITask, task.id)
+    assert refreshed.applying_at > original_at
+
+
+def test_generate_api_live_advice_reuses_decision_task_record(app_module, db, monkeypatch):
+    from app.api import live_trading
+    from app.models.live_trading import LiveAccount, LiveAdvice
+    from app.models.manual_ai import ManualAITask
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    from collectors.stock_universe import StockUniverse
+
+    account = db.get(LiveAccount, live_trading.ACCOUNT_ID)
+    if not account:
+        account = LiveAccount(
+            id=live_trading.ACCOUNT_ID,
+            name="测试账户",
+            initial_capital=100000,
+            cash_balance=100000,
+        )
+        db.add(account)
+    task = ManualAITask(task_type="pipeline_decision", status="applying", input_json="{}")
+    db.add(task)
+    db.commit()
+
+    calls = []
+    monkeypatch.setattr(
+        live_trading,
+        "_build_advice_prompt",
+        lambda *_args, **_kwargs: ("prompt", {"run_id": None, "prior_advice_id": None}),
+    )
+
+    def fake_call(_db, _prompt):
+        calls.append("ai")
+        return "{}", {"summary": "观望", "actions": []}
+
+    monkeypatch.setattr(live_trading, "_call_and_parse_ai_advice", fake_call)
+    monkeypatch.setattr(StockUniverse, "get_market_snapshot", lambda *_args, **_kwargs: {})
+
+    first = live_trading.generate_live_advice(
+        db, source="pipeline", decision_task_id=task.id,
+    )
+    second = live_trading.generate_live_advice(
+        db, source="pipeline", decision_task_id=task.id,
+    )
+
+    assert first["id"] == second["id"]
+    assert calls == ["ai"]
+    assert db.query(LiveAdvice).filter(LiveAdvice.manual_task_id == task.id).count() == 1
+
+
+def test_apply_task_is_idempotent_and_rejects_inflight_retry(app_module, db, monkeypatch):
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+
+    calls = []
+
+    def fake_apply(_db, _task, _output):
+        calls.append("applied")
+        return {"record_id": 7, "status": "saved"}
+
+    monkeypatch.setattr(manual_ai_service, "_apply_stock_analysis", fake_apply)
+    task = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_STOCK_ANALYSIS,
+        input_json={},
+        dedupe_pending=False,
+    )
+    manual_ai_service.submit_task(db, task.id, {})
+
+    first = manual_ai_service.apply_task(db, task.id, push_dingtalk=False)
+    second = manual_ai_service.apply_task(db, task.id, push_dingtalk=False)
+
+    assert first == second == {"record_id": 7, "status": "saved"}
+    assert calls == ["applied"]
+    db.refresh(task)
+    assert task.status == "applied"
+
+    inflight = ManualAITask(
+        task_type=manual_ai_service.TASK_STOCK_ANALYSIS,
+        status="applying",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(inflight)
+    db.commit()
+
+    with pytest.raises(manual_ai_service.ManualTaskApplyingError, match="正在应用"):
+        manual_ai_service.apply_task(db, inflight.id, push_dingtalk=False)
+    assert calls == ["applied"]
+
+
+def test_cancel_manual_task_rejects_inflight_apply(app_module, db, client, auth_headers):
+    from app.models.manual_ai import ManualAITask
+    from app.services.manual_ai_service import TASK_STOCK_ANALYSIS
+
+    task = ManualAITask(
+        task_type=TASK_STOCK_ANALYSIS,
+        status="applying",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+
+    submit_response = client.put(
+        f"/api/manual-ai/tasks/{task.id}/submit",
+        headers=auth_headers,
+        json={"output": {}},
+    )
+    refresh_response = client.post(
+        f"/api/manual-ai/tasks/{task.id}/refresh-audit",
+        headers=auth_headers,
+    )
+    apply_response = client.post(f"/api/manual-ai/tasks/{task.id}/apply", headers=auth_headers)
+    response = client.post(f"/api/manual-ai/tasks/{task.id}/cancel", headers=auth_headers)
+
+    assert submit_response.status_code == 409
+    assert refresh_response.status_code == 409
+    assert apply_response.status_code == 409
+    assert response.status_code == 409
+    db.refresh(task)
+    assert task.status == "applying"
+
+
+def test_manual_task_writes_reject_applied_state(app_module, db, client, auth_headers):
+    from app.models.manual_ai import ManualAITask
+    from app.services.manual_ai_service import TASK_STOCK_ANALYSIS
+
+    task = ManualAITask(
+        task_type=TASK_STOCK_ANALYSIS,
+        status="applied",
+        input_json='{"original": true}',
+        output_json='{"original": true}',
+        result_ref='{"record_id": 1}',
+    )
+    db.add(task)
+    db.commit()
+
+    submit_response = client.put(
+        f"/api/manual-ai/tasks/{task.id}/submit",
+        headers=auth_headers,
+        json={"output": {"overwritten": True}},
+    )
+    refresh_response = client.post(
+        f"/api/manual-ai/tasks/{task.id}/refresh-audit",
+        headers=auth_headers,
+    )
+    cancel_response = client.post(f"/api/manual-ai/tasks/{task.id}/cancel", headers=auth_headers)
+
+    assert submit_response.status_code == refresh_response.status_code == cancel_response.status_code == 409
+    db.refresh(task)
+    assert task.status == "applied"
+    assert task.output_json == '{"original": true}'
+
+
+def test_apply_task_second_session_cannot_duplicate_side_effect(app_module, db, monkeypatch):
+    from app.database import SessionLocal
+    from app.services import manual_ai_service
+
+    calls = []
+    task = manual_ai_service.create_task(
+        db, manual_ai_service.TASK_STOCK_ANALYSIS, input_json={}, dedupe_pending=False,
+    )
+    manual_ai_service.submit_task(db, task.id, {})
+
+    def fake_apply(_db, _task, _output):
+        other = SessionLocal()
+        try:
+            with pytest.raises(manual_ai_service.ManualTaskApplyingError):
+                manual_ai_service.apply_task(other, task.id, push_dingtalk=False)
+        finally:
+            other.close()
+        calls.append("once")
+        return {"record_id": 8}
+
+    monkeypatch.setattr(manual_ai_service, "_apply_stock_analysis", fake_apply)
+    assert manual_ai_service.apply_task(db, task.id, push_dingtalk=False) == {"record_id": 8}
+    assert calls == ["once"]
+
+
+def test_stale_apply_can_be_taken_over_but_old_token_cannot_write(app_module, db, monkeypatch):
+    from datetime import timedelta
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+    from app.utils.time_utils import local_now
+
+    task = ManualAITask(
+        task_type=manual_ai_service.TASK_STOCK_ANALYSIS,
+        status="applying",
+        apply_token="old-owner",
+        applying_at=local_now() - timedelta(seconds=manual_ai_service.APPLY_LEASE_SECONDS + 1),
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+    monkeypatch.setattr(
+        manual_ai_service,
+        "_apply_stock_analysis",
+        lambda _db, _task, _output: {"record_id": 9},
+    )
+
+    assert manual_ai_service.apply_task(db, task.id, push_dingtalk=False) == {"record_id": 9}
+    with pytest.raises(manual_ai_service.ManualTaskApplyingError, match="接管"):
+        manual_ai_service._mark_task_failed(db, task.id, "old-owner", "old write")
+    db.refresh(task)
+    assert task.status == "applied"
+    assert task.result_ref == '{"record_id": 9}'
+
+
+def test_live_advice_finalize_retry_reuses_one_durable_record(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.models.live_trading import LiveAdvice
+    from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
+    db.add(run)
+    db.commit()
+    task = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=run.id,
+        input_json={"source": "pipeline"},
+        dedupe_pending=False,
+    )
+    manual_ai_service.submit_task(db, task.id, {"source": "pipeline", "actions": []})
+
+    def fake_apply(_db, applied_task, _output, **_kwargs):
+        record = LiveAdvice(
+            account_id=1,
+            source="pipeline",
+            manual_task_id=applied_task.id,
+            actions_json="[]",
+            account_snapshot="{}",
+        )
+        _db.add(record)
+        _db.commit()
+        _db.refresh(record)
+        return {"id": record.id}
+
+    calls = []
+
+    def fake_finalize(_db, _run_id, _advice, **kwargs):
+        calls.append("finalize")
+        if len(calls) == 1:
+            raise RuntimeError("temporary finalize failure")
+        kwargs["notification_after"]("skipped")
+        return {"status": "completed"}
+
+    monkeypatch.setattr(manual_ai_service, "_apply_live_advice", fake_apply)
+    import app.services.pipeline_service as pipeline_service
+    monkeypatch.setattr(pipeline_service, "finalize_manual_pipeline_after_live_advice", fake_finalize)
+
+    with pytest.raises(RuntimeError, match="temporary finalize failure"):
+        manual_ai_service.apply_task(db, task.id, push_dingtalk=False)
+    db.refresh(task)
+    assert task.status == "finalizing"
+    assert task.error_msg
+    assert db.query(LiveAdvice).filter(LiveAdvice.manual_task_id == task.id).count() == 1
+
+    result = manual_ai_service.apply_task(db, task.id, push_dingtalk=False)
+    db.refresh(task)
+    assert result["pipeline_finalize"]["status"] == "completed"
+    assert task.status == "applied"
+    assert calls == ["finalize", "finalize"]
+    assert db.query(LiveAdvice).filter(LiveAdvice.manual_task_id == task.id).count() == 1
+
+
+def test_unknown_notification_retry_finishes_pipeline_without_resending(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.models.live_trading import LiveAdvice
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
+    db.add(run)
+    db.flush()
+    task = ManualAITask(
+        task_type=manual_ai_service.TASK_LIVE_ADVICE,
+        run_id=run.id,
+        status="finalizing",
+        apply_token="abandoned-owner",
+        applying_at=None,
+        notification_state="unknown",
+        result_ref='{"id": 7001}',
+        error_msg="finalize interrupted after notification attempt",
+        input_json='{"source": "pipeline"}',
+        output_json="{}",
+    )
+    db.add(task)
+    db.flush()
+    db.add(LiveAdvice(
+        id=7001,
+        account_id=1,
+        source="pipeline",
+        run_id=run.id,
+        manual_task_id=task.id,
+        actions_json="[]",
+        account_snapshot="{}",
+    ))
+    db.commit()
+
+    calls = []
+
+    def fake_finalize(_db, _run_id, _advice, **kwargs):
+        calls.append(kwargs)
+        return {"status": "completed"}
+
+    import app.services.pipeline_service as pipeline_service
+    monkeypatch.setattr(pipeline_service, "finalize_manual_pipeline_after_live_advice", fake_finalize)
+
+    result = manual_ai_service.apply_task(db, task.id, push_dingtalk=True)
+
+    db.refresh(task)
+    assert result["pipeline_finalize"]["status"] == "completed"
+    assert task.status == "applied"
+    assert task.notification_state == "unknown"
+    assert len(calls) == 1
+    assert calls[0]["push_dingtalk"] is False
+    assert calls[0]["notification_before"] is None
+    assert calls[0]["notification_after"] is None
+
+
+def test_pipeline_decision_finalize_retry_does_not_resend_notification(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="completed", trigger="manual")
+    db.add(run)
+    db.flush()
+    task = ManualAITask(
+        task_type=manual_ai_service.TASK_PIPELINE_DECISION,
+        run_id=run.id,
+        status="finalizing",
+        apply_token="abandoned-owner",
+        notification_state="pending",
+        result_ref='{"status":"completed","live_advice":{}}',
+        error_msg="resume finalization",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+
+    calls = []
+
+    def fake_finalize(_db, _run_id, _advice, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            kwargs["notification_before"]()
+            raise RuntimeError("crash after notification attempt")
+        return {"status": "completed"}
+
+    import app.services.pipeline_service as pipeline_service
+    monkeypatch.setattr(pipeline_service, "finalize_manual_pipeline_after_live_advice", fake_finalize)
+
+    with pytest.raises(RuntimeError, match="crash after notification"):
+        manual_ai_service.apply_task(db, task.id, push_dingtalk=True)
+    db.refresh(task)
+    assert task.status == "finalizing"
+    assert task.notification_state == "unknown"
+
+    result = manual_ai_service.apply_task(db, task.id, push_dingtalk=True)
+    db.refresh(task)
+    assert result["pipeline_finalize"]["status"] == "completed"
+    assert task.status == "applied"
+    assert len(calls) == 2
+    assert calls[1]["push_dingtalk"] is False
+    assert calls[1]["notification_before"] is None
+
+
+def test_phase_c_partial_delivery_is_not_retried(app_module, db, monkeypatch):
+    from app.models.manual_ai import ManualAITask
+    from app.services import manual_ai_service
+
+    task = ManualAITask(
+        task_type=manual_ai_service.TASK_PHASE_C,
+        status="finalizing",
+        apply_token="abandoned-owner",
+        notification_state="pending",
+        result_ref=json.dumps({
+            "id": 1,
+            "date": "2026-07-28",
+            "run_date": "2026-07-28",
+            "mode": "trading_day",
+            "verdict": "测试",
+            "highlights": [],
+            "lessons": [],
+            "tomorrow_focus": [],
+            "metrics": {},
+            "retrospect_sections": {},
+        }, ensure_ascii=False),
+        error_msg="resume finalization",
+        input_json="{}",
+        output_json="{}",
+    )
+    db.add(task)
+    db.commit()
+
+    calls = []
+
+    def fake_push(*_args, **_kwargs):
+        calls.append("push")
+        return {"delivered": 1, "expected": 2, "failed": 1}
+
+    import app.services.phase_c_service as phase_c_service
+    monkeypatch.setattr(phase_c_service, "_push_to_dingtalk", fake_push)
+
+    with pytest.raises(RuntimeError, match="投递不完整"):
+        manual_ai_service.apply_task(db, task.id, push_dingtalk=True)
+    db.refresh(task)
+    assert task.status == "finalizing"
+    assert task.notification_state == "unknown"
+
+    result = manual_ai_service.apply_task(db, task.id, push_dingtalk=True)
+    db.refresh(task)
+    assert result["date"] == "2026-07-28"
+    assert task.status == "applied"
+    assert calls == ["push"]
+
+
+def test_manual_stock_analysis_task_id_is_unique(app_module, db):
+    from app.models.manual_ai import ManualAITask
+    from app.models.stock_analysis import StockAnalysis
+    from app.services.stock_analysis_service import StockAnalysisService
+
+    input_data = {
+        "code": "600001",
+        "basic_info": {"code": "600001", "name": "测试股"},
+        "factor": {},
+        "related_news": [],
+    }
+    task = ManualAITask(task_type="stock_analysis", status="submitted")
+    db.add(task)
+    db.commit()
+    service = StockAnalysisService()
+    first = service.save_manual_analysis(db, input_data, {"recommendation": "观望"}, manual_task_id=task.id)
+    second = service.save_manual_analysis(db, input_data, {"recommendation": "观望"}, manual_task_id=task.id)
+
+    assert first["id"] == second["id"]
+    assert db.query(StockAnalysis).filter(StockAnalysis.manual_task_id == task.id).count() == 1
 
 
 def test_build_phase_c_input_uses_latest_completed_run_only(app_module, db):

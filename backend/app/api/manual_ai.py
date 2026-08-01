@@ -8,6 +8,7 @@ from app.schemas.common import ApiResponse
 from app.services.config_service import get_ai_mode_config_dict, update_configs_batch
 from app.services.manual_ai_service import (
     VALID_TASK_TYPES,
+    ManualTaskStateConflictError,
     apply_task,
     build_manual_state_audit,
     create_task,
@@ -80,9 +81,6 @@ def refresh_task_audit(task_id: int, db: Session = Depends(get_db)):
     task = db.get(ManualAITask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status == "cancelled":
-        raise HTTPException(status_code=409, detail="已取消任务不能刷新状态")
-
     try:
         input_json = task_to_dict(task, include_payload=True).get("input_json") or {}
         if not isinstance(input_json, dict):
@@ -95,9 +93,24 @@ def refresh_task_audit(task_id: int, db: Session = Depends(get_db)):
         )
         from app.services.manual_ai_service import _json_dumps
 
-        task.input_json = _json_dumps(input_json)
+        updated = (
+            db.query(ManualAITask)
+            .filter(
+                ManualAITask.id == task_id,
+                ManualAITask.status.in_(("pending", "submitted", "failed")),
+            )
+            .update({ManualAITask.input_json: _json_dumps(input_json)}, synchronize_session=False)
+        )
         db.commit()
-        db.refresh(task)
+        db.expire_all()
+        task = db.get(ManualAITask, task_id)
+        if not updated:
+            if task and task.status in {"applying", "finalizing"}:
+                raise HTTPException(status_code=409, detail="任务正在应用或收尾，不能刷新状态审计")
+            raise HTTPException(status_code=409, detail=f"当前状态不能刷新状态审计: {task.status if task else '不存在'}")
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"刷新状态审计失败：{e}")
@@ -129,6 +142,8 @@ def create_manual_task(body: dict, db: Session = Depends(get_db)):
 def submit_manual_task(task_id: int, body: dict, db: Session = Depends(get_db)):
     try:
         task = submit_task(db, task_id, body.get("output"))
+    except ManualTaskStateConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ApiResponse(data=task_to_dict(task, include_payload=True))
@@ -142,6 +157,8 @@ def apply_manual_task(
 ):
     try:
         result = apply_task(db, task_id, push_dingtalk=push_dingtalk)
+    except ManualTaskStateConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
     return ApiResponse(data=result)
@@ -152,9 +169,19 @@ def cancel_manual_task(task_id: int, db: Session = Depends(get_db)):
     task = db.get(ManualAITask, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status == "applied":
-        raise HTTPException(status_code=409, detail="已应用任务不能取消")
-    task.status = "cancelled"
+    updated = (
+        db.query(ManualAITask)
+        .filter(
+            ManualAITask.id == task_id,
+            ManualAITask.status.in_(("pending", "submitted", "failed")),
+        )
+        .update({ManualAITask.status: "cancelled"}, synchronize_session=False)
+    )
     db.commit()
-    db.refresh(task)
+    db.expire_all()
+    task = db.get(ManualAITask, task_id)
+    if not updated:
+        if task and task.status in {"applying", "finalizing"}:
+            raise HTTPException(status_code=409, detail="正在应用或收尾的任务不能取消")
+        raise HTTPException(status_code=409, detail=f"当前状态不能取消: {task.status if task else '不存在'}")
     return ApiResponse(data=task_to_dict(task, include_payload=False))

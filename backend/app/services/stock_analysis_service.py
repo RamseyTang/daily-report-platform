@@ -5,10 +5,10 @@
 
 import json
 import logging
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Optional
 
-from sqlalchemy import desc
+from sqlalchemy import desc, or_
 from sqlalchemy.orm import Session
 
 from app.utils.legacy_bridge import init_legacy_path
@@ -78,12 +78,20 @@ class StockAnalysisService:
         init_legacy_path()
 
     def prepare_manual_task_input(self, db: Session, code: str, context: str = "") -> dict:
-        """构建手动个股分析上下文，不调用 AI。"""
-        basic_info, factor_map, selected_news, history_context = self._collect_stock_context(
-            db, code, context
+        """Build a manual task from evidence already persisted before this request.
+
+        Unlike the API analysis path, manual work must remain a fast read-only
+        operation.  It intentionally does not refresh a universe, rebuild
+        factors, or read collector caches.
+        """
+        news_window_end = local_now()
+        target_date = latest_trading_day_on_or_before(local_today())
+        basic_info, factor_map, selected_news, history_context = self._collect_persisted_stock_context(
+            db,
+            code,
+            as_of_date=target_date,
+            news_window_end=news_window_end,
         )
-        if basic_info.get("error"):
-            return basic_info
         return {
             "code": code,
             "context": context or "",
@@ -93,15 +101,173 @@ class StockAnalysisService:
             "history_context": history_context,
         }
 
-    def save_manual_analysis(self, db: Session, input_data: dict, ai_result: dict) -> dict:
+    def _collect_persisted_stock_context(
+        self,
+        db: Session,
+        code: str,
+        *,
+        as_of_date: date,
+        news_window_end: datetime,
+    ) -> tuple[dict, dict, list, str]:
+        """Read a point-in-time context without network calls or DB writes."""
+        from app.models.factor import StockFactor
+        from app.models.snapshot import StockSnapshot
+
+        snapshot_row = (
+            db.query(StockSnapshot)
+              .filter(
+                  StockSnapshot.code == code,
+                  StockSnapshot.date <= as_of_date,
+                  StockSnapshot.price.isnot(None),
+                  StockSnapshot.price > 0,
+                  or_(StockSnapshot.created_at.is_(None), StockSnapshot.created_at <= news_window_end),
+                  or_(StockSnapshot.captured_at.is_(None), StockSnapshot.captured_at <= news_window_end),
+                  or_(StockSnapshot.quote_at.is_(None), StockSnapshot.quote_at <= news_window_end),
+              )
+              .order_by(desc(StockSnapshot.date), desc(StockSnapshot.quote_at), desc(StockSnapshot.id))
+              .first()
+        )
+        window_end_text = news_window_end.isoformat(timespec="seconds")
+        if not snapshot_row:
+            basic_info = {
+                "code": code,
+                "name": "",
+                "price": None,
+                "change_pct": None,
+                "pe": None,
+                "pb": None,
+                "mkt_cap": None,
+                "high_52w": None,
+                "low_52w": None,
+                "market_snapshot_date": "",
+                "quote_at": "",
+                "price_source": "",
+                "factor_date": "",
+                "news_window_end": window_end_text,
+                "data_status": "market_snapshot_missing",
+                "data_warning": f"截至 {as_of_date} 未找到已落库的有效行情快照",
+            }
+            selected_news = self._find_related_news(
+                db, code, "", as_of=news_window_end, db_only=True,
+            )[:5]
+            return (
+                basic_info,
+                {},
+                selected_news,
+                self._build_history_context(db, code, None, as_of=news_window_end),
+            )
+
+        snapshot_date = snapshot_row.date
+        factor_row = (
+            db.query(StockFactor)
+              .filter(
+                  StockFactor.code == code,
+                  StockFactor.date == snapshot_date,
+                  or_(StockFactor.created_at.is_(None), StockFactor.created_at <= news_window_end),
+                  or_(StockFactor.updated_at.is_(None), StockFactor.updated_at <= news_window_end),
+              )
+              .first()
+        )
+        factor_map = {}
+        factor_warning = ""
+        if factor_row:
+            future_as_of = [
+                key for key in (
+                    "technical_as_of", "money_flow_as_of", "finance_as_of", "roe_as_of"
+                )
+                if getattr(factor_row, key) is not None
+                and getattr(factor_row, key) > snapshot_date
+            ]
+            if future_as_of:
+                factor_warning = "factor_as_of_future:" + ",".join(future_as_of)
+                factor_row = None
+        if factor_row:
+            # Reuse the standard serialized factor shape; this helper is pure
+            # and only converts the already-persisted ORM row.
+            from app.services.factor_service import _row_to_dict
+            factor_map[code] = _row_to_dict(factor_row)
+
+        quote_at = snapshot_row.quote_at
+        basic_info = {
+            "code": code,
+            "name": snapshot_row.name or "",
+            "price": snapshot_row.price,
+            "change_pct": snapshot_row.change_pct,
+            "pe": snapshot_row.pe,
+            "pb": snapshot_row.pb,
+            "mkt_cap": (
+                round(snapshot_row.mkt_cap / 1e8, 2)
+                if snapshot_row.mkt_cap and snapshot_row.mkt_cap > 1e6
+                else snapshot_row.mkt_cap
+            ),
+            "high_52w": snapshot_row.high_52w,
+            "low_52w": snapshot_row.low_52w,
+            "market_snapshot_date": str(snapshot_date),
+            "quote_at": quote_at.isoformat(timespec="seconds") if quote_at else "",
+            "price_source": snapshot_row.source or "",
+            "factor_date": str(factor_row.date) if factor_row else "",
+            "news_window_end": window_end_text,
+            "data_status": "ok" if snapshot_date == as_of_date else "market_snapshot_stale",
+        }
+        missing = []
+        if snapshot_date < as_of_date:
+            missing.append(f"market_snapshot_stale:{snapshot_date}")
+        if not quote_at:
+            missing.append("quote_at_missing")
+        if not snapshot_row.source:
+            missing.append("price_source_missing")
+        if not factor_row:
+            missing.append(factor_warning or "same_day_factor_missing")
+        if missing:
+            basic_info["data_warning"] = "数据缺失: " + ", ".join(missing)
+
+        selected_news = self._find_related_news(
+            db,
+            code,
+            snapshot_row.name or "",
+            as_of=news_window_end,
+            db_only=True,
+        )[:5]
+        history_context = self._build_history_context(
+            db,
+            code,
+            snapshot_row.price,
+            as_of=news_window_end,
+        )
+        return basic_info, factor_map, selected_news, history_context
+
+    def save_manual_analysis(
+        self,
+        db: Session,
+        input_data: dict,
+        ai_result: dict,
+        *,
+        manual_task_id: int | None = None,
+    ) -> dict:
         """保存手动个股分析输出，字段口径与 analyze_stock 保持一致。"""
         basic_info = input_data.get("basic_info") or {}
         selected_news = input_data.get("related_news") or []
         code = input_data.get("code") or basic_info.get("code") or ""
         if not code:
             raise ValueError("缺少股票代码")
+        if manual_task_id:
+            existing = (
+                db.query(StockAnalysis)
+                .filter(StockAnalysis.manual_task_id == manual_task_id)
+                .first()
+            )
+            if existing:
+                return {
+                    "id": existing.id,
+                    "basic_info": basic_info,
+                    "factor": input_data.get("factor", {}),
+                    "related_news": selected_news,
+                    "ai_verdict": ai_result,
+                    "analysis_date": str(existing.analysis_date),
+                }
         analysis_record = StockAnalysis(
             code=code,
+            manual_task_id=manual_task_id,
             name=basic_info.get("name", ""),
             analysis_date=local_today(),
             request_context=input_data.get("context", ""),
@@ -271,15 +437,19 @@ class StockAnalysisService:
             except Exception:
                 return "因子缺失"
 
-    def _build_history_context(self, db: Session, code: str, current_price) -> str:
+    def _build_history_context(
+        self,
+        db: Session,
+        code: str,
+        current_price,
+        *,
+        as_of: datetime | None = None,
+    ) -> str:
         """最近个股分析只取摘要，给 AI 连续性但不喂历史全文。"""
-        records = (
-            db.query(StockAnalysis)
-              .filter(StockAnalysis.code == code)
-              .order_by(desc(StockAnalysis.created_at), desc(StockAnalysis.id))
-              .limit(3)
-              .all()
-        )
+        query = db.query(StockAnalysis).filter(StockAnalysis.code == code)
+        if as_of is not None:
+            query = query.filter(StockAnalysis.created_at <= as_of)
+        records = query.order_by(desc(StockAnalysis.created_at), desc(StockAnalysis.id)).limit(3).all()
         if not records:
             return "暂无历史分析"
 
@@ -317,7 +487,15 @@ class StockAnalysisService:
             )
         return "\n".join(lines)
 
-    def _find_related_news(self, db: Session, code: str, name: str) -> list:
+    def _find_related_news(
+        self,
+        db: Session,
+        code: str,
+        name: str,
+        *,
+        as_of: datetime | None = None,
+        db_only: bool = False,
+    ) -> list:
         """
         从数据库查找相关新闻。
 
@@ -327,8 +505,6 @@ class StockAnalysisService:
                 过滤，limit 30。命中精准 + I/O 减少 6+ 倍 + 不再加载无关数据。
         SQLAlchemy 参数化绑定，避免 SQL 注入；name 含 % 等特殊字符时也安全。
         """
-        from sqlalchemy import or_
-
         # 构造 LIKE 条件：code 必查，name 在非空时再加
         like_filters = [
             AnalyzedNews.title.like(f"%{code}%"),
@@ -337,12 +513,20 @@ class StockAnalysisService:
         if name:
             like_filters.append(AnalyzedNews.title.like(f"%{name}%"))
 
-        query = (
-            db.query(AnalyzedNews)
-              .filter(AnalyzedNews.score >= 6.0, or_(*like_filters))
-              .order_by(AnalyzedNews.score.desc())
-              .limit(30)
+        query = db.query(AnalyzedNews).filter(
+            AnalyzedNews.score >= 6.0,
+            or_(*like_filters),
         )
+        if as_of is not None:
+            # A task's news cutoff is immutable.  Unknown publication times are
+            # omitted rather than pretending they were known before the task.
+            query = query.filter(
+                AnalyzedNews.pub_time.isnot(None),
+                AnalyzedNews.pub_time <= as_of,
+                AnalyzedNews.created_at.isnot(None),
+                AnalyzedNews.created_at <= as_of,
+            )
+        query = query.order_by(AnalyzedNews.score.desc()).limit(30)
 
         results = [
             {
@@ -356,8 +540,9 @@ class StockAnalysisService:
             for news in query.all()
         ]
 
-        # 如果数据库没有足够结果，从今天的新闻缓存搜索
-        if len(results) < 3:
+        # API analysis may fall back to cached raw news.  Manual tasks are
+        # intentionally DB-only so their input remains point-in-time and read-only.
+        if not db_only and len(results) < 3:
             try:
                 from collectors.news_collector import NewsCollector
                 collector = NewsCollector()

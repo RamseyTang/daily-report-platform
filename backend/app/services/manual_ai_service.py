@@ -11,10 +11,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from sqlalchemy import desc
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.analysis import AnalysisRun
@@ -40,6 +43,22 @@ VALID_TASK_TYPES = {
     TASK_PHASE_C,
     TASK_STOCK_ANALYSIS,
 }
+
+# A manual apply can include remote snapshots and pipeline persistence. Keep the
+# lease above normal worst-case latency so a slow, healthy worker is not taken
+# over while it can still commit side effects.
+APPLY_LEASE_SECONDS = 1800
+APPLY_HEARTBEAT_SECONDS = 30
+_APPLY_LOCKS: dict[int, threading.Lock] = {}
+_APPLY_LOCKS_GUARD = threading.Lock()
+
+
+class ManualTaskStateConflictError(ValueError):
+    """A concurrent request advanced the manual task beyond this write."""
+
+
+class ManualTaskApplyingError(ManualTaskStateConflictError):
+    """The task was claimed by another apply request and has side effects in flight."""
 
 SERENITY_MANUAL_GUIDE = {
     "principle": "Serenity 口径：先证明真实瓶颈/催化存在，再判断 A 股映射、可交易性、反证和执行节奏；不要把新闻热度直接等同于买入理由。",
@@ -279,6 +298,7 @@ def _live_account_audit(db: Session) -> dict:
             "total_value": account.get("total_value", 0),
             "cash_pct": account.get("cash_pct", 0),
             "position_pct": account.get("position_pct", 0),
+            "strategy_profile": account.get("strategy_profile", ""),
             "updated_at": str(acc.updated_at) if acc.updated_at else "",
             "holdings": payload.get("holdings") or [],
             "snapshot": payload.get("snapshot") or {},
@@ -289,10 +309,12 @@ def _live_account_audit(db: Session) -> dict:
         return {}
 
 
-def _tracker_state_audit() -> dict:
+def _tracker_state_audit(db: Session) -> dict:
     """Snapshot the tracker JSON source of truth for self-contained manual tasks."""
     try:
         from app.repositories import position_repo
+
+        position_repo.require_tracker_state_ready(db, operation="手动任务状态审计")
 
         open_rows = []
         for p in position_repo.list_open()[:200]:
@@ -401,8 +423,16 @@ def _tracker_state_audit() -> dict:
             },
         }
     except Exception as e:
-        logger.debug(f"[manual-ai] tracker state audit failed: {e}")
-        return {"open_positions": [], "active_watchlist": [], "pending_sells": [], "counts": {}}
+        # Do not silently turn a lost runtime state into a zero-position audit.
+        logger.warning(f"[manual-ai] tracker state audit unavailable: {e}")
+        return {
+            "state_error": str(e),
+            "recovery_required": True,
+            "open_positions": [],
+            "active_watchlist": [],
+            "pending_sells": [],
+            "counts": None,
+        }
 
 
 def _latest_live_advice_audit(db: Session, run_id: Optional[int]) -> dict:
@@ -608,7 +638,7 @@ def build_manual_state_audit(
     run = db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first() if run_id else None
     audit_anchor_date = run.run_date if run and run.run_date else local_today()
     live_account = _live_account_audit(db)
-    tracker_state = _tracker_state_audit()
+    tracker_state = _tracker_state_audit(db)
     latest_advice = _latest_live_advice_audit(db, run_id)
     strict_run_scope = task_type == TASK_PHASE_C
     candidates = _trigger_candidates_audit(
@@ -792,6 +822,8 @@ def task_to_dict(task: ManualAITask, include_payload: bool = True) -> dict:
         "status": task.status,
         "input_ref": _json_loads(task.input_ref, task.input_ref),
         "result_ref": _json_loads(task.result_ref, task.result_ref),
+        "applying_at": str(task.applying_at) if task.applying_at else "",
+        "notification_state": task.notification_state or "pending",
         "schema_version": task.schema_version,
         "error_msg": task.error_msg or "",
         "created_at": str(task.created_at) if task.created_at else "",
@@ -814,14 +846,20 @@ def create_task(
     input_json: Any = None,
     schema_version: int = 1,
     dedupe_pending: bool = True,
+    dedupe_active: bool = False,
 ) -> ManualAITask:
     if task_type not in VALID_TASK_TYPES:
         raise ValueError(f"未知手动任务类型: {task_type}")
+    if task_type == TASK_PIPELINE_DECISION:
+        from app.repositories import position_repo
 
-    if dedupe_pending:
+        position_repo.require_tracker_state_ready(db, operation="创建手动综合决策任务")
+
+    if dedupe_pending or dedupe_active:
+        statuses = ("pending", "submitted", "applying", "finalizing") if dedupe_active else ("pending",)
         q = db.query(ManualAITask).filter(
             ManualAITask.task_type == task_type,
-            ManualAITask.status == "pending",
+            ManualAITask.status.in_(statuses),
         )
         if run_id is None:
             q = q.filter(ManualAITask.run_id.is_(None))
@@ -829,12 +867,62 @@ def create_task(
             q = q.filter(ManualAITask.run_id == run_id)
         existing = q.order_by(desc(ManualAITask.id)).first()
         if existing:
-            existing.input_ref = _json_dumps(input_ref or {})
-            existing.input_json = _json_dumps(input_json or {})
-            existing.schema_version = schema_version
+            # Never mutate a task payload underneath an open browser/Codex
+            # session. Equal input reuses the task; changed input creates a new
+            # version and preserves the old row as superseded audit history.
+            if existing.status != "pending":
+                return existing
+            same_input = (
+                existing.input_ref == _json_dumps(input_ref or {})
+                and existing.input_json == _json_dumps(input_json or {})
+                and existing.schema_version == schema_version
+            )
+            if same_input:
+                return existing
+            # The stage context changed before submission. Preserve the old row
+            # as audit history and create a new version rather than mutating the
+            # payload underneath an open browser page.
+            replaced = (
+                db.query(ManualAITask)
+                .filter(ManualAITask.id == existing.id, ManualAITask.status == "pending")
+                .update({
+                    ManualAITask.status: "cancelled",
+                    ManualAITask.error_msg: "同一流程阶段输入已更新，已由新任务替代",
+                }, synchronize_session=False)
+            )
             db.commit()
-            db.refresh(existing)
-            return existing
+            if not replaced:
+                db.expire_all()
+                current = db.get(ManualAITask, existing.id)
+                if current and current.status in {"submitted", "applying", "finalizing"}:
+                    return current
+
+    if run_id is not None:
+        db.query(ManualAITask).filter(
+            ManualAITask.run_id == run_id,
+            ManualAITask.task_type == task_type,
+            ManualAITask.status == "failed",
+        ).update({
+            ManualAITask.status: "cancelled",
+            ManualAITask.error_msg: "同一流程阶段已创建替代任务",
+        }, synchronize_session=False)
+        db.commit()
+
+    # v34 enforces one active task per run/stage for every caller, including
+    # older call sites that only requested pending de-duplication.
+    if run_id is not None:
+        active = (
+            db.query(ManualAITask)
+            .filter(
+                ManualAITask.run_id == run_id,
+                ManualAITask.task_type == task_type,
+                ManualAITask.status.in_(("pending", "submitted", "applying", "finalizing")),
+            )
+            .order_by(desc(ManualAITask.id))
+            .first()
+        )
+        if active:
+            return active
 
     task = ManualAITask(
         task_type=task_type,
@@ -845,7 +933,26 @@ def create_task(
         schema_version=schema_version,
     )
     db.add(task)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Another request created the same active run/stage after our lookup.
+        # Return that durable winner instead of leaking a duplicate task.
+        if run_id is not None:
+            winner = (
+                db.query(ManualAITask)
+                .filter(
+                    ManualAITask.run_id == run_id,
+                    ManualAITask.task_type == task_type,
+                    ManualAITask.status.in_(("pending", "submitted", "applying", "finalizing")),
+                )
+                .order_by(desc(ManualAITask.id))
+                .first()
+            )
+            if winner:
+                return winner
+        raise
     db.refresh(task)
     return task
 
@@ -870,67 +977,487 @@ def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     task = db.get(ManualAITask, task_id)
     if not task:
         raise ValueError("任务不存在")
-    if task.status not in {"pending", "submitted", "failed"}:
-        raise ValueError(f"当前状态不能提交: {task.status}")
 
     parsed = _parse_output(output)
-    task.output_json = _json_dumps(parsed)
-    task.status = "submitted"
-    task.submitted_at = local_now()
-    task.error_msg = None
-    db.commit()
-    db.refresh(task)
-    return task
+    if task.status == "failed" and _has_active_replacement(db, task):
+        raise ManualTaskStateConflictError("该失败任务已有替代任务，请使用最新任务")
+    try:
+        updated = (
+            db.query(ManualAITask)
+            .filter(
+                ManualAITask.id == task_id,
+                ManualAITask.status.in_(("pending", "submitted", "failed")),
+            )
+            .update({
+                ManualAITask.output_json: _json_dumps(parsed),
+                ManualAITask.status: "submitted",
+                ManualAITask.submitted_at: local_now(),
+                ManualAITask.error_msg: None,
+            }, synchronize_session=False)
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ManualTaskStateConflictError("该任务已有同阶段替代任务，请使用最新任务") from exc
+    db.expire_all()
+    task = db.get(ManualAITask, task_id)
+    if updated:
+        return task
+    if task and task.status == "applying":
+        raise ManualTaskApplyingError("任务正在应用，不能覆盖提交内容")
+    raise ManualTaskStateConflictError(f"当前状态不能提交: {task.status if task else '不存在'}")
 
 
 def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict:
-    task = db.get(ManualAITask, task_id)
-    if not task:
-        raise ValueError("任务不存在")
-    if task.status not in {"submitted", "failed"}:
-        raise ValueError("任务需要先提交 output_json 才能应用")
-
-    output = _json_loads(task.output_json, None)
-    if output is None:
-        raise ValueError("output_json 为空或无法解析")
-    _ensure_task_audit_fresh_for_apply(db, task)
-    input_data = _json_loads(task.input_json, {})
-    red_lights = _manual_red_light_issues(task.task_type, output, input_data if isinstance(input_data, dict) else {})
-    if red_lights:
-        task.error_msg = _json_dumps({
-            "red_lights": red_lights,
-            "message": "手动输出触发红灯检查，请修正 JSON 后重新提交。",
-        })
-        db.commit()
-        preview = "；".join(str(x.get("message") or x.get("type")) for x in red_lights[:3])
-        raise ValueError(f"手动输出触发红灯检查：{preview}")
-
+    """Serialize a task inside the local process, then use the DB lease as recovery fence."""
+    with _APPLY_LOCKS_GUARD:
+        task_lock = _APPLY_LOCKS.setdefault(task_id, threading.Lock())
+    if not task_lock.acquire(blocking=False):
+        raise ManualTaskApplyingError("任务正在应用，请勿重复请求")
     try:
+        return _apply_task_claimed(db, task_id, push_dingtalk=push_dingtalk)
+    finally:
+        task_lock.release()
+        with _APPLY_LOCKS_GUARD:
+            if _APPLY_LOCKS.get(task_id) is task_lock:
+                _APPLY_LOCKS.pop(task_id, None)
+
+
+def _apply_task_claimed(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict:
+    task, token, resume_finalizing = _claim_task_apply(db, task_id)
+    if task.status == "applied":
+        result = _json_loads(task.result_ref, None)
+        if result is None:
+            raise ValueError("已应用任务缺少 result_ref，不能安全重试")
+        return result
+
+    finalizing_started = resume_finalizing
+    failure_error_msg = None
+    heartbeat = _start_apply_heartbeat(task_id, token)
+    try:
+        if resume_finalizing:
+            return _resume_task_finalization(
+                db, task, token, push_dingtalk=push_dingtalk,
+            )
+
+        output = _json_loads(task.output_json, None)
+        if output is None:
+            raise ValueError("output_json 为空或无法解析")
+        _ensure_task_audit_fresh_for_apply(db, task)
+        input_data = _json_loads(task.input_json, {})
+        red_lights = _manual_red_light_issues(
+            task.task_type,
+            output,
+            input_data if isinstance(input_data, dict) else {},
+        )
+        if red_lights:
+            failure_error_msg = _json_dumps({
+                "red_lights": red_lights,
+                "message": "手动输出触发红灯检查，请修正 JSON 后重新提交。",
+            })
+            preview = "；".join(str(x.get("message") or x.get("type")) for x in red_lights[:3])
+            raise ValueError(f"手动输出触发红灯检查：{preview}")
         if task.task_type == TASK_PIPELINE_SCORING:
             result = _apply_pipeline_scoring(db, task, output)
         elif task.task_type == TASK_PIPELINE_DECISION:
-            result = _apply_pipeline_decision(db, task, output, push_dingtalk=push_dingtalk)
+            result = _apply_pipeline_decision(db, task, output, push_dingtalk=False)
+            if result.get("status") == "completed":
+                _mark_task_finalizing(db, task.id, token, result)
+                finalizing_started = True
+                task = db.get(ManualAITask, task.id)
+                return _resume_task_finalization(
+                    db, task, token, push_dingtalk=push_dingtalk,
+                )
         elif task.task_type == TASK_LIVE_ADVICE:
-            result = _apply_live_advice(db, task, output, push_dingtalk=push_dingtalk)
+            result = _apply_live_advice(db, task, output, push_dingtalk=False)
+            _mark_task_finalizing(db, task.id, token, result)
+            finalizing_started = True
+            task = db.get(ManualAITask, task.id)
+            return _resume_task_finalization(
+                db, task, token, push_dingtalk=push_dingtalk,
+            )
         elif task.task_type == TASK_PHASE_C:
-            result = _apply_phase_c(db, task, output, push_dingtalk=push_dingtalk)
+            result = _apply_phase_c(db, task, output, push_dingtalk=False)
+            _mark_task_finalizing(db, task.id, token, result)
+            finalizing_started = True
+            task = db.get(ManualAITask, task.id)
+            return _resume_task_finalization(
+                db, task, token, push_dingtalk=push_dingtalk,
+            )
         elif task.task_type == TASK_STOCK_ANALYSIS:
             result = _apply_stock_analysis(db, task, output)
         else:
             raise ValueError(f"未知任务类型: {task.task_type}")
-        task.status = "applied"
-        task.applied_at = local_now()
-        task.result_ref = _json_dumps(result)
-        task.error_msg = None
-        db.commit()
-        db.refresh(task)
+        _mark_task_applied(db, task.id, token, result, status="applying")
         return result
     except Exception as e:
-        task.status = "failed"
-        task.error_msg = str(e)
-        db.commit()
-        logger.error(f"[manual-ai] apply failed task#{task.id}: {e}", exc_info=True)
+        db.rollback()
+        if finalizing_started:
+            _mark_task_finalizing_error(db, task_id, token, str(e))
+        else:
+            _mark_task_failed(db, task_id, token, failure_error_msg or str(e))
+        logger.error(f"[manual-ai] apply failed task#{task_id}: {e}", exc_info=True)
         raise
+    finally:
+        _stop_apply_heartbeat(heartbeat)
+
+
+def _task_result_or_conflict(task: ManualAITask | None) -> tuple[ManualAITask, str, bool]:
+    if not task:
+        raise ValueError("任务不存在")
+    if task.status == "applied":
+        return task, "", False
+    if task.status == "applying":
+        raise ManualTaskApplyingError("任务正在应用，请勿重复请求")
+    if task.status == "finalizing":
+        raise ManualTaskApplyingError("任务正在收尾，请勿重复请求")
+    raise ManualTaskStateConflictError(f"当前状态不能应用: {task.status}")
+
+
+def _claim_task_apply(db: Session, task_id: int) -> tuple[ManualAITask, str, bool]:
+    """Claim a task with a lease token; stale owners cannot write back."""
+    task = db.get(ManualAITask, task_id)
+    if not task:
+        raise ValueError("任务不存在")
+    if task.status == "applied":
+        return task, "", False
+    if task.status == "failed" and _has_active_replacement(db, task):
+        raise ManualTaskStateConflictError("该失败任务已有替代任务，请使用最新任务")
+
+    now = local_now()
+    token = uuid.uuid4().hex
+    resume_finalizing = task.status == "finalizing"
+    stale_before = now - timedelta(seconds=APPLY_LEASE_SECONDS)
+
+    if task.status in {"submitted", "failed"}:
+        filters = [
+            ManualAITask.id == task_id,
+            ManualAITask.status.in_(("submitted", "failed")),
+        ]
+        next_status = "applying"
+    elif task.status in {"applying", "finalizing"}:
+        if task.status == "applying" and task.result_ref:
+            raise ManualTaskApplyingError("任务正在应用结果，不能被接管")
+        # v33 adds applying_at. For an older in-flight row, use the existing
+        # submitted/created timestamp rather than treating an unknown lease as
+        # immediately stale.
+        # A recorded finalization error is explicitly resumable; it should not
+        # wait for the original lease to age out.
+        lease_started_at = None if (resume_finalizing and task.error_msg) else (
+            task.applying_at or task.submitted_at or task.created_at
+        )
+        if lease_started_at and lease_started_at > stale_before:
+            raise ManualTaskApplyingError("任务正在收尾，请勿重复请求" if resume_finalizing else "任务正在应用，请勿重复请求")
+        filters = [
+            ManualAITask.id == task_id,
+            ManualAITask.status == task.status,
+            ManualAITask.apply_token == task.apply_token if task.apply_token else ManualAITask.apply_token.is_(None),
+        ]
+        next_status = task.status
+    else:
+        return _task_result_or_conflict(task)
+
+    try:
+        claimed = (
+            db.query(ManualAITask)
+            .filter(*filters)
+            .update({
+                ManualAITask.status: next_status,
+                ManualAITask.apply_token: token,
+                ManualAITask.applying_at: now,
+                ManualAITask.error_msg: None,
+            }, synchronize_session=False)
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ManualTaskStateConflictError("该任务已有同阶段替代任务，请使用最新任务") from exc
+    db.expire_all()
+    task = db.get(ManualAITask, task_id)
+    if claimed:
+        return task, token, resume_finalizing
+    return _task_result_or_conflict(task)
+
+
+def _has_active_replacement(db: Session, task: ManualAITask) -> bool:
+    if task.run_id is None:
+        return False
+    return db.query(ManualAITask.id).filter(
+        ManualAITask.id != task.id,
+        ManualAITask.run_id == task.run_id,
+        ManualAITask.task_type == task.task_type,
+        ManualAITask.status.in_(("pending", "submitted", "applying", "finalizing")),
+    ).first() is not None
+
+
+def _token_update(
+    db: Session,
+    task_id: int,
+    token: str,
+    *,
+    status: str,
+    values: dict,
+) -> None:
+    updated = (
+        db.query(ManualAITask)
+        .filter(
+            ManualAITask.id == task_id,
+            ManualAITask.status == status,
+            ManualAITask.apply_token == token,
+        )
+        .update(values, synchronize_session=False)
+    )
+    db.commit()
+    if not updated:
+        raise ManualTaskApplyingError("任务已被其他请求接管，当前请求不能回写")
+
+
+def _start_apply_heartbeat(task_id: int, token: str):
+    """Renew a healthy local worker's lease so stale recovery cannot overlap it."""
+    if not token:
+        return None
+    stop = threading.Event()
+
+    def _renew():
+        from app.database import SessionLocal
+
+        while not stop.wait(APPLY_HEARTBEAT_SECONDS):
+            session = SessionLocal()
+            try:
+                updated = (
+                    session.query(ManualAITask)
+                    .filter(
+                        ManualAITask.id == task_id,
+                        ManualAITask.status.in_(("applying", "finalizing")),
+                        ManualAITask.apply_token == token,
+                    )
+                    .update({ManualAITask.applying_at: local_now()}, synchronize_session=False)
+                )
+                session.commit()
+                if not updated:
+                    return
+            except Exception as exc:
+                session.rollback()
+                logger.warning("[manual-ai] task#%s 租约续期失败: %s", task_id, exc)
+            finally:
+                session.close()
+
+    thread = threading.Thread(target=_renew, name=f"manual-ai-lease-{task_id}", daemon=True)
+    thread.start()
+    return stop, thread
+
+
+def _stop_apply_heartbeat(heartbeat) -> None:
+    if not heartbeat:
+        return
+    stop, thread = heartbeat
+    stop.set()
+    thread.join(timeout=1)
+
+
+def _mark_task_failed(db: Session, task_id: int, token: str, error_msg: str) -> None:
+    _token_update(db, task_id, token, status="applying", values={
+        ManualAITask.status: "failed",
+        ManualAITask.error_msg: error_msg,
+        ManualAITask.applying_at: None,
+    })
+
+
+def _mark_task_finalizing(db: Session, task_id: int, token: str, result: dict) -> None:
+    _token_update(db, task_id, token, status="applying", values={
+        ManualAITask.status: "finalizing",
+        ManualAITask.result_ref: _json_dumps(result),
+        ManualAITask.error_msg: None,
+    })
+
+
+def _mark_task_finalizing_error(db: Session, task_id: int, token: str, error_msg: str) -> None:
+    try:
+        _token_update(db, task_id, token, status="finalizing", values={
+            ManualAITask.error_msg: error_msg,
+            ManualAITask.applying_at: None,
+        })
+    except ManualTaskApplyingError:
+        logger.warning("[manual-ai] task#%s 收尾错误未写回：租约已被接管", task_id)
+
+
+def _mark_task_applied(
+    db: Session,
+    task_id: int,
+    token: str,
+    result: dict,
+    *,
+    status: str,
+) -> None:
+    values = {
+        ManualAITask.status: "applied",
+        ManualAITask.result_ref: _json_dumps(result),
+        ManualAITask.applied_at: local_now(),
+        ManualAITask.applying_at: None,
+        ManualAITask.error_msg: None,
+    }
+    if status == "applying":
+        values[ManualAITask.notification_state] = "skipped"
+    _token_update(db, task_id, token, status=status, values=values)
+
+
+def _set_notification_state(db: Session, task_id: int, token: str, state: str) -> None:
+    _token_update(db, task_id, token, status="finalizing", values={
+        ManualAITask.notification_state: state,
+        ManualAITask.applying_at: local_now(),
+    })
+
+
+def _notification_callbacks(db: Session, task: ManualAITask, token: str):
+    def _before_notification():
+        _set_notification_state(db, task.id, token, "unknown")
+
+    def _after_notification(state: str):
+        _set_notification_state(db, task.id, token, state)
+
+    return _before_notification, _after_notification
+
+
+def _resume_task_finalization(
+    db: Session,
+    task: ManualAITask,
+    token: str,
+    *,
+    push_dingtalk: bool,
+) -> dict:
+    if task.task_type == TASK_LIVE_ADVICE:
+        return _resume_live_advice_finalization(
+            db, task, token, push_dingtalk=push_dingtalk,
+        )
+    if task.task_type == TASK_PIPELINE_DECISION:
+        return _resume_pipeline_decision_finalization(
+            db, task, token, push_dingtalk=push_dingtalk,
+        )
+    if task.task_type == TASK_PHASE_C:
+        return _resume_phase_c_finalization(
+            db, task, token, push_dingtalk=push_dingtalk,
+        )
+    raise ValueError(f"任务 {task.task_type} 不支持 finalizing 恢复")
+
+
+def _resume_live_advice_finalization(
+    db: Session,
+    task: ManualAITask,
+    token: str,
+    *,
+    push_dingtalk: bool,
+) -> dict:
+    """Finish a durable live advice without creating it again."""
+    from app.api.live_trading import _advice_dict
+    from app.models.live_trading import LiveAdvice
+
+    advice_row = (
+        db.query(LiveAdvice)
+        .filter(LiveAdvice.manual_task_id == task.id)
+        .first()
+    )
+    if not advice_row:
+        raise ValueError("实盘建议已进入收尾但缺少已落库建议，不能安全重试")
+    result = _json_loads(task.result_ref, {}) or _advice_dict(advice_row)
+    if not isinstance(result, dict):
+        result = _advice_dict(advice_row)
+
+    # A prior attempt may have sent/skipped notification and then crashed before
+    # marking the task applied. Do not call the notifier a second time.
+    if not task.run_id or advice_row.source != "pipeline":
+        _mark_task_applied(db, task.id, token, result, status="finalizing")
+        return result
+
+    from app.services.pipeline_service import finalize_manual_pipeline_after_live_advice
+
+    _before_notification, _after_notification = _notification_callbacks(db, task, token)
+
+    notification_already_attempted = task.notification_state in {"sent", "skipped", "unknown"}
+    result["pipeline_finalize"] = finalize_manual_pipeline_after_live_advice(
+        db,
+        task.run_id,
+        _advice_dict(advice_row),
+        # If delivery was already attempted, finish the database/cache/process
+        # state only. This preserves at-most-once notification without leaving
+        # the pipeline stuck at 95%.
+        push_dingtalk=push_dingtalk and not notification_already_attempted,
+        notification_before=None if notification_already_attempted else _before_notification,
+        notification_after=None if notification_already_attempted else _after_notification,
+    )
+    _mark_task_applied(db, task.id, token, result, status="finalizing")
+    return result
+
+
+def _resume_pipeline_decision_finalization(
+    db: Session,
+    task: ManualAITask,
+    token: str,
+    *,
+    push_dingtalk: bool,
+) -> dict:
+    """Send the completed API-live report at most once, then finish pipeline state."""
+    result = _json_loads(task.result_ref, {})
+    if not isinstance(result, dict) or result.get("status") != "completed":
+        raise ValueError("综合决策收尾缺少已完成的持久化结果")
+
+    from app.services.pipeline_service import finalize_manual_pipeline_after_live_advice
+
+    already_attempted = task.notification_state in {"sent", "skipped", "unknown"}
+    before, after = _notification_callbacks(db, task, token)
+    result["pipeline_finalize"] = finalize_manual_pipeline_after_live_advice(
+        db,
+        task.run_id,
+        result.get("live_advice") or {},
+        push_dingtalk=push_dingtalk and not already_attempted,
+        notification_before=None if already_attempted else before,
+        notification_after=None if already_attempted else after,
+    )
+    _mark_task_applied(db, task.id, token, result, status="finalizing")
+    return result
+
+
+def _resume_phase_c_finalization(
+    db: Session,
+    task: ManualAITask,
+    token: str,
+    *,
+    push_dingtalk: bool,
+) -> dict:
+    """Send a persisted retrospect at most once; never regenerate its business row."""
+    result = _json_loads(task.result_ref, {})
+    if not isinstance(result, dict) or not result.get("date"):
+        raise ValueError("复盘收尾缺少已持久化结果")
+
+    already_attempted = task.notification_state in {"sent", "skipped", "unknown"}
+    if not already_attempted:
+        if not push_dingtalk:
+            _set_notification_state(db, task.id, token, "skipped")
+        else:
+            _set_notification_state(db, task.id, token, "unknown")
+            from app.services.phase_c_service import _push_to_dingtalk
+
+            delivery = _push_to_dingtalk(
+                date.fromisoformat(result["date"]),
+                result.get("verdict") or "",
+                result.get("highlights") or [],
+                result.get("lessons") or [],
+                result.get("tomorrow_focus") or [],
+                mode=result.get("mode") or "trading_day",
+                run_date=date.fromisoformat(result.get("run_date") or result["date"]),
+                sections=result.get("retrospect_sections") or {},
+                trigger_execution_audit=(result.get("metrics") or {}).get("trigger_execution_audit"),
+            )
+            expected = int((delivery or {}).get("expected") or 0)
+            delivered = int((delivery or {}).get("delivered") or 0)
+            if expected <= 0:
+                _set_notification_state(db, task.id, token, "skipped")
+            elif delivered == expected:
+                _set_notification_state(db, task.id, token, "sent")
+            else:
+                raise RuntimeError(f"钉钉复盘投递不完整：{delivered}/{expected}")
+
+    _mark_task_applied(db, task.id, token, result, status="finalizing")
+    return result
 
 
 def _manual_waiting_meta(
@@ -1249,6 +1776,11 @@ def get_decision_candidate_factor_context(
 
 
 def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
+    # A DB-only restore cannot reconstruct watchlist/pending/outbox semantics.
+    # Block before the model sees a fabricated empty tracker state.
+    from app.repositories import position_repo
+    position_repo.require_tracker_state_ready(db, operation="创建手动综合决策任务")
+
     cache = StageCache(_stage_cache_path(run_id))
     analyzed_news = cache.get("analyzed_news", [])
     market_data = cache.get("market_data", {})
@@ -1262,7 +1794,6 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         mid_threshold=mid_th,
     )
 
-    from app.repositories import position_repo
     from app.services.factor_service import (
         build_enriched_factor_map,
         factor_brief,
@@ -1723,6 +2254,14 @@ def _apply_live_advice(
     if not acc:
         raise ValueError("实盘账户未初始化")
 
+    existing = (
+        db.query(LiveAdvice)
+        .filter(LiveAdvice.manual_task_id == task.id)
+        .first()
+    )
+    if existing:
+        return _advice_dict(existing)
+
     payload = _account_payload(db, acc)
     input_data = _json_loads(task.input_json, {})
     consistency_warnings = _manual_consistency_warnings(db, task, output, input_data)
@@ -1767,6 +2306,7 @@ def _apply_live_advice(
         actions_json=_json_dumps(actions),
         account_snapshot=_json_dumps(payload["account"]),
         run_id=task.run_id,
+        manual_task_id=task.id,
         raw_response=task.output_json[:5000] if task.output_json else "",
         verified_conditions=_json_dumps(output.get("verified_conditions") or []),
         invalidated_conditions=_json_dumps(output.get("invalidated_conditions") or []),
@@ -1776,19 +2316,6 @@ def _apply_live_advice(
     db.refresh(rec)
     advice = _advice_dict(rec)
     advice["consistency_warnings"] = consistency_warnings
-
-    if task.run_id and source == "pipeline":
-        try:
-            from app.services.pipeline_service import finalize_manual_pipeline_after_live_advice
-
-            advice["pipeline_finalize"] = finalize_manual_pipeline_after_live_advice(
-                db,
-                task.run_id,
-                advice,
-                push_dingtalk=push_dingtalk,
-            )
-        except Exception as e:
-            logger.warning(f"[manual-ai] 实盘建议后主流程收尾失败（不影响建议入库）: {e}")
 
     return advice
 
@@ -1800,7 +2327,7 @@ def _apply_stock_analysis(db: Session, task: ManualAITask, output: dict) -> dict
 
     service = StockAnalysisService()
     input_data = _json_loads(task.input_json, {})
-    return service.save_manual_analysis(db, input_data, output)
+    return service.save_manual_analysis(db, input_data, output, manual_task_id=task.id)
 
 
 def _manual_consistency_warnings(

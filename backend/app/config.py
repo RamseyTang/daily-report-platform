@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     # 策略基线版本。修改 prompt、决策规则或仓位框架时应显式递增；
     # 模型名和评分阈值会在 outcome 落库时追加，形成完整版本快照。
     STRATEGY_VERSION: str = "tracker-v2"
+    TRACKER_METRIC_VERSION: str = "gross-v1"
+    TRACKER_COST_POLICY: str = "fees_slippage_excluded"
+    TRACKER_BENCHMARK_POLICY: str = "matched_board_index_v1"
+
+    # 实盘模拟风险诊断阈值，只告警、不自动交易。
+    LIVE_SINGLE_POSITION_WARNING_PCT: float = 60.0
+    LIVE_MIN_CASH_BUFFER_PCT: float = 5.0
 
     # 钉钉
     DINGTALK_WEBHOOK: str = ""
@@ -65,9 +72,24 @@ class Settings(BaseSettings):
     DAILY_KLINE_SYNC_RETRY_SEC: int = 3600
     DAILY_KLINE_SYNC_WORKERS: int = 8
 
+    # 日 K 完成后复用最近阶段缓存的候选池预热资金流/财务因子。
+    # 远程调用的硬截止仍由 FACTOR_REMOTE_BUDGET_SECONDS 统一控制。
+    DAILY_KLINE_FACTOR_WARMUP_ENABLED: bool = True
+    DAILY_KLINE_FACTOR_WARMUP_MAX_CODES: int = 80
+    DAILY_KLINE_FACTOR_WARMUP_RETRY_SEC: int = 3600
+
     # CORS
     CORS_ORIGINS: list = ["http://localhost:5173", "http://localhost:3000", "http://127.0.0.1:5173"]
     CORS_ORIGIN_REGEX: str = r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$"
 
 
 settings = Settings()
+
+
+def tracker_position_strategy_version(base_version: str = "") -> str:
+    """Forward-only tracker lifecycle cohort key; historical rows stay untouched."""
+    base = str(base_version or settings.STRATEGY_VERSION or "tracker-v2").strip()
+    return (
+        f"{base}|{settings.TRACKER_METRIC_VERSION}|{settings.TRACKER_COST_POLICY}|"
+        f"{settings.TRACKER_BENCHMARK_POLICY}"
+    )[:80]

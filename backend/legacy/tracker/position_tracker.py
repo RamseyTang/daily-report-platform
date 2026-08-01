@@ -20,6 +20,7 @@ from copy import deepcopy
 from datetime import datetime
 from functools import wraps
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 try:
     from .holding_horizon import (
@@ -55,6 +56,46 @@ HISTORICAL_CORRECTION_SOURCE = "historical_trigger_replay"
 
 class PositionDataCorruptionError(RuntimeError):
     pass
+
+
+def _last_good_file() -> str:
+    """Keep the recovery copy beside the runtime state so both move together."""
+    return f"{POSITIONS_FILE}.last-good"
+
+
+def _load_valid_state(path: str) -> Dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return validate_tracker_state(json.load(f))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise PositionDataCorruptionError(
+            f"持仓文件损坏或不可读，已停止写入并保留原文件: {path}"
+        ) from exc
+
+
+def _atomic_write_state(path: str, data: Dict) -> None:
+    """Persist only schema-validated tracker state; never expose a partial JSON file."""
+    validate_tracker_state(data)
+    target_dir = os.path.dirname(path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    temp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_dir,
+            prefix=".positions-",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _locked_state(method):
@@ -95,6 +136,19 @@ def _nf(v, default: float = 0.0) -> float:
         import re as _re
         m = _re.search(r"-?\d+(\.\d+)?", str(v or ""))
         return float(m.group()) if m else default
+
+
+def _quote_timestamp(value) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) if value.tzinfo else value
+    text = str(value or "").strip()
+    if "T" not in text and " " not in text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) if parsed.tzinfo else parsed
+    except ValueError:
+        return None
 
 
 def _is_true(value) -> bool:
@@ -163,14 +217,18 @@ class PositionTracker:
     def _load(self) -> Dict:
         if os.path.exists(POSITIONS_FILE):
             try:
-                with open(POSITIONS_FILE, encoding="utf-8") as f:
-                    data = json.load(f)
-                return validate_tracker_state(data)
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                return _load_valid_state(POSITIONS_FILE)
+            except PositionDataCorruptionError as exc:
                 logger.error("[追踪] positions.json 无法读取，已拒绝覆盖原文件: %s", exc)
-                raise PositionDataCorruptionError(
-                    f"持仓文件损坏或不可读，已停止写入并保留原文件: {POSITIONS_FILE}"
-                ) from exc
+                raise
+
+        backup_path = _last_good_file()
+        if os.path.exists(backup_path):
+            data = _load_valid_state(backup_path)
+            # A missing primary file is recoverable only from a validated last-good copy.
+            _atomic_write_state(POSITIONS_FILE, data)
+            logger.warning("[追踪] positions.json 缺失，已从 last-good 备份恢复")
+            return data
         return {"open": [], "watchlist": [], "pending_sells": [], "closed": [], "history_stats": {}}
 
     def _save(self):
@@ -178,26 +236,17 @@ class PositionTracker:
         if getattr(state, "defer_save", False):
             state.save_requested = True
             return
-        target_dir = os.path.dirname(POSITIONS_FILE) or "."
-        os.makedirs(target_dir, exist_ok=True)
-        temp_path = ""
+        # Publish the primary first. A crash before the backup refresh leaves the
+        # newest primary readable instead of making an older primary win over a
+        # newer recovery copy on restart.
+        _atomic_write_state(POSITIONS_FILE, self._data)
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=target_dir,
-                prefix=".positions-",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                temp_path = f.name
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, POSITIONS_FILE)
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                os.unlink(temp_path)
+            _atomic_write_state(_last_good_file(), self._data)
+        except Exception as exc:
+            # The business mutation is already durable in the primary file.
+            # Report degraded recovery separately instead of inviting callers
+            # to retry and duplicate an already-committed action.
+            logger.error("[追踪] 主状态已保存，但 last-good 备份刷新失败: %s", exc)
 
     def _record_execution_event(
         self,
@@ -1691,14 +1740,54 @@ class PositionTracker:
             or self._default_sell_trigger_condition(exit_price_f, exit_reason, "减仓" if is_reduce else "卖出")
         )
 
+        reduce_target = None
+        if is_reduce:
+            current_pct = self._parse_position_pct(linked_position.get("position_size", ""))
+            reduce_target = self._resolve_reduce_target_pct(reduce_to, current_pct)
+            if current_pct <= 0 or reduce_target is None or reduce_target >= current_pct - 1e-9:
+                reason = (
+                    "减仓必须给出唯一且低于当前仓位的 reduce_to"
+                    if reduce_target is None
+                    else f"减仓目标 {reduce_target:g}% 未低于当前仓位 {current_pct:g}%"
+                )
+                logger.warning("  [待卖区-减仓拒绝] %s(%s) %s", name, code, reason)
+                return {
+                    "status": "rejected",
+                    "position_id": position_id,
+                    "code": code,
+                    "name": name,
+                    "is_reduce": True,
+                    "reduce_to": reduce_to or "",
+                    "rejection_reason": reason,
+                }
+
         # 同一持仓已有同类待处理项时更新旧项，而不是跳过。
         # 这样复盘/手动 AI 的最新风控线能覆盖旧条件，同时仍避免重复待卖项刷屏。
         for item in self._data["pending_sells"]:
+            same_reduce_target = True
+            if is_reduce:
+                existing_target = self._resolve_reduce_target_pct(
+                    item.get("reduce_to", ""),
+                    self._parse_position_pct(linked_position.get("position_size", "")),
+                )
+                same_reduce_target = (
+                    existing_target is not None
+                    and reduce_target is not None
+                    and abs(existing_target - reduce_target) <= 1e-9
+                )
             if (
                 item.get("position_id") == position_id
                 and item.get("status") == "pending"
                 and bool(item.get("is_reduce")) == bool(is_reduce)
-                and (str(item.get("trigger_kind") or "").strip() == kind if (item.get("trigger_kind") or kind) else True)
+                and same_reduce_target
+                and (
+                    is_reduce
+                    or (
+                        str(item.get("trigger_kind") or "").strip() == kind
+                        if (item.get("trigger_kind") or kind)
+                        else True
+                    )
+                )
             ):
                 if exit_price_f > 0:
                     item["exit_price"] = exit_price_f
@@ -1939,8 +2028,24 @@ class PositionTracker:
             pos["highest_price"]= _nf(pos.get("highest_price"), default=pos["current_price"])
 
             code = pos["code"]
-            if code in snapshot:
-                current = _nf(snapshot[code].get("price"), default=pos["current_price"])
+            quote = snapshot.get(code)
+            observed_at = _quote_timestamp(
+                quote.get("quote_at") or quote.get("captured_at")
+            ) if isinstance(quote, dict) else None
+            quote_source = str(
+                quote.get("quote_source") or quote.get("source") or ""
+            ).strip() if isinstance(quote, dict) else ""
+            existing_at = _quote_timestamp(pos.get("current_price_at"))
+            if (
+                isinstance(quote, dict)
+                and _nf(quote.get("price")) > 0
+                and observed_at is not None
+                and quote_source
+                and (existing_at is None or observed_at >= existing_at)
+            ):
+                current = _nf(quote.get("price"))
+                pos["current_price_at"] = observed_at.isoformat(timespec="seconds")
+                pos["current_price_source"] = quote_source
             else:
                 current = pos["current_price"]
             pos["current_price"] = current

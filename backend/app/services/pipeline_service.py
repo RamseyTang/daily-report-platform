@@ -16,10 +16,12 @@ import re
 import time
 from copy import deepcopy
 from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
+from app.config import tracker_position_strategy_version
 from app.utils.legacy_bridge import init_legacy_path, patch_legacy_config
 from app.utils.log_handler import set_current_run_id
 from app.utils.time_utils import local_now, local_now_iso, local_today
@@ -187,6 +189,12 @@ def _snapshot_from_db(db: Session, target_date: date | None) -> dict:
             "pb": r.pb or 0,
             "high_52w": r.high_52w or 0,
             "low_52w": r.low_52w or 0,
+            "quote_at": r.quote_at.isoformat(timespec="seconds") if r.quote_at else "",
+            "captured_at": r.captured_at.isoformat(timespec="seconds") if r.captured_at else "",
+            "quote_source": r.source or "",
+            "source": r.source or "",
+            "market_phase": r.market_phase or "unknown",
+            "is_final": bool(r.is_final),
         }
         for r in rows if r.code
     }
@@ -788,6 +796,7 @@ def run_full_pipeline(
                         "raw_news_count": len(raw_news),
                     },
                     input_json=build_pipeline_scoring_input(run.id, raw_news, db=db),
+                    dedupe_active=True,
                 )
                 message = f"新闻采集完成，等待手动 AI 新闻打分（task#{task.id}）"
                 logger.info(f"[A2/8] {message}")
@@ -872,7 +881,7 @@ def run_full_pipeline(
             _pipeline_state.update(current_step="采集行情与宏观数据", progress=55)
             logger.info("[B1/8] 采集行情与宏观数据...")
             market_data = AkshareCollector().collect()
-            macro_data = MacroCollector().collect()
+            macro_data = MacroCollector().collect(target_date=_run_date)
             _save_indices(db, market_data, target_date=_market_data_date)
             stage_cache.set("market_data", market_data)
             stage_cache.set("macro_data", macro_data)
@@ -921,6 +930,7 @@ def run_full_pipeline(
                         "snapshot_count": len(snapshot or {}),
                     },
                     input_json=build_pipeline_decision_input(db, run.id),
+                    dedupe_active=True,
                 )
                 message = f"行情快照完成，等待手动 AI 综合决策（task#{task.id}）"
                 logger.info(f"[B3/8] {message}")
@@ -952,6 +962,8 @@ def run_full_pipeline(
 
         # ── Step 5: 持仓追踪 + 股票推荐 ──
         # 该阶段会写 tracker JSON（有副作用），所以缓存命中时整段跳过。
+        from app.repositories import position_repo
+        position_repo.require_tracker_state_ready(db, operation="主流程持仓追踪")
         tracker = PositionTracker()
         _restore_db_positions_into_tracker(db, tracker)
         _restore_db_closed_positions_into_tracker(db, tracker)
@@ -1296,7 +1308,7 @@ def run_full_pipeline(
                             lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                             lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
                             evidence_level=_evidence_level_from_rec(rec),
-                            strategy_version=str(run.strategy_version or ""),
+                            strategy_version=tracker_position_strategy_version(run.strategy_version or ""),
                         )
                         if watch_item:
                             live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -1372,7 +1384,7 @@ def run_full_pipeline(
                     lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                     lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
                     evidence_level=_evidence_level_from_rec(rec),
-                    strategy_version=str(run.strategy_version or ""),
+                    strategy_version=tracker_position_strategy_version(run.strategy_version or ""),
                 )
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -1457,6 +1469,7 @@ def run_full_pipeline(
                             ),
                             "output_schema": get_task_schema(TASK_LIVE_ADVICE),
                         },
+                        dedupe_active=True,
                     )
                     logger.info(f"[B6/7] 实盘建议为 manual 模式，已创建 task#{task.id}")
                     # API 主流程 + 手动实盘建议时，不能提前清缓存或推送日报。
@@ -1612,6 +1625,9 @@ def apply_manual_pipeline_decision(
     from tracker.position_tracker import PositionTracker
     from notifier.dingtalk import DingTalkNotifier
     from app.services.config_service import get_notification_config_dict
+    from app.repositories import position_repo
+
+    position_repo.require_tracker_state_ready(db, operation="应用手动综合决策")
 
     run = db.get(AnalysisRun, run_id)
     if not run:
@@ -1849,7 +1865,7 @@ def apply_manual_pipeline_decision(
                     lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
                     lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
                     evidence_level=_evidence_level_from_rec(rec),
-                    strategy_version=str(run.strategy_version or ""),
+                    strategy_version=tracker_position_strategy_version(run.strategy_version or ""),
                 )
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -1912,7 +1928,7 @@ def apply_manual_pipeline_decision(
             lifecycle_status=_candidate_lifecycle_from_rec(rec)[0],
             lifecycle_reason=_candidate_lifecycle_from_rec(rec)[1],
             evidence_level=_evidence_level_from_rec(rec),
-            strategy_version=str(run.strategy_version or ""),
+            strategy_version=tracker_position_strategy_version(run.strategy_version or ""),
         )
         if watch_item:
             live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
@@ -2032,6 +2048,7 @@ def apply_manual_pipeline_decision(
                 "state_audit": build_manual_state_audit(db, run.id, task_type=TASK_LIVE_ADVICE),
                 "output_schema": get_task_schema(TASK_LIVE_ADVICE),
             },
+            dedupe_active=True,
         )
         logger.info(f"[manual-ai] 实盘建议 manual 模式，已创建 task#{task.id}")
         mark_run_manual_waiting(
@@ -2135,6 +2152,8 @@ def finalize_manual_pipeline_after_live_advice(
     live_advice: dict,
     *,
     push_dingtalk: bool = True,
+    notification_before=None,
+    notification_after=None,
 ) -> dict:
     """手动实盘建议完成后，收尾主流程并发送完整日报。
 
@@ -2147,6 +2166,9 @@ def finalize_manual_pipeline_after_live_advice(
     from tracker.position_tracker import PositionTracker
     from notifier.dingtalk import DingTalkNotifier
     from app.services.config_service import get_notification_config_dict, get_config
+    from app.repositories import position_repo
+
+    position_repo.require_tracker_state_ready(db, operation="完成手动流程")
 
     run = db.get(AnalysisRun, run_id)
     if not run:
@@ -2226,25 +2248,37 @@ def finalize_manual_pipeline_after_live_advice(
     db.commit()
 
     if push_dingtalk:
-        try:
-            patch_legacy_config(notification_config=get_notification_config_dict(db))
-            notifier = DingTalkNotifier()
-            if notifier.has_targets:
-                notifier.send_daily_report(
-                    rec_result=rec_result,
-                    open_positions=tracking_positions,
-                    review_result=review_result,
-                    operations=operations,
-                    tracker_stats=tracker.get_stats(),
-                    watchlist=tracker.get_watchlist(),
-                    is_trading_day=is_trading_day(),
-                    next_trading_day=str(next_trading_day()),
-                    report_date=run_date_str,
-                    live_advice=live_advice,
-                    new_positions_count=len(new_tracking_positions),
-                )
-        except Exception as e:
-            logger.warning(f"[manual-ai] 手动流程最终钉钉推送失败（不影响入库）: {e}")
+        patch_legacy_config(notification_config=get_notification_config_dict(db))
+        notifier = DingTalkNotifier()
+        if notifier.has_targets:
+            if notification_before:
+                notification_before()
+            delivery = notifier.send_daily_report(
+                rec_result=rec_result,
+                open_positions=tracking_positions,
+                review_result=review_result,
+                operations=operations,
+                tracker_stats=tracker.get_stats(),
+                watchlist=tracker.get_watchlist(),
+                is_trading_day=is_trading_day(),
+                next_trading_day=str(next_trading_day()),
+                report_date=run_date_str,
+                live_advice=live_advice,
+                new_positions_count=len(new_tracking_positions),
+            )
+            if isinstance(delivery, dict):
+                delivered = int(delivery.get("delivered") or 0)
+                expected = int(delivery.get("expected") or 0)
+                if expected <= 0 or delivered != expected:
+                    raise RuntimeError(f"钉钉投递不完整：{delivered}/{expected}")
+            elif not delivery:
+                raise RuntimeError("钉钉未确认任何消息投递")
+            if notification_after:
+                notification_after("sent")
+        elif notification_after:
+            notification_after("skipped")
+    elif notification_after:
+        notification_after("skipped")
 
     try:
         from app.services import outcome_backfill
@@ -2479,6 +2513,8 @@ def _restore_db_positions_into_tracker(db: Session, tracker) -> int:
             "max_total_position_pct": float(row.max_total_position_pct or 0),
             "status": "open",
             "current_price": float(row.current_price or row.entry_price or 0),
+            "current_price_at": str(row.current_price_at) if row.current_price_at else "",
+            "current_price_source": row.current_price_source or "",
             "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
             "unrealized_pnl": float(row.unrealized_pnl or 0),
             "days_held": int(row.days_held or 0),
@@ -2552,6 +2588,8 @@ def _restore_db_closed_positions_into_tracker(db: Session, tracker) -> int:
             "max_total_position_pct": float(row.max_total_position_pct or 0),
             "status": "closed",
             "current_price": float(row.current_price or row.exit_price or row.entry_price or 0),
+            "current_price_at": str(row.current_price_at) if row.current_price_at else "",
+            "current_price_source": row.current_price_source or "",
             "highest_price": float(row.highest_price or row.current_price or row.entry_price or 0),
             "unrealized_pnl": float(row.unrealized_pnl or 0),
             "realized_pnl": float(row.realized_pnl or 0),
@@ -2618,6 +2656,61 @@ def _sync_positions_to_db(
             row.actual_trading_days = source.get("actual_trading_days") or source.get("days_held")
             row.premature_exit = bool(source.get("premature_exit"))
 
+    def _quote_time(value):
+        if isinstance(value, datetime):
+            return value.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) if value.tzinfo else value
+        text = str(value or "").strip()
+        if "T" not in text and " " not in text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return parsed.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None) if parsed.tzinfo else parsed
+        except ValueError:
+            return None
+
+    def _complete_quote_tuple(price, observed_at, source):
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return None
+        observed_at = _quote_time(observed_at)
+        source = str(source or "").strip()
+        return (price, observed_at, source) if price > 0 and observed_at and source else None
+
+    def _tracker_quote_tuple(position: dict):
+        return _complete_quote_tuple(
+            position.get("current_price"),
+            position.get("current_price_at"),
+            position.get("current_price_source"),
+        )
+
+    def _historical_snapshot_tuple(position: dict, meta: dict):
+        """Only backfill old tracker rows when snapshot price proves the same quote."""
+        try:
+            tracker_price = float(position.get("current_price") or 0)
+            snapshot_price = float(meta.get("price") or 0)
+        except (TypeError, ValueError):
+            return None
+        if tracker_price <= 0 or abs(tracker_price - snapshot_price) > max(0.0001, tracker_price * 1e-6):
+            return None
+        return _complete_quote_tuple(snapshot_price, meta.get("as_of"), meta.get("source"))
+
+    def _can_advance_db_quote(row: Position, quote_tuple) -> bool:
+        """Never let a slower pipeline overwrite a newer minute-monitor quote."""
+        if not quote_tuple:
+            return False
+        existing_at = _quote_time(row.current_price_at)
+        incoming_at = quote_tuple[1]
+        if existing_at is None:
+            return True
+        if incoming_at > existing_at:
+            return True
+        if incoming_at < existing_at:
+            return False
+        # At the same observation time, only fill missing DB provenance/value;
+        # do not let source ordering produce non-deterministic price changes.
+        return not row.current_price or not str(row.current_price_source or "").strip()
+
     # —— 先做一次全局板块异常检测 ——
     # 若 >50% open 持仓共享同一 sector，说明整批都被老 bug 污染，全部强制重查
     open_positions = tracker.get_open_positions()
@@ -2657,19 +2750,18 @@ def _sync_positions_to_db(
     # 这里只把 tracker JSON 里的 add_position_notes 同步到 DB。
     tracker_open = tracker.get_open_positions()
     price_info = snapshot_price_info_map(
-        db, [p.get("code") for p in tracker_open], as_of_date=business_date,
+        db,
+        [p.get("code") for p in [*tracker_open, *closed_positions]],
+        as_of_date=business_date,
     )
-    default_price_at = datetime.combine(business_date, datetime.min.time()).replace(hour=15)
     for p in tracker_open:
         meta = price_info.get(str(p.get("code") or ""), {})
-        price_at = datetime.fromisoformat(meta["as_of"]) if meta.get("as_of") else default_price_at
-        price_source = meta.get("source") or p.get("current_price_source") or "pipeline_snapshot"
+        price_tuple = _tracker_quote_tuple(p) or _historical_snapshot_tuple(p, meta)
         existing = db.query(Position).filter_by(id=p["id"]).first()
         if existing:
             existing.status = "open"
-            existing.current_price = p.get("current_price", 0)
-            existing.current_price_at = price_at
-            existing.current_price_source = price_source
+            if _can_advance_db_quote(existing, price_tuple):
+                existing.current_price, existing.current_price_at, existing.current_price_source = price_tuple
             existing.highest_price = p.get("highest_price", 0)
             existing.unrealized_pnl = p.get("unrealized_pnl", 0)
             existing.days_held = p.get("days_held", 0)
@@ -2746,9 +2838,9 @@ def _sync_positions_to_db(
                 **horizon_payload(p),
                 sector=sector,
                 status="open",
-                current_price=p.get("current_price", 0),
-                current_price_at=price_at,
-                current_price_source=price_source,
+                current_price=price_tuple[0] if price_tuple else None,
+                current_price_at=price_tuple[1] if price_tuple else None,
+                current_price_source=price_tuple[2] if price_tuple else "",
                 highest_price=p.get("highest_price", 0),
                 unrealized_pnl=p.get("unrealized_pnl", 0),
                 days_held=p.get("days_held", 0),
@@ -2804,6 +2896,9 @@ def _sync_positions_to_db(
         else:
             # 当天开当天关、或 CLI 时代累积的 closed 持仓，从未作为 open 入过库
             # 必须补插一条 closed 行，否则平台"股票买卖"页的胜率/总收益会对不上 JSON
+            closed_price_tuple = _tracker_quote_tuple(p) or _historical_snapshot_tuple(
+                p, price_info.get(str(p.get("code") or ""), {})
+            )
             db.add(Position(
                 id=p["id"], code=p["code"], name=p.get("name", ""),
                 entry_price=p.get("entry_price", 0),
@@ -2818,9 +2913,9 @@ def _sync_positions_to_db(
                 holding_type=p.get("holding_type", ""),
                 **horizon_payload(p),
                 status="closed",
-                current_price=p.get("current_price", 0),
-                current_price_at=default_price_at,
-                current_price_source=p.get("current_price_source") or "pipeline_snapshot",
+                current_price=closed_price_tuple[0] if closed_price_tuple else None,
+                current_price_at=closed_price_tuple[1] if closed_price_tuple else None,
+                current_price_source=closed_price_tuple[2] if closed_price_tuple else "",
                 highest_price=p.get("highest_price", 0),
                 unrealized_pnl=p.get("unrealized_pnl", 0),
                 realized_pnl=p.get("realized_pnl", 0),

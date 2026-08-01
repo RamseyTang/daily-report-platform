@@ -145,13 +145,19 @@ class DingTalkNotifier:
     ):
         """发送每日报告推送（拆成多条消息，每条不超过4000字）"""
         if not self.targets:
-            return
+            return 0
 
         date_str = report_date or datetime.now().strftime("%Y-%m-%d")
         sent = 0
+        expected = 0
+
+        def _expected_deliveries(content: str) -> int:
+            parts = self._split_content(content) if len(content) > self.MAX_MSG_LEN else [content]
+            return len(parts) * len(self.targets)
 
         # ── 消息1：今日市场观点 + 操作摘要表 ──────────────────
         msg1 = self._build_operations_msg(operations, rec_result, date_str)
+        expected += _expected_deliveries(msg1)
         delivered = self._send_markdown(f"📊 {date_str} 操作摘要", msg1)
         if delivered:
             sent += delivered
@@ -168,6 +174,7 @@ class DingTalkNotifier:
                 is_td=is_trading_day,
                 next_td=next_trading_day,
             )
+            expected += _expected_deliveries(msg2)
             delivered = self._send_markdown(f"📈 {date_str} 待触发候选", msg2)
             if delivered:
                 sent += delivered
@@ -182,6 +189,7 @@ class DingTalkNotifier:
                 date_str,
                 new_positions_count=new_positions_count,
             )
+            expected += _expected_deliveries(msg3)
             delivered = self._send_markdown(f"🗂️ {date_str} 持仓追踪", msg3)
             if delivered:
                 sent += delivered
@@ -190,6 +198,7 @@ class DingTalkNotifier:
         # ── 消息4：实盘运营 AI 建议 ────────────────────────────
         if live_advice:
             msg4 = self._build_live_advice_msg(live_advice, date_str)
+            expected += _expected_deliveries(msg4)
             delivered = self._send_markdown(f"💼 {date_str} 实盘 AI 建议", msg4)
             if delivered:
                 sent += delivered
@@ -197,6 +206,11 @@ class DingTalkNotifier:
         logger.info(
             f"  [钉钉] 推送完成：{len(self.targets)} 个 webhook，共成功投递 {sent} 条消息"
         )
+        return {
+            "delivered": sent,
+            "expected": expected,
+            "failed": max(0, expected - sent),
+        }
 
     # ──────────────────────────────────────────────────────────
     # 消息构建

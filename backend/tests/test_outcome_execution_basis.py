@@ -50,6 +50,30 @@ def test_pending_buy_outcome_does_not_calculate_pnl_before_execution(app_module,
     assert "尚未真实建仓" in oc.note
 
 
+def test_missing_entry_snapshot_clears_any_existing_derived_returns(app_module, db):
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.services.outcome_backfill import backfill_one
+
+    _reset_tables(db)
+    oc = RecommendationOutcome(
+        code="NOQUOTE2", name="缺快照", rec_type="hold", rec_date=date(2026, 7, 16),
+        entry_price=None, pnl_1d=4.2, price_1d=10.42, max_gain_pct=4.2,
+        hit_target=True, evaluation_price_source="signal_snapshot",
+    )
+    db.add(oc)
+    db.commit()
+
+    assert backfill_one(db, oc) is True
+    db.commit()
+    db.refresh(oc)
+    assert oc.pnl_1d is None
+    assert oc.price_1d is None
+    assert oc.max_gain_pct is None
+    assert oc.hit_target is False
+    assert oc.evaluation_price_source == "missing_target_snapshot"
+    assert "missing_target_snapshot" in oc.note
+
+
 def test_weekend_signal_waits_for_next_session_before_starting_pnl(app_module, db):
     from app.models.recommendation_outcome import RecommendationOutcome
     from app.models.snapshot import StockSnapshot
@@ -119,6 +143,71 @@ def test_executed_buy_outcome_uses_position_entry_date_and_price(app_module, db)
     assert oc.execution_price == 44.0
     assert oc.pnl_1d == 5.0
     assert oc.price_1d == 46.2
+
+
+def test_executed_buy_can_backfill_without_recommendation_snapshot(app_module, db):
+    """A real tracker fill, not an AI price, is sufficient for buy PnL."""
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.models.snapshot import StockSnapshot
+    from app.services.outcome_backfill import backfill_one
+
+    _reset_tables(db)
+    oc = RecommendationOutcome(
+        code="600001",
+        name="真实成交优先",
+        rec_type="buy",
+        rec_date=date(2026, 6, 1),
+        entry_price=None,
+        execution_status="executed",
+        execution_date=date(2026, 6, 2),
+        execution_price=10.0,
+        execution_source="tracker_trigger_monitor",
+    )
+    db.add(oc)
+    db.add(StockSnapshot(date=date(2026, 6, 3), code=oc.code, name=oc.name, price=11.0))
+    db.commit()
+
+    assert backfill_one(db, oc) is True
+    db.commit()
+    db.refresh(oc)
+
+    assert oc.execution_price == 10.0
+    assert oc.pnl_1d == 10.0
+    assert oc.price_1d == 11.0
+    assert oc.evaluation_price_source is None
+
+
+def test_buy_without_execution_and_snapshot_keeps_metrics_empty(app_module, db):
+    """Missing recommendation snapshot cannot be treated as a fill."""
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.services.outcome_backfill import backfill_one
+
+    _reset_tables(db)
+    oc = RecommendationOutcome(
+        code="600002",
+        name="未成交候选",
+        rec_type="buy",
+        rec_date=date(2026, 6, 1),
+        entry_price=None,
+        execution_status="pending",
+        pnl_1d=7.5,
+        price_1d=10.75,
+        hit_target=True,
+    )
+    db.add(oc)
+    db.commit()
+
+    assert backfill_one(db, oc) is True
+    db.commit()
+    db.refresh(oc)
+
+    assert oc.execution_status == "pending"
+    assert oc.execution_date is None
+    assert oc.execution_price is None
+    assert oc.pnl_1d is None
+    assert oc.price_1d is None
+    assert oc.hit_target is False
+    assert "尚未真实建仓" in oc.note
 
 
 def test_buy_outcome_matches_by_watchlist_id_not_just_code(app_module, db):

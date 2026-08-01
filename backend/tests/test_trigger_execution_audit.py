@@ -1,4 +1,23 @@
 from datetime import date, datetime, timedelta
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tracker_json(app_module, monkeypatch):
+    """This module audits synthetic candidates, never the developer's tracker file."""
+    from app.services import trigger_execution_audit as audit
+
+    monkeypatch.setattr(
+        audit.position_repo,
+        "load_full",
+        lambda: {
+            "open": [], "closed": [], "watchlist": [], "watchlist_archive": [],
+            "pending_sells": [], "pending_sells_archive": [], "execution_outbox": [],
+        },
+    )
 
 
 def _item(audit_date, *, code="000001"):
@@ -31,6 +50,22 @@ def _sample(db, audit_date, *, code="000001", price=10.6):
         volume=1000, sampled_at=datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=10),
     ))
     db.commit()
+
+
+def _sell_item(audit_date, *, code="000081", position_id="pos_sell_audit"):
+    return {
+        "id": f"pending_sell_{code}_audit",
+        "position_id": position_id,
+        "code": code,
+        "name": "待卖审计股",
+        "status": "pending",
+        "added_date": str(audit_date - timedelta(days=1)),
+        "exit_price": 10.5,
+        "trigger_condition": "现价站上 10.50 元",
+        "max_active_days": 21,
+        "is_reduce": True,
+        "reduce_to": "剩余1%",
+    }
 
 
 def test_as_of_factor_never_reads_future_row(app_module, db):
@@ -255,3 +290,224 @@ def test_early_expected_minute_warmup_does_not_make_whole_day_insufficient(
     assert result["status"] == "ok"
     assert result["counts"]["condition_not_met"] == 1
     assert result["counts"]["evidence_insufficient"] == 0
+
+
+def test_sell_scope_reports_missed_execution_without_mixing_buy_counts(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 7, 31)
+    item = _sell_item(audit_date)
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
+        "pending_sells": [item], "pending_sells_archive": [], "execution_outbox": [],
+        "open": [], "closed": [],
+    })
+    _sample(db, audit_date, code=item["code"], price=10.6)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["status"] == "error"
+    assert result["counts"]["triggered_but_not_executed"] == 0
+    assert result["counts_by_scope"]["tracker_buy"]["triggered_but_not_executed"] == 0
+    assert result["counts_by_scope"]["tracker_sell"]["triggered_but_not_executed"] == 1
+    assert result["scopes"]["tracker_sell"]["items"][0]["scope"] == "tracker_sell"
+
+
+def test_sell_scope_accepts_only_matching_post_trigger_execution(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 1)
+    item = _sell_item(audit_date, code="000082", position_id="pos_sell_exact")
+    item.update({"status": "executed", "executed_date": str(audit_date)})
+    event_time = datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=10, minutes=1)
+    state = {
+        "pending_sells": [], "pending_sells_archive": [item],
+        "execution_outbox": [{
+            "kind": "pending_sell", "item_id": item["id"],
+            "position_id": item["position_id"], "code": item["code"],
+            "created_at": event_time.isoformat(timespec="seconds"),
+        }],
+        "open": [], "closed": [],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=item["code"], price=10.6)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    sell = result["scopes"]["tracker_sell"]
+    assert sell["status"] == "ok"
+    assert sell["counts"]["triggered_and_executed"] == 1
+    assert sell["counts"]["triggered_but_not_executed"] == 0
+
+
+@pytest.mark.parametrize(
+    ("code", "event_position_id", "event_offset"),
+    [("000083", "wrong_position", timedelta(hours=10, minutes=1)),
+     ("000087", "pos_sell_guard", timedelta(days=1, hours=10, minutes=1))],
+)
+def test_sell_scope_rejects_mismatched_or_future_execution(
+    app_module, db, monkeypatch, code, event_position_id, event_offset,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 2)
+    item = _sell_item(audit_date, code=code, position_id="pos_sell_guard")
+    state = {
+        "pending_sells": [item], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "pending_sell", "item_id": item["id"],
+            "position_id": event_position_id, "code": item["code"],
+            "created_at": (
+                datetime.combine(audit_date, datetime.min.time()) + event_offset
+            ).isoformat(timespec="seconds"),
+        }],
+        "open": [], "closed": [],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=item["code"], price=10.6)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["scopes"]["tracker_sell"]["counts"]["triggered_but_not_executed"] == 1
+
+
+def test_sell_scope_date_only_execution_is_insufficient_not_success(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 3)
+    item = _sell_item(audit_date, code="000084")
+    item.update({"status": "executed", "executed_date": str(audit_date)})
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
+        "pending_sells": [], "pending_sells_archive": [item],
+        "execution_outbox": [], "open": [], "closed": [],
+    })
+    _sample(db, audit_date, code=item["code"], price=10.6)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    sell = result["scopes"]["tracker_sell"]
+    assert sell["counts"]["evidence_insufficient"] == 1
+    assert sell["counts"]["triggered_and_executed"] == 0
+    assert sell["counts"]["triggered_but_not_executed"] == 0
+    assert "精确成交时间" in sell["items"][0]["reason"]
+
+
+def test_sell_scope_marks_reduce_without_target_as_invalid_rule(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 3)
+    item = _sell_item(audit_date, code="000088")
+    item["reduce_to"] = ""
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
+        "pending_sells": [item], "pending_sells_archive": [],
+        "execution_outbox": [], "open": [], "closed": [],
+    })
+    _sample(db, audit_date, code=item["code"], price=10.6)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    sell = result["scopes"]["tracker_sell"]
+    assert sell["counts"]["evidence_insufficient"] == 1
+    assert sell["counts"]["triggered_but_not_executed"] == 0
+    assert "reduce_to" in sell["items"][0]["reason"]
+
+
+def test_sell_scope_replays_auto_stop_confirmation(app_module, db, monkeypatch):
+    from app.models.live_trading import LiveQuoteSample
+    from app.models.snapshot import StockSnapshot
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 4)
+    item = _sell_item(audit_date, code="000085")
+    item.update({
+        "auto_stop_loss": True, "trigger_kind": "auto_stop_loss",
+        "exit_price": 9.0, "trigger_condition": "现价跌破 9.00 元",
+    })
+    monkeypatch.setenv("STOP_LOSS_CONFIRM_TICKS", "2")
+    monkeypatch.setenv("STOP_LOSS_VOLUME_RATIO", "99")
+    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
+        "pending_sells": [item], "pending_sells_archive": [],
+        "execution_outbox": [], "open": [], "closed": [],
+    })
+    db.add(StockSnapshot(
+        date=audit_date - timedelta(days=1), code=item["code"], name=item["name"],
+        price=10.0, volume=1000,
+    ))
+    start = datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=10)
+    for minute in (0, 1):
+        db.add(LiveQuoteSample(
+            code=item["code"], name=item["name"], price=8.9,
+            change_pct=-2.0, volume=1000, sampled_at=start + timedelta(minutes=minute),
+        ))
+    db.commit()
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    sell = result["scopes"]["tracker_sell"]
+    assert sell["counts"]["triggered_but_not_executed"] == 1
+    assert "连续 2/2 次低于止损" in sell["items"][0]["trigger"]["reason"]
+
+
+def test_phase_c_dingtalk_lists_buy_and_sell_misses_separately(
+    app_module, monkeypatch,
+):
+    from app.services import phase_c_service
+
+    sent = {}
+
+    class FakeNotifier:
+        MAX_MSG_LEN = 10000
+        targets = ["test"]
+        has_targets = True
+
+        def _split_content(self, content):
+            return [content]
+
+        def _send_markdown(self, title, content):
+            sent.update({"title": title, "content": content})
+            return 1
+
+    monkeypatch.setitem(
+        sys.modules, "notifier.dingtalk",
+        SimpleNamespace(DingTalkNotifier=FakeNotifier),
+    )
+    audit_result = {
+        "status": "error",
+        "scopes": {
+            "tracker_buy": {
+                "counts": {"triggered_but_not_executed": 0}, "items": [],
+            },
+            "tracker_sell": {
+                "counts": {"triggered_but_not_executed": 1},
+                "items": [{
+                    "state": "triggered_but_not_executed", "name": "待卖股",
+                    "code": "000086", "trigger": {
+                        "time": "2026-08-05T10:00:00", "price": 10.6,
+                        "reason": "待卖条件满足",
+                    },
+                }],
+            },
+        },
+    }
+
+    result = phase_c_service._push_to_dingtalk(
+        date(2026, 8, 5), "复盘", [], [], [],
+        trigger_execution_audit=audit_result,
+    )
+
+    assert result == {"delivered": 1, "expected": 1, "failed": 0}
+    assert "待卖 1 个" in sent["content"]
+    assert "[待卖] 待卖股(000086)" in sent["content"]

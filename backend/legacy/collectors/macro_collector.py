@@ -8,8 +8,9 @@ import logging
 import os
 import re
 import sys
-from datetime import datetime
-from typing import Dict, Any
+from calendar import monthrange
+from datetime import date, datetime, time
+from typing import Dict, Any, Callable
 
 _LEGACY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _LEGACY_ROOT not in sys.path:
@@ -23,36 +24,93 @@ _CACHE_FILE = os.path.join(_LEGACY_ROOT, "data", "macro_cache.json")
 class MacroCollector:
     """宏观经济数据采集器"""
 
-    def collect(self) -> Dict[str, Any]:
+    def collect(self, target_date: date | None = None) -> Dict[str, Any]:
+        """Collect only macro observations available by ``target_date``.
+
+        AKShare returns the latest revised table, including observations that
+        would not have been public during an older pipeline run.  Each result
+        therefore carries its statistical period, availability time and fetch
+        time.  ``target_date`` is optional to preserve the normal current-run
+        call path.
+        """
+        target_date = target_date or datetime.now().date()
         cached = self._load_cache()
         data = {}
-        tasks = [
-            ("cpi",  self._get_cpi),
-            ("ppi",  self._get_ppi),
-            ("pmi",  self._get_pmi),
-            ("lpr",  self._get_lpr),
+        tasks: list[tuple[str, Callable[..., Dict[str, Any]]]] = [
+            ("cpi", self._get_cpi),
+            ("ppi", self._get_ppi),
+            ("pmi", self._get_pmi),
+            ("lpr", self._get_lpr),
         ]
         for key, func in tasks:
             try:
-                value = func()
+                value = func(target_date=target_date)
                 if value:
-                    value.update({
-                        "source": value.get("source") or "akshare",
-                        "fetched_at": datetime.now().isoformat(timespec="seconds"),
-                        "cached": False,
-                    })
-                    data[key] = value
-                elif cached.get(key):
-                    data[key] = {**cached[key], "cached": True}
+                    data[key] = self._with_metadata(
+                        key, value, target_date=target_date, cached=False,
+                    )
+                elif (cached_value := self._available_cached(
+                    key, cached.get(key), target_date,
+                )):
+                    data[key] = cached_value
                     logger.warning("  宏观[%s]实时数据为空，使用最近成功缓存", key)
                 else:
                     data[key] = {}
             except Exception as e:
                 logger.warning(f"  宏观[{key}]采集失败: {e}")
-                data[key] = {**cached[key], "cached": True} if cached.get(key) else {}
+                data[key] = self._available_cached(key, cached.get(key), target_date) or {}
         if any(value and not value.get("cached") for value in data.values()):
             self._save_cache(data)
         return data
+
+    @classmethod
+    def _available_cached(
+        cls,
+        key: str,
+        value: Dict[str, Any] | None,
+        target_date: date,
+    ) -> Dict[str, Any] | None:
+        if not isinstance(value, dict) or not value:
+            return None
+        normalized = cls._with_metadata(key, value, target_date=target_date, cached=True)
+        available_at = _parse_datetime(normalized.get("available_at"))
+        if available_at and available_at.date() <= target_date:
+            return normalized
+        logger.warning(
+            "  宏观[%s]缓存数据在目标日 %s 尚不可得，拒绝复用",
+            key, target_date,
+        )
+        return None
+
+    @classmethod
+    def _with_metadata(
+        cls,
+        key: str,
+        value: Dict[str, Any],
+        *,
+        target_date: date,
+        cached: bool,
+    ) -> Dict[str, Any]:
+        record = dict(value)
+        period = str(record.get("period") or record.get("date") or "")
+        available_at = _parse_datetime(record.get("available_at") or record.get("released_at"))
+        if available_at is None:
+            available_at = _availability_for(key, period)
+        fetched_at = str(record.get("fetched_at") or "")
+        if not fetched_at and not cached:
+            fetched_at = datetime.now().isoformat(timespec="seconds")
+        record.update({
+            "period": period,
+            "available_at": available_at.isoformat(timespec="seconds") if available_at else "",
+            "released_at": str(record.get("released_at") or (
+                available_at.isoformat(timespec="seconds") if available_at else ""
+            )),
+            "availability_source": record.get("availability_source") or "inferred_release_schedule",
+            "fetched_at": fetched_at,
+            "source": record.get("source") or "akshare",
+            "cached": cached,
+        })
+        return record
 
     @staticmethod
     def _load_cache() -> Dict[str, Any]:
@@ -78,13 +136,15 @@ class MacroCollector:
         except Exception as e:
             logger.debug("  宏观缓存写入失败: %s", e)
 
-    def _get_cpi(self) -> Dict:
+    def _get_cpi(self, target_date: date | None = None) -> Dict:
         try:
             import akshare as ak
             df = no_proxy_call(ak.macro_china_cpi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = _latest_month_row(df)
+            row = _latest_available_month_row(df, target_date, "cpi")
+            if row is None:
+                return {}
             return {
                 "date":  str(row.get("月份", "")),
                 "value": float(row.get("全国-同比增长")),
@@ -95,13 +155,15 @@ class MacroCollector:
             logger.warning("  CPI 获取失败，标记为缺失: %s", e)
             return {}
 
-    def _get_ppi(self) -> Dict:
+    def _get_ppi(self, target_date: date | None = None) -> Dict:
         try:
             import akshare as ak
             df = no_proxy_call(ak.macro_china_ppi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = _latest_month_row(df)
+            row = _latest_available_month_row(df, target_date, "ppi")
+            if row is None:
+                return {}
             return {
                 "date":  str(row.get("月份", "")),
                 "value": float(row.get("当月同比增长")),
@@ -111,13 +173,15 @@ class MacroCollector:
             logger.warning("  PPI 获取失败，标记为缺失: %s", e)
             return {}
 
-    def _get_pmi(self) -> Dict:
+    def _get_pmi(self, target_date: date | None = None) -> Dict:
         try:
             import akshare as ak
             df = no_proxy_call(ak.macro_china_pmi, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = _latest_month_row(df)
+            row = _latest_available_month_row(df, target_date, "pmi")
+            if row is None:
+                return {}
             return {
                 "date":         str(row.get("月份", "")),
                 "manufacturing":float(row.get("制造业-指数")),
@@ -127,13 +191,15 @@ class MacroCollector:
             logger.warning("  PMI 获取失败，标记为缺失: %s", e)
             return {}
 
-    def _get_lpr(self) -> Dict:
+    def _get_lpr(self, target_date: date | None = None) -> Dict:
         try:
             import akshare as ak
             df = no_proxy_call(ak.macro_china_lpr, timeout=15, retries=1)
             if df is None or df.empty:
                 return {}
-            row = _latest_date_row(df, "TRADE_DATE")
+            row = _latest_available_date_row(df, "TRADE_DATE", target_date)
+            if row is None:
+                return {}
             return {
                 "date":   str(row.get("TRADE_DATE", "")),
                 "1y_lpr": float(row.get("LPR1Y")),
@@ -157,6 +223,20 @@ def _latest_month_row(df):
     return df.iloc[best_index]
 
 
+def _latest_available_month_row(df, target_date: date | None, key: str):
+    """Select the latest monthly observation released by the historical cutoff."""
+    cutoff = target_date or datetime.now().date()
+    selected_index = None
+    selected_period = None
+    for index in range(len(df)):
+        period = _month_from_text(df.iloc[index].get("月份", ""))
+        if period is None or _availability_for(key, period).date() > cutoff:
+            continue
+        if selected_period is None or period > selected_period:
+            selected_index, selected_period = index, period
+    return df.iloc[selected_index] if selected_index is not None else None
+
+
 def _latest_date_row(df, column: str):
     """按可解析日期选最新行，不依赖上游返回顺序。"""
     best_index = 0
@@ -170,3 +250,66 @@ def _latest_date_row(df, column: str):
         if best_date is None or parsed > best_date:
             best_index, best_date = index, parsed
     return df.iloc[best_index]
+
+
+def _latest_available_date_row(df, column: str, target_date: date | None):
+    cutoff = target_date or datetime.now().date()
+    selected_index = None
+    selected_date = None
+    for index in range(len(df)):
+        parsed = _date_from_text(df.iloc[index].get(column, ""))
+        if parsed is None or parsed > cutoff:
+            continue
+        if selected_date is None or parsed > selected_date:
+            selected_index, selected_date = index, parsed
+    return df.iloc[selected_index] if selected_index is not None else None
+
+
+def _month_from_text(value: Any) -> date | None:
+    match = re.search(r"(\d{4})\D+(\d{1,2})", str(value or ""))
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), 1)
+    except ValueError:
+        return None
+
+
+def _date_from_text(value: Any) -> date | None:
+    text = str(value or "").strip()[:10]
+    try:
+        return datetime.fromisoformat(text).date()
+    except ValueError:
+        return None
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        parsed_date = _date_from_text(text)
+        return datetime.combine(parsed_date, time.min) if parsed_date else None
+
+
+def _availability_for(key: str, period: str) -> datetime | None:
+    """Conservative official-release schedule when the upstream table has none."""
+    if key in {"cpi", "ppi"}:
+        month = _month_from_text(period)
+        if month is None:
+            return None
+        year, next_month = month.year, month.month + 1
+        if next_month == 13:
+            year, next_month = year + 1, 1
+        return datetime(year, next_month, 12, 9, 30)
+    if key == "pmi":
+        month = _month_from_text(period)
+        if month is None:
+            return None
+        return datetime(month.year, month.month, monthrange(month.year, month.month)[1], 9, 30)
+    if key == "lpr":
+        release_date = _date_from_text(period)
+        return datetime.combine(release_date, time(9, 30)) if release_date else None
+    return None

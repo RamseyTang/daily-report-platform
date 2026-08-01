@@ -104,6 +104,13 @@ _MAXIMUM_BOUND_PHRASES = (
 _AMBIGUOUS_BOUND_PHRASES = ("约", "大约", "左右", "附近", "大致", "上下")
 # Only explicit “or” is treated as OR. Punctuation is not executable logic.
 _CLAUSE_SPLIT_RE = re.compile(r"\s*(?:或者|或)\s*")
+_EQUIVALENT_COMPARISON_PHRASES = (
+    ("达到或高于", "高于"),
+    ("达到或超过", "超过"),
+    ("高于或站上", "站上"),
+    ("低于或跌破", "跌破"),
+    ("低于或失守", "失守"),
+)
 _IMPLICIT_LOGIC_RE = re.compile(
     r"(?:并且|且|同时|以及|并|和|与|(?<!不)及|随后|然后|后再|后|[，,；；、/。！？!?:：\n])"
 )
@@ -905,8 +912,16 @@ def _json_dumps_compact(value: Any) -> str:
         return "{}"
 
 
+def _normalize_condition_text(text: Any) -> str:
+    normalized = str(text or "").strip()
+    for phrase, replacement in _EQUIVALENT_COMPARISON_PHRASES:
+        normalized = normalized.replace(phrase, replacement)
+    return normalized
+
+
 def _condition_clauses(text: str) -> list[str]:
-    return [p.strip() for p in _CLAUSE_SPLIT_RE.split(str(text or "")) if p.strip()]
+    normalized = _normalize_condition_text(text)
+    return [p.strip() for p in _CLAUSE_SPLIT_RE.split(normalized) if p.strip()]
 
 
 def _extract_confirm_condition(text: str) -> str:
@@ -1081,7 +1096,7 @@ def candidate_external_condition(item: Dict[str, Any], rule: Dict[str, Any]) -> 
 
 
 def _condition_semantic_issue(text: Any, *, allow_minute: bool = False) -> str:
-    condition = str(text or "").strip()
+    condition = _normalize_condition_text(text)
     if not condition:
         return "缺少明确条件"
     if allow_minute and _SUPPORTED_MINUTE_CONFIRM_RE.fullmatch(condition):
@@ -1118,7 +1133,7 @@ def _condition_hit(
     mode: str,
 ) -> tuple[bool, str, bool]:
     """返回 (是否满足, 说明, 是否已成功解析为可机器判定条件)。"""
-    cond = str(text or "").strip()
+    cond = _normalize_condition_text(text)
     if not cond:
         return False, "缺少明确条件", False
     semantic_issue = _condition_semantic_issue(cond, allow_minute=True)
@@ -2295,8 +2310,7 @@ def evaluate_pending_sell_candidate(
     if not trigger_condition:
         return {**base, "reason": "缺少参考卖价/触发条件，暂不自动卖出"}
 
-    trigger_condition = trigger_condition.replace("现价低于或跌破", "现价跌破")
-    trigger_condition = trigger_condition.replace("现价高于或站上", "现价站上")
+    trigger_condition = _normalize_condition_text(trigger_condition)
     condition_issue = machine_condition_issue(trigger_condition, mode="trigger")
     if condition_issue:
         return {
@@ -3169,6 +3183,28 @@ def _run_trigger_monitor_once_unlocked(
     quotes: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """执行一轮盘中触发检查。tests 可传 quotes 避免真实网络。"""
+    try:
+        position_repo.require_tracker_state_ready(db, operation="分钟触发监控")
+    except (
+        position_repo.PositionStateCorruptionError,
+        position_repo.PositionStateRecoveryRequiredError,
+    ) as exc:
+        # Do not let missing runtime pools turn into “nothing to monitor”.
+        logger.error("[trigger-monitor] tracker 状态不可用，已阻断自动交易: %s", exc)
+        return {
+            "skipped": True,
+            "blocked": True,
+            "reason": str(exc),
+            "checked": 0,
+            "pending_sell_checked": 0,
+            "pending_sell_triggered": 0,
+            "tracker_triggered": 0,
+            "live_triggered": 0,
+            "archived": 0,
+            "reconciled_execution_events": 0,
+            "quote_count": 0,
+        }
+
     init_legacy_path()
     from tracker.position_tracker import PositionTracker
 

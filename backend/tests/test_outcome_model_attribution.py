@@ -43,6 +43,66 @@ def test_manual_outcomes_keep_manual_model_attribution(app_module, db):
     assert outcome.model_name == MANUAL_OUTCOME_MODEL_NAME
 
 
+def test_outcome_never_uses_payload_price_when_target_snapshot_is_missing(app_module, db):
+    from app.models.analysis import AnalysisRun
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.services.pipeline.persistence import _save_recommendations
+
+    run_date = date(2026, 7, 16)
+    run = AnalysisRun(run_date=run_date, status="completed", trigger="test")
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    _save_recommendations(
+        db,
+        run.id,
+        {"buy_recommendations": [{
+            "code": "NOQUOTE1", "name": "缺快照", "entry_price": 88.8,
+            "exit_price": 99.9, "candidate_status": "accepted",
+        }]},
+        {"hold_reviews": [], "reduce_recommendations": [], "sell_recommendations": []},
+        rec_date=run_date,
+        snapshot={"NOQUOTE1": {"price": 11.1}},
+    )
+
+    outcome = db.query(RecommendationOutcome).filter_by(run_id=run.id, code="NOQUOTE1").one()
+    assert outcome.entry_price is None
+    assert outcome.evaluation_price_source == "missing_target_snapshot"
+    assert "missing_target_snapshot" in outcome.note
+
+
+def test_outcome_uses_persisted_target_snapshot_not_payload_price(app_module, db):
+    from app.models.analysis import AnalysisRun
+    from app.models.recommendation_outcome import RecommendationOutcome
+    from app.models.snapshot import StockSnapshot
+    from app.services.pipeline.persistence import _save_recommendations
+
+    run_date = date(2026, 7, 17)
+    run = AnalysisRun(run_date=run_date, status="completed", trigger="test")
+    db.add_all([
+        run,
+        StockSnapshot(date=run_date, code="DBQUOTE1", name="已落库", price=10.2),
+    ])
+    db.commit()
+    db.refresh(run)
+
+    _save_recommendations(
+        db,
+        run.id,
+        {"buy_recommendations": [{
+            "code": "DBQUOTE1", "name": "已落库", "entry_price": 88.8,
+            "candidate_status": "accepted",
+        }]},
+        {"hold_reviews": [], "reduce_recommendations": [], "sell_recommendations": []},
+        rec_date=run_date,
+        snapshot={"DBQUOTE1": {"price": 11.1}},
+    )
+
+    outcome = db.query(RecommendationOutcome).filter_by(run_id=run.id, code="DBQUOTE1").one()
+    assert outcome.entry_price == 10.2
+
+
 def test_outcome_theses_extracts_serenity_lifecycle(app_module, db, client):
     from app.models.analysis import AnalysisRun
     from app.services.pipeline.persistence import _save_recommendations

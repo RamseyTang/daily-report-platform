@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import json
+import os
 import threading
 import time
 from datetime import date, datetime
@@ -11,6 +13,7 @@ from typing import Any
 from sqlalchemy import func
 
 from app.database import SessionLocal
+from app.config import settings
 from app.models.kline import StockKline
 from app.models.snapshot import StockSnapshot
 from app.services.pattern_scan_service import ensure_local_klines_for_scan
@@ -23,6 +26,7 @@ logger = logging.getLogger(__name__)
 _state_lock = threading.Lock()
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
+_FACTOR_WARMUP_STATE_FILE = os.path.join(settings.DATA_DIR, "daily_factor_warmup.json")
 _state: dict[str, Any] = {
     "running": False,
     "status": "stopped",
@@ -39,6 +43,7 @@ _state: dict[str, Any] = {
     "last_success_at": "",
     "last_error": "",
     "result": {},
+    "factor_warmup": {},
 }
 
 
@@ -49,7 +54,180 @@ def _set_state(**updates) -> None:
 
 def get_daily_kline_sync_status() -> dict[str, Any]:
     with _state_lock:
-        return dict(_state)
+        result = dict(_state)
+    # The warmup marker survives a service restart, unlike the sync thread state.
+    result["factor_warmup"] = result.get("factor_warmup") or _load_factor_warmup_state()
+    return result
+
+
+def _load_factor_warmup_state() -> dict[str, Any]:
+    try:
+        with open(_FACTOR_WARMUP_STATE_FILE, encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _save_factor_warmup_state(value: dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(_FACTOR_WARMUP_STATE_FILE), exist_ok=True)
+        tmp_path = f"{_FACTOR_WARMUP_STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, default=str)
+        os.replace(tmp_path, _FACTOR_WARMUP_STATE_FILE)
+    except OSError as exc:
+        logger.warning("[daily-kline-sync] 因子预热状态无法持久化: %s", exc)
+
+
+def _unique_codes(codes: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for code in codes:
+        normalized = str(code or "").strip()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+def _latest_stage_cache_data() -> tuple[dict[str, Any], str]:
+    """Load the newest resumable cache without assuming a particular run state."""
+    from app.services.pipeline.cache import STAGE_CACHE_DIR, StageCache
+
+    try:
+        entries = [
+            os.path.join(STAGE_CACHE_DIR, name)
+            for name in os.listdir(STAGE_CACHE_DIR)
+            if name.startswith("stages_run_") and name.endswith(".pkl")
+        ]
+        path = max(entries, key=os.path.getmtime)
+    except (OSError, ValueError):
+        return {}, ""
+    return StageCache(path).data, path
+
+
+def _cache_candidate_codes(cache: dict[str, Any]) -> list[str]:
+    """Extract an explicit pool first; older caches fall back to their own inputs."""
+    result: list[str] = []
+    for key in ("candidate_codes", "factor_codes", "accepted_candidate_codes"):
+        value = cache.get(key)
+        if isinstance(value, (list, tuple, set)):
+            result.extend(str(code or "") for code in value)
+    for key in ("candidate_pool",):
+        value = cache.get(key)
+        if isinstance(value, list):
+            result.extend(str(item.get("code") or "") for item in value if isinstance(item, dict))
+    return _unique_codes(result)
+
+
+def _warmup_codes_from_cache(db, cache: dict[str, Any], max_codes: int) -> tuple[list[str], dict[str, Any]]:
+    """Keep the warmup bounded to the last analysis pool plus active tracker context."""
+    cache_codes = _cache_candidate_codes(cache)
+    selection_error = ""
+    if not cache_codes:
+        snapshot = cache.get("snapshot") if isinstance(cache.get("snapshot"), dict) else {}
+        news = cache.get("analyzed_news") if isinstance(cache.get("analyzed_news"), list) else []
+        if snapshot:
+            try:
+                init_legacy_path()
+                from tracker.stock_recommender import StockRecommender
+
+                cache_codes = StockRecommender().select_candidate_codes(snapshot, news)
+            except Exception as exc:
+                selection_error = f"{type(exc).__name__}: {exc}"
+
+    forced_codes: list[str] = []
+    try:
+        from app.repositories import position_repo
+
+        forced_codes.extend(str(row.get("code") or "") for row in position_repo.list_open())
+        forced_codes.extend(str(row.get("code") or "") for row in position_repo.list_watchlist())
+    except Exception as exc:
+        selection_error = selection_error or f"{type(exc).__name__}: {exc}"
+
+    limit = max(1, min(int(max_codes), 80))
+    codes = _unique_codes(forced_codes + cache_codes)[:limit]
+    return codes, {
+        "candidate_count": len(_unique_codes(cache_codes)),
+        "forced_count": len(_unique_codes(forced_codes)),
+        "selection_error": selection_error,
+        "source_market_date": str(cache.get("market_data_date") or "")[:10],
+    }
+
+
+def _warm_factors_after_kline_sync(db, target: date) -> dict[str, Any]:
+    """Prewarm a bounded candidate set; no outcome here can downgrade daily K sync."""
+    previous = _load_factor_warmup_state()
+    target_text = str(target)
+    if not settings.DAILY_KLINE_FACTOR_WARMUP_ENABLED:
+        return {
+            "status": "disabled", "target_date": target_text,
+            "finished_at": local_now_iso(), "error": "",
+        }
+    if previous.get("target_date") == target_text and previous.get("status") == "completed":
+        return {**previous, "status": "already_completed"}
+
+    retry_seconds = max(60, int(settings.DAILY_KLINE_FACTOR_WARMUP_RETRY_SEC))
+    if previous.get("target_date") == target_text and previous.get("status") == "failed":
+        try:
+            elapsed = (local_now() - datetime.fromisoformat(previous["finished_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            elapsed = retry_seconds
+        if elapsed < retry_seconds:
+            return {**previous, "status": "retry_wait"}
+
+    cache, cache_path = _latest_stage_cache_data()
+    codes, source_meta = _warmup_codes_from_cache(
+        db, cache, settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES,
+    )
+    started_at = local_now_iso()
+    base = {
+        "target_date": target_text,
+        "started_at": started_at,
+        "source_stage_cache": os.path.basename(cache_path),
+        "requested_count": len(codes),
+        "max_codes": max(1, min(int(settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES), 80)),
+        **source_meta,
+    }
+    if not codes:
+        result = {
+            **base, "status": "skipped_no_candidates", "finished_at": local_now_iso(),
+            "local_covered": 0, "enriched_covered": 0, "remote_complete": 0,
+            "error": source_meta["selection_error"] or "最近阶段缓存没有可预热的候选或强制股票",
+        }
+        _save_factor_warmup_state(result)
+        return result
+
+    # Do not pass an older cache snapshot as if it were today's quote.
+    snapshot = cache.get("snapshot") if source_meta["source_market_date"] == target_text else {}
+    try:
+        from app.services.factor_service import build_enriched_factor_map
+
+        local_map, enriched_map, meta = build_enriched_factor_map(
+            codes, snapshot=snapshot, target_date=target,
+        )
+        result = {
+            **base,
+            "status": "completed",
+            "finished_at": local_now_iso(),
+            "local_covered": len(local_map),
+            "enriched_covered": len(enriched_map),
+            "remote_complete": int((meta or {}).get("remote_complete_count") or 0),
+            "money_flow_complete": int((meta or {}).get("money_flow_complete_count") or 0),
+            "finance_complete": int((meta or {}).get("finance_complete_count") or 0),
+            "remote_budget_exhausted": bool((meta or {}).get("remote_budget_exhausted")),
+            "error": "",
+        }
+    except Exception as exc:
+        result = {
+            **base, "status": "failed", "finished_at": local_now_iso(),
+            "local_covered": 0, "enriched_covered": 0, "remote_complete": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        logger.warning("[daily-kline-sync] 因子预热失败（不影响日K）: %s", result["error"])
+    _save_factor_warmup_state(result)
+    return result
 
 
 def _expected_target_date() -> date:
@@ -223,12 +401,14 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             return get_daily_kline_sync_status()
         if not before["stale"] and before["covered"] > 0 and before["missing"] == 0:
             previous_success = get_daily_kline_sync_status().get("last_success_at", "")
+            factor_warmup = _warm_factors_after_kline_sync(db, target)
             _set_state(
                 status="completed",
                 running=False,
                 progress=100.0,
                 last_error="",
                 last_success_at=previous_success or checked_at,
+                factor_warmup=factor_warmup,
                 **base,
             )
             return get_daily_kline_sync_status()
@@ -282,6 +462,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             error = f"目标交易日 {target} 未获取到日K"
         status = "completed" if completed else ("failed" if error else "partial")
         previous_success = get_daily_kline_sync_status().get("last_success_at", "")
+        factor_warmup = _warm_factors_after_kline_sync(db, target) if completed else _load_factor_warmup_state()
         _set_state(
             status=status,
             running=False,
@@ -296,6 +477,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             last_success_at=finished if status == "completed" else previous_success,
             last_error=error,
             result=result,
+            factor_warmup=factor_warmup,
         )
         return get_daily_kline_sync_status()
     finally:

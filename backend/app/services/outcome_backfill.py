@@ -264,13 +264,27 @@ def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Op
 
 def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
     """对单条 outcome 做最大尝试回填。返回是否更新过。"""
-    if not oc.code or not oc.rec_date or not oc.entry_price:
-        # entry_price=0 或字段缺失：标记 note 后跳过，避免反复扫描
-        if not oc.note:
-            oc.note = f"skip: missing fields (entry_price={oc.entry_price}, code={oc.code})"
+    if not oc.code or not oc.rec_date:
+        # A code/date-less row has neither a signal nor an execution identity
+        # that can be reconciled safely.
+        note = f"missing_target_snapshot: entry_price unavailable (code={oc.code})"
+        updated = _clear_trade_metrics(oc, note)
+        updated |= _set_if_changed(oc, "evaluation_price_source", "missing_target_snapshot")
+        if updated:
             oc.last_calc_at = local_now()
-            return True
-        return False
+        return updated
+
+    if oc.rec_type != "buy" and not oc.entry_price:
+        # Missing target-day evidence must never leave earlier/injected metrics
+        # visible for signal reviews. Buy outcomes are different: a later
+        # tracker execution can provide an authoritative execution basis even
+        # when the recommendation-day snapshot was unavailable.
+        note = f"missing_target_snapshot: entry_price unavailable (code={oc.code})"
+        updated = _clear_trade_metrics(oc, note)
+        updated |= _set_if_changed(oc, "evaluation_price_source", "missing_target_snapshot")
+        if updated:
+            oc.last_calc_at = local_now()
+        return updated
 
     start_date, entry, updated, deferred = _resolve_execution_basis(db, oc)
     if deferred:

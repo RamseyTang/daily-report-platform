@@ -1532,6 +1532,23 @@ def test_pending_sell_executes_on_next_valid_quote(app_module):
     assert _strict_bool("0") is False
 
 
+def test_pending_sell_normalizes_equivalent_price_phrase(app_module):
+    from app.services import trigger_monitor
+
+    hit = trigger_monitor.evaluate_pending_sell_candidate(
+        {"trigger_condition": "现价达到或高于 16.80 元"},
+        {"price": 16.82, "change_pct": 2.13},
+    )
+    miss = trigger_monitor.evaluate_pending_sell_candidate(
+        {"trigger_condition": "现价达到或高于 16.80 元"},
+        {"price": 16.79, "change_pct": 1.90},
+    )
+
+    assert hit["action"] == "trigger"
+    assert miss["action"] == "pending"
+    assert "不可安全自动判定" not in miss["reason"]
+
+
 def test_unparseable_pending_sell_warns_once(app_module):
     from app.services import trigger_monitor
 
@@ -3310,7 +3327,9 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
     )
     result = tracker.trigger_watchlist_item(item["id"], 10.6, "突破确认")
     assert result["_execution_event_id"]
-    assert len(replace_calls) == 1
+    # One validated atomic replacement maintains last-good, then one updates
+    # the primary state file.
+    assert len(replace_calls) == 2
     assert tracker.get_pending_execution_events()
 
     tracker.apply_add_position(
@@ -3381,6 +3400,42 @@ def test_same_day_reopen_and_repeated_reductions_keep_unique_audit_ids(
     assert [event["id"] for event in tracker.get_pending_execution_events()] == [
         event_two["_execution_event_id"]
     ]
+
+
+def test_pending_sell_rejects_ambiguous_reduce_and_dedupes_same_target(
+    app_module, tmp_path, monkeypatch,
+):
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import tracker.position_tracker as pt
+
+    monkeypatch.setattr(pt, "POSITIONS_FILE", str(tmp_path / "positions.json"))
+    tracker = pt.PositionTracker()
+    position = tracker.open_position(
+        code="601872", name="招商轮船", entry_price=14.98, reason="测试",
+        target_price=16.8, stop_loss=13.95, position_size="2%", holding_type="中线",
+    )
+
+    rejected = tracker.add_to_pending_sells(
+        position["id"], "601872", "招商轮船", 16.79, "减仓但未写目标",
+        is_reduce=True, reduce_to="", trigger_condition="现价站上16.79元",
+    )
+    first = tracker.add_to_pending_sells(
+        position["id"], "601872", "招商轮船", 16.80, "减至1%",
+        is_reduce=True, reduce_to="累计1%", trigger_condition="现价达到或高于16.80元",
+        trigger_kind="ai_sell",
+    )
+    second = tracker.add_to_pending_sells(
+        position["id"], "601872", "招商轮船", 16.85, "同一减仓目标更新",
+        is_reduce=True, reduce_to="剩余1%", trigger_condition="现价站上16.85元",
+    )
+
+    assert rejected["status"] == "rejected"
+    assert first["id"] == second["id"]
+    reduce_items = [item for item in tracker.get_pending_sells() if item.get("is_reduce")]
+    assert len(reduce_items) == 1
+    assert reduce_items[0]["exit_price"] == 16.85
 
 
 def test_same_day_recreated_watchlist_keeps_unique_outbox_chain(

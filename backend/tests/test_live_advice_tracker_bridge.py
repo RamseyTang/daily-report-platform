@@ -221,7 +221,13 @@ def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_
     }, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
 
-    acc = LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=50000)
+    acc = LiveAccount(
+        id=1,
+        name="测试账户",
+        initial_capital=100000,
+        cash_balance=50000,
+        strategy_profile="长线底仓60000股；T仓只计算扣费后的闭环收益。",
+    )
     holding = LiveHolding(
         account_id=1,
         code="600111",
@@ -284,9 +290,12 @@ def test_build_advice_prompt_includes_tracker_today_context(app_module, db, tmp_
     assert "现价9.8 盈亏-2.0%" in prompt
     assert "建议减仓价9.80" in prompt
     assert "新候选(300222)" in prompt
+    assert "长线底仓60000股；T仓只计算扣费后的闭环收益。" in prompt
+    assert payload["account"]["strategy_profile"] == acc.strategy_profile
     assert "tracker参考度" in live_trading.SYSTEM_LIVE_ADVICE
     assert "首选决策锚点" in live_trading.SYSTEM_LIVE_ADVICE
     assert "可执行当前价" in live_trading.SYSTEM_LIVE_ADVICE
+    assert "完成卖出且扣除费用/滑点后仍为正" in live_trading.SYSTEM_LIVE_ADVICE
     assert factor_calls
     assert factor_calls[0]["persist"] is False
 

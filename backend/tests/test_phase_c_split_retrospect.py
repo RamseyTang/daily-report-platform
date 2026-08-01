@@ -1,6 +1,6 @@
 """Phase C 分区复盘回归测试。"""
 
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -156,11 +156,92 @@ def test_phase_c_split_prompts_keep_live_input_isolated(app_module):
     assert "{position_text}" not in svc.USER_RETROSPECT_LIVE
     assert "{news_text}" not in svc.USER_RETROSPECT_LIVE
     assert "禁止使用：持仓追踪推荐材料" in svc.SYSTEM_RETROSPECT_LIVE
+    assert "区分长线底仓与 T 仓" in svc.SYSTEM_RETROSPECT_LIVE
 
     assert "{rec_text}" in svc.USER_RETROSPECT_TRACKING
     assert "{position_text}" in svc.USER_RETROSPECT_TRACKING
     assert "{advice_text}" not in svc.USER_RETROSPECT_TRACKING
     assert "禁止使用：实盘运营 LiveAdvice" in svc.SYSTEM_RETROSPECT_TRACKING
+
+
+def test_live_retrospect_material_includes_strategy_and_actual_trade(app_module, db):
+    from app.models.live_trading import LiveAccount, LiveAdvice, LiveTrade
+    from app.services.phase_c_service import _build_advice_text
+
+    review_date = date(2026, 7, 30)
+    account = LiveAccount(
+        id=9901,
+        name="测试账户",
+        initial_capital=100000,
+        cash_balance=10000,
+        strategy_profile="底仓60000股；T仓按闭环净收益复盘。",
+    )
+    advice = LiveAdvice(
+        id=97001,
+        account_id=9901,
+        run_id=99001,
+        summary="继续按底仓与T仓分层",
+        strategy_notes="等待压力位",
+        actions_json="[]",
+    )
+    trade = LiveTrade(
+        id=97002,
+        account_id=9901,
+        code="600048",
+        name="保利发展",
+        action="sell",
+        price=5.3,
+        quantity=2000,
+        amount=10600,
+        source="broker_screenshot",
+        reason="用户截图补录；归类为T操作",
+        traded_at=datetime(2026, 7, 30, 12, 0),
+    )
+    db.add_all([account, advice, trade])
+    db.commit()
+
+    text, metrics = _build_advice_text(db, review_date, run_id=99001)
+
+    assert "底仓60000股；T仓按闭环净收益复盘。" in text
+    assert "当日实际成交" in text
+    assert "sell 保利发展(600048) @5.300 x2000" in text
+    assert metrics["actual_trades"] == [trade.id]
+
+
+def test_live_retrospect_keeps_actual_trade_without_advice(app_module, db):
+    from app.models.live_trading import LiveAccount, LiveTrade
+    from app.services.phase_c_service import _build_advice_text
+
+    review_date = date(2026, 7, 31)
+    account = LiveAccount(
+        id=9902,
+        name="无建议成交账户",
+        initial_capital=100000,
+        cash_balance=10000,
+        strategy_profile="底仓与T仓分层。",
+    )
+    trade = LiveTrade(
+        id=97003,
+        account_id=9902,
+        code="600048",
+        name="保利发展",
+        action="sell",
+        price=5.4,
+        quantity=1000,
+        amount=5400,
+        source="broker_screenshot",
+        reason="用户截图补录；T操作",
+        traded_at=datetime(2026, 7, 31, 10, 0),
+    )
+    db.add_all([account, trade])
+    db.commit()
+
+    text, metrics = _build_advice_text(db, review_date, run_id=99999)
+
+    assert "当日无对应 LiveAdvice" in text
+    assert "sell 保利发展(600048) @5.400 x1000" in text
+    assert metrics["advice_id"] is None
+    assert metrics["actual_trades"] == [trade.id]
 
 
 def test_compose_overall_verdict_keeps_sections_separate(app_module):

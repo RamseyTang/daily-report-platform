@@ -46,10 +46,14 @@ def compose_strategy_version(
     high_threshold: float,
     mid_threshold: float,
 ) -> str:
-    """Freeze the rule baseline plus model/threshold inputs into one cohort key."""
+    """Freeze decision and measurement assumptions into one cohort key."""
     base = str(base_version or settings.STRATEGY_VERSION or "tracker-v2").strip()
     model = str(model_name or "unknown-model").strip().replace("|", "/")
-    return f"{base}|{model}|h{high_threshold:g}|m{mid_threshold:g}"[:120]
+    return (
+        f"{base}|{model}|h{high_threshold:g}|m{mid_threshold:g}|"
+        f"{settings.TRACKER_METRIC_VERSION}|{settings.TRACKER_COST_POLICY}|"
+        f"{settings.TRACKER_BENCHMARK_POLICY}"
+    )[:120]
 
 
 def _save_indices(db: Session, market_data: dict, target_date: date = None):
@@ -104,15 +108,40 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
     default_meta = quote_metadata(today, source="market_snapshot")
     batch = []
     for code, data in snapshot.items():
+        if not isinstance(data, dict):
+            continue
         quote_at = _quote_datetime(data.get("quote_at"))
         captured_at = _quote_datetime(data.get("captured_at"))
-        # 周末运行会把最近交易日作为 target_date；此时行情语义仍是该交易日收盘。
+        # A snapshot without an upstream market timestamp cannot establish that
+        # this price belongs to the requested trading day.  Do not synthesize a
+        # close timestamp here: downstream execution and outcome logic treats
+        # persisted snapshots as the single trusted price source.
+        if quote_at is None:
+            logger.warning(
+                "[snapshot] reject quote without usable market timestamp: "
+                "code=%s target_date=%s source=%s",
+                code,
+                today,
+                data.get("quote_source") or data.get("source") or "unknown",
+            )
+            continue
+        # Do not relabel an upstream stale quote as this run's close.  Keeping it
+        # out of the target-day snapshot is safer than making a historical price
+        # look tradeable for the requested day.
         if quote_at and quote_at.date() != today:
-            quote_at = default_meta["quote_at"]
+            logger.warning(
+                "[snapshot] reject quote with mismatched market date: code=%s "
+                "quote_at=%s target_date=%s source=%s",
+                code,
+                quote_at.isoformat(timespec="seconds"),
+                today,
+                data.get("quote_source") or data.get("source") or "unknown",
+            )
+            continue
         has_final = "is_final" in data
         item_meta = {
             **default_meta,
-            "quote_at": quote_at or default_meta["quote_at"],
+            "quote_at": quote_at,
             "captured_at": captured_at or default_meta["captured_at"],
             "source": str(data.get("quote_source") or data.get("source") or default_meta["source"]),
             "market_phase": str(data.get("market_phase") or default_meta["market_phase"]),
@@ -241,13 +270,13 @@ def _save_recommendations(
     一行 outcome（pnl 列暂空，由 outcome_backfill 异步回填）。同一标的若同时
     有 hold 评估和 sell/reduce 动作，按 sell > reduce > hold 只保存一条动作；
     hold 评估嵌入动作 payload 的 holding_assessment，避免丢失分析上下文。
-    传入 snapshot 用于补全 entry_price（推荐时价快照）；
+    推荐时价只从已落库的目标市场日快照读取；
     sector_lookup 是个 callable(code, name)→str，用于补全板块字段。
 
-    向后兼容：snapshot 和 sector_lookup 均可省略，省略时 outcome 仅记录基础字段。
+    向后兼容：snapshot 参数保留给既有调用方，缺少已落库快照时 outcome
+    保持价格缺失，不会回退到 AI/client payload。
     """
     rec_date = rec_date or local_today()
-    snapshot = snapshot or {}
     db.query(RecommendationOutcome).filter(
         RecommendationOutcome.run_id == run_id
     ).delete(synchronize_session=False)
@@ -332,14 +361,29 @@ def _save_outcomes(
         mid_th,
     )
 
+    def target_snapshot_price(code: str) -> float | None:
+        if not code:
+            return None
+        row = (
+            db.query(StockSnapshot.price)
+              .filter(StockSnapshot.date == market_data_date, StockSnapshot.code == code)
+              .first()
+        )
+        if not row or row[0] is None:
+            return None
+        try:
+            price = float(row[0])
+        except (TypeError, ValueError):
+            return None
+        return price if price > 0 else None
+
     for rec_obj, payload, rec_type in pending:
         code = rec_obj.code or ""
-        # entry_price 优先用 snapshot 真实当日价；fallback 到 AI 给的 entry_price
-        snap = snapshot.get(code, {}) if snapshot else {}
-        entry_price = (
-            float(snap.get("price") or 0)
-            or float(payload.get("entry_price") or payload.get("exit_price") or 0)
-        )
+        # The passed stage-cache dict is not evidence by itself: it may be stale
+        # or have failed persistence.  Only the target-day DB snapshot may set
+        # the outcome basis; AI/client entry_price and exit_price never may.
+        entry_price = target_snapshot_price(code)
+        missing_snapshot = entry_price is None
         sector = ""
         if sector_lookup and code:
             try:
@@ -380,6 +424,10 @@ def _save_outcomes(
             execution_source = "signal_review"
             note = None
 
+        if missing_snapshot:
+            missing_note = f"missing_target_snapshot: {code or 'unknown'} @ {market_data_date}"
+            note = f"{note}; {missing_note}" if note else missing_note
+
         db.add(RecommendationOutcome(
             rec_id=rec_obj.id,
             run_id=run_id,
@@ -390,7 +438,8 @@ def _save_outcomes(
             market_data_date=market_data_date,
             effective_date=effective_date,
             evaluation_price_source=(
-                "signal_snapshot" if effective_date == rec_date else "next_session_pending"
+                "missing_target_snapshot" if missing_snapshot
+                else "signal_snapshot" if effective_date == rec_date else "next_session_pending"
             ),
             entry_price=entry_price,
             target_price=float(payload.get("target_price") or 0) or None,

@@ -32,7 +32,7 @@ from app.models.stock_analysis import Recommendation
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.analysis import AnalyzedNews, AnalysisRun
 from app.models.position import Position
-from app.models.live_trading import LiveAdvice
+from app.models.live_trading import LiveAccount, LiveAdvice, LiveTrade
 from app.utils.legacy_bridge import init_legacy_path
 from app.utils.time_utils import local_now, local_today
 from app.utils.trading_dates import market_snapshot_date_for_run
@@ -269,11 +269,12 @@ USER_RETROSPECT_TRACKING = """【时间信号】
 SYSTEM_RETROSPECT_LIVE = """你是 A 股实盘运营复盘专家。只复盘「实盘运营 LiveAdvice」模块。
 
 【数据边界】
-- 允许使用：大盘、高价值新闻、实盘运营复盘材料、前一次实盘运营复盘。
+- 允许使用：大盘、高价值新闻、实盘运营策略/建议/实际成交材料、前一次实盘运营复盘。
 - 禁止使用：持仓追踪推荐材料、当前持仓表现、tracker 的 hold/reduce/sell/buy 分桶。
 - 禁止评价非实盘持仓标的；如果某股票不在实盘持仓或 LiveAdvice.actions 中，不要写入 live_review。
 - 如果实盘材料里没有某个动作或标的，不要从 tracker/持仓里补；只能写“实盘建议未覆盖/未执行”。
 - 不要评价 tracker 推荐是否正确；只评价 LiveAdvice 自身的动作、连续性、风险控制与执行约束。
+- 如果输入含账户“strategy_profile”，必须区分长线底仓与 T 仓：只把扣除可见费用/滑点后完成闭环的价差计为有效 T；单纯补仓不能写成已经降低成本，卖出也不能因短期盈利而忽略底仓下限。
 
 请严格按 JSON 返回，不要额外文字：
 {
@@ -298,7 +299,7 @@ USER_RETROSPECT_LIVE = """【时间信号】
 【{review_date} 大盘】
 {indices_text}
 
-【{review_date} 实盘运营复盘材料】（仅 LiveAdvice.actions / strategy_notes / 连续性）
+【{review_date} 实盘运营复盘材料】（账户策略 / LiveAdvice / 当日实际成交）
 {advice_text}
 
 【{review_date} 卖后复盘材料】（仅 live_trade；用于复核实盘卖出时点）
@@ -1044,31 +1045,85 @@ def _build_advice_text(db: Session, today: date, run_id: int) -> tuple[str, dict
         cutoff = datetime.combine(today, datetime.min.time())
         q = q.filter(LiveAdvice.created_at >= cutoff)
     advice = q.order_by(desc(LiveAdvice.created_at)).first()
-    if not advice:
-        return "（今日无实盘 AI 建议）", {}
+
+    account = None
+    if advice:
+        account = db.query(LiveAccount).filter(LiveAccount.id == advice.account_id).first()
+    if not account:
+        traded_account_id = (
+            db.query(LiveTrade.account_id)
+            .filter(func.date(LiveTrade.traded_at) == today.isoformat())
+            .order_by(LiveTrade.traded_at.desc(), LiveTrade.id.desc())
+            .scalar()
+        )
+        if traded_account_id is not None:
+            account = db.query(LiveAccount).filter(LiveAccount.id == traded_account_id).first()
+    if not account:
+        account = db.query(LiveAccount).order_by(LiveAccount.id.asc()).first()
+
+    actual_trades = []
+    if account:
+        actual_trades = (
+            db.query(LiveTrade)
+            .filter(
+                LiveTrade.account_id == account.id,
+                func.date(LiveTrade.traded_at) == today.isoformat(),
+            )
+            .order_by(LiveTrade.traded_at.asc(), LiveTrade.id.asc())
+            .all()
+        )
+
+    if not advice and not actual_trades and not (account and account.strategy_profile):
+        return "（今日无实盘 AI 建议或实际成交）", {
+            "advice_id": None,
+            "continuity": None,
+            "actions": [],
+            "actual_trades": [],
+        }
 
     snap_today = {
         s.code: float(s.price or 0)
         for s in db.query(StockSnapshot).filter(StockSnapshot.date == today).all()
     }
 
-    try:
-        actions = json.loads(advice.actions_json) if advice.actions_json else []
-    except Exception:
-        actions = []
+    actions = []
+    if advice:
+        try:
+            actions = json.loads(advice.actions_json) if advice.actions_json else []
+        except Exception:
+            actions = []
 
-    lines = [
-        f"建议 id={advice.id} source={advice.source or 'unknown'} run_id={advice.run_id or '—'}",
-        f"早盘结论: {advice.summary or ''}",
-    ]
-    filtered_notes = _filter_live_strategy_notes(advice.strategy_notes or "")
+    lines = []
+    if advice:
+        lines.extend([
+            f"建议 id={advice.id} source={advice.source or 'unknown'} run_id={advice.run_id or '—'}",
+            f"早盘结论: {advice.summary or ''}",
+        ])
+    else:
+        lines.append("当日无对应 LiveAdvice；仅按账户策略与实际成交复盘。")
+    if account and account.strategy_profile:
+        lines.append(f"用户持久实盘策略: {account.strategy_profile}")
+    if actual_trades:
+        lines.append("当日实际成交（与建议动作分开核对）:")
+        for trade in actual_trades:
+            lines.append(
+                f"- {trade.action} {trade.name or ''}({trade.code}) "
+                f"@{trade.price:.3f} x{trade.quantity} source={trade.source or 'unknown'}；"
+                f"{(trade.reason or '')[:120]}"
+            )
+    filtered_notes = _filter_live_strategy_notes(advice.strategy_notes or "") if advice else ""
     if filtered_notes:
         lines.append(f"实盘策略思路（已过滤 tracker/候选池引用）: {filtered_notes}")
-    if advice.continuity:
+    if advice and advice.continuity:
         lines.append(f"连续性: {advice.continuity}（{advice.continuity_reason or ''}）")
     if not actions:
-        lines.append("- 无具体动作建议")
-        return "\n".join(lines), {"continuity": advice.continuity, "actions": []}
+        lines.append("- 无具体动作建议" if advice else "- 无建议动作可核对，仅核对实际成交")
+        return "\n".join(lines), {
+            "advice_id": advice.id if advice else None,
+            "continuity": advice.continuity if advice else None,
+            "actions": [],
+            "actual_trades": [trade.id for trade in actual_trades],
+        }
 
     for act in actions:
         code = act.get("code", "")
@@ -1088,6 +1143,7 @@ def _build_advice_text(db: Session, today: date, run_id: int) -> tuple[str, dict
         "advice_id": advice.id,
         "continuity": advice.continuity,
         "actions": actions,
+        "actual_trades": [trade.id for trade in actual_trades],
     }
 
 
@@ -1584,7 +1640,7 @@ def _push_to_dingtalk(
     notifier = DingTalkNotifier()
     if not notifier.has_targets:
         logger.info("[phase-c] DINGTALK_WEBHOOK 未配置，跳过推送")
-        return
+        return {"delivered": 0, "expected": 0, "failed": 0}
 
     if mode == "weekend_or_holiday" and run_date and run_date != review_date:
         title  = f"📒 节假日复盘（{run_date} 触发，回顾 {review_date}）"
@@ -1635,17 +1691,43 @@ def _push_to_dingtalk(
             md.append(f"- 🔍 {x}")
 
     if (trigger_execution_audit or {}).get("status") == "error":
-        missed = (trigger_execution_audit or {}).get("counts", {}).get("triggered_but_not_executed", 0)
-        md.append(f"\n**触发执行审计告警**：发现 {missed} 个 tracker 候选条件已满足但未执行；已保留分钟证据，需排查修复。")
-        for item in (
-            row for row in (trigger_execution_audit or {}).get("items", [])
-            if row.get("state") == "triggered_but_not_executed"
-        ):
-            trigger = item.get("trigger") or {}
-            md.append(
-                f"- {item.get('name') or item.get('code')}({item.get('code')}) "
-                f"{trigger.get('time') or '时间缺失'} @ "
-                f"{float(trigger.get('price') or 0):.2f}；{trigger.get('reason') or item.get('reason') or '执行链路未落仓'}"
-            )
+        scopes = (trigger_execution_audit or {}).get("scopes") or {
+            "tracker_buy": trigger_execution_audit or {},
+        }
+        missed_by_scope = {
+            scope: report.get("counts", {}).get("triggered_but_not_executed", 0)
+            for scope, report in scopes.items()
+        }
+        labels = {"tracker_buy": "待买", "tracker_sell": "待卖"}
+        summary = "、".join(
+            f"{labels.get(scope, scope)} {count} 个"
+            for scope, count in missed_by_scope.items() if count
+        )
+        md.append(
+            f"\n**触发执行审计告警**：发现 tracker {summary}条件已满足但未执行；"
+            "已保留分钟证据，需排查修复。"
+        )
+        for scope, report in scopes.items():
+            for item in (
+                row for row in report.get("items", [])
+                if row.get("state") == "triggered_but_not_executed"
+            ):
+                trigger = item.get("trigger") or {}
+                md.append(
+                    f"- [{labels.get(scope, scope)}] "
+                    f"{item.get('name') or item.get('code')}({item.get('code')}) "
+                    f"{trigger.get('time') or '时间缺失'} @ "
+                    f"{float(trigger.get('price') or 0):.2f}；"
+                    f"{trigger.get('reason') or item.get('reason') or '执行链路未落仓'}"
+                )
 
-    notifier._send_markdown(title, "\n".join(md))
+    content = "\n".join(md)
+    expected = len(notifier.targets) * (
+        len(notifier._split_content(content)) if len(content) > notifier.MAX_MSG_LEN else 1
+    )
+    delivered = notifier._send_markdown(title, content)
+    return {
+        "delivered": delivered,
+        "expected": expected,
+        "failed": max(0, expected - delivered),
+    }

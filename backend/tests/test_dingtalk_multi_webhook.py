@@ -118,3 +118,25 @@ class TestDingTalkMultiWebhook:
         assert "今日非交易日" in msg
         assert "不会成交" in msg
         assert "2026-06-15" in msg
+
+    def test_daily_report_exposes_partial_multi_webhook_delivery(self, monkeypatch):
+        _ensure_legacy_path()
+        from notifier.dingtalk import DingTalkNotifier
+
+        notifier = DingTalkNotifier(
+            webhook="https://example.test/a\nhttps://example.test/b",
+            secret="",
+        )
+        monkeypatch.setattr("notifier.dingtalk.time.sleep", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(
+            notifier,
+            "_do_send",
+            lambda **kwargs: kwargs["target_idx"] == 1,
+        )
+
+        delivery = notifier.send_daily_report(
+            rec_result={}, open_positions=[], review_result={}, operations=[],
+            tracker_stats={}, report_date="2026-07-28",
+        )
+
+        assert delivery == {"delivered": 1, "expected": 2, "failed": 1}

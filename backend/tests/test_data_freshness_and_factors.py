@@ -3,6 +3,20 @@ import json
 import os
 import time
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_factor_warmup_state_file(monkeypatch, tmp_path):
+    """Keep daily-K tests from writing the service's durable warmup marker."""
+    from app.services import daily_kline_sync
+
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "_FACTOR_WARMUP_STATE_FILE",
+        str(tmp_path / "daily_factor_warmup.json"),
+    )
+
 
 def test_news_cache_respects_ttl(tmp_path, monkeypatch):
     from legacy.collectors import news_collector
@@ -229,6 +243,69 @@ def test_daily_kline_sync_rechecks_only_missing_coverage(app_module, monkeypatch
     assert calls[0]["required_date"] == date(2026, 7, 14)
     assert calls[0]["include_st"] is True
     assert calls[0]["require_traded"] is True
+
+
+def test_daily_kline_factor_warmup_is_bounded_and_idempotent(app_module, db, monkeypatch, tmp_path):
+    from app.services import daily_kline_sync
+    from app.services import factor_service
+    from app.repositories import position_repo
+
+    target = date(2026, 7, 14)
+    calls = []
+    monkeypatch.setattr(daily_kline_sync, "_FACTOR_WARMUP_STATE_FILE", str(tmp_path / "warmup.json"))
+    monkeypatch.setattr(daily_kline_sync, "_latest_stage_cache_data", lambda: ({
+        "candidate_codes": ["000001", "000002", "000001"],
+        "market_data_date": "2026-07-13",
+        "snapshot": {"000001": {"price": 99}},
+    }, "stages_run_9.pkl"))
+    monkeypatch.setattr(position_repo, "list_open", lambda: [{"code": "000003"}])
+    monkeypatch.setattr(position_repo, "list_watchlist", lambda: [{"code": "000002"}])
+    monkeypatch.setattr(daily_kline_sync.settings, "DAILY_KLINE_FACTOR_WARMUP_ENABLED", True)
+    monkeypatch.setattr(daily_kline_sync.settings, "DAILY_KLINE_FACTOR_WARMUP_MAX_CODES", 2)
+
+    def fake_build(codes, *, snapshot, target_date):
+        calls.append((list(codes), snapshot, target_date))
+        return ({code: {} for code in codes}, {code: {} for code in codes}, {
+            "remote_complete_count": len(codes),
+            "money_flow_complete_count": len(codes),
+            "finance_complete_count": len(codes),
+        })
+
+    monkeypatch.setattr(factor_service, "build_enriched_factor_map", fake_build)
+
+    first = daily_kline_sync._warm_factors_after_kline_sync(db, target)
+    second = daily_kline_sync._warm_factors_after_kline_sync(db, target)
+
+    assert calls == [(["000003", "000002"], {}, target)]
+    assert first["status"] == "completed"
+    assert first["requested_count"] == 2
+    assert first["remote_complete"] == 2
+    assert second["status"] == "already_completed"
+
+
+def test_daily_kline_sync_stays_completed_when_factor_warmup_fails(app_module, monkeypatch):
+    from app.services import daily_kline_sync
+
+    complete_coverage = {
+        "target_date": date(2026, 7, 14),
+        "latest_kline_date": date(2026, 7, 14),
+        "latest_snapshot_date": date(2026, 7, 14),
+        "total": 2,
+        "covered": 2,
+        "missing": 0,
+        "stale": False,
+    }
+    monkeypatch.setattr(daily_kline_sync, "_coverage", lambda db, target=None: complete_coverage)
+    monkeypatch.setattr(daily_kline_sync, "_expected_target_date", lambda: date(2026, 7, 14))
+    monkeypatch.setattr(daily_kline_sync, "_warm_factors_after_kline_sync", lambda db, target: {
+        "status": "failed", "target_date": str(target), "error": "upstream down",
+    })
+
+    status = daily_kline_sync.run_daily_kline_sync_once(force=True)
+
+    assert status["status"] == "completed"
+    assert status["last_error"] == ""
+    assert status["factor_warmup"]["status"] == "failed"
 
 
 def test_daily_kline_sync_universe_includes_traded_st_only(app_module, db):
@@ -1095,6 +1172,7 @@ def test_save_snapshots_updates_existing_rows(app_module, db):
             "name": "平安银行", "price": 10.0, "change_pct": 1.0,
             "volume": 100, "turnover": 2.0, "mkt_cap": 1000,
             "pe": 8.0, "pb": 0.8, "high_52w": 15.0, "low_52w": 8.0,
+            "quote_at": "2026-05-16T14:59:00",
         }
     }, target_date=d)
     _save_snapshots(db, {
@@ -1102,6 +1180,7 @@ def test_save_snapshots_updates_existing_rows(app_module, db):
             "name": "平安银行", "price": 11.0, "change_pct": 2.0,
             "volume": 200, "turnover": 3.0, "mkt_cap": 1100,
             "pe": 9.0, "pb": 0.9, "high_52w": 16.0, "low_52w": 8.5,
+            "quote_at": "2026-05-16T15:00:00",
         }
     }, target_date=d)
 
@@ -1132,6 +1211,53 @@ def test_save_snapshots_preserves_intraday_cache_provenance(app_module, db):
     assert row.captured_at == datetime(2026, 7, 16, 13, 0, 5)
     assert row.is_final is False
     assert row.source == "snapshot_file_cache"
+
+
+def test_save_snapshots_rejects_mismatched_quote_date_without_relabeling(app_module, db, caplog):
+    from app.models.snapshot import StockSnapshot
+    from app.services.pipeline.persistence import _save_snapshots
+
+    target_date = date(2026, 7, 16)
+    db.query(StockSnapshot).filter_by(date=target_date, code="STALE1").delete()
+    _save_snapshots(db, {"STALE1": {
+        "name": "有效快照", "price": 10.0,
+        "quote_at": "2026-07-16T14:30:00",
+    }}, target_date=target_date)
+
+    _save_snapshots(db, {"STALE1": {
+        "name": "陈旧上游", "price": 88.0,
+        "quote_at": "2026-07-15T15:00:00",
+        "quote_source": "stale_cache",
+    }}, target_date=target_date)
+
+    row = db.query(StockSnapshot).filter_by(date=target_date, code="STALE1").one()
+    assert row.price == 10.0
+    assert row.quote_at == datetime(2026, 7, 16, 14, 30)
+    assert "reject quote with mismatched market date" in caplog.text
+
+
+def test_save_snapshots_rejects_missing_quote_timestamp_without_overwriting(app_module, db, caplog):
+    from app.models.snapshot import StockSnapshot
+    from app.services.pipeline.persistence import _save_snapshots
+
+    target_date = date(2026, 7, 16)
+    db.query(StockSnapshot).filter_by(date=target_date, code="MISSING_TS").delete()
+    _save_snapshots(db, {"MISSING_TS": {
+        "name": "可靠快照", "price": 10.0,
+        "quote_at": "2026-07-16T14:55:00",
+    }}, target_date=target_date)
+
+    _save_snapshots(db, {"MISSING_TS": {
+        "name": "无时间戳上游", "price": 88.0,
+        "captured_at": "2026-07-16T15:01:00",
+        "quote_source": "incomplete_provider",
+    }}, target_date=target_date)
+
+    row = db.query(StockSnapshot).filter_by(date=target_date, code="MISSING_TS").one()
+    assert row.name == "可靠快照"
+    assert row.price == 10.0
+    assert row.quote_at == datetime(2026, 7, 16, 14, 55)
+    assert "reject quote without usable market timestamp" in caplog.text
 
 
 def test_tencent_snapshot_parses_valuation_fields(monkeypatch):

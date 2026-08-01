@@ -14,13 +14,16 @@ venv/
 
 # 数据库 / 运行数据 / 输出产物（不入库）
 backend/*.db
+backend/*.db-*
 backend/*.sqlite*
 backend/data/*.db
+backend/data/*.db-*
 backend/data/*.sqlite*
 backend/data/*.json
 backend/data/*.lock
 backend/data/archive/
 backend/legacy/data/*.json
+backend/legacy/data/*.last-good
 backend/legacy/data/*.lock
 backend/legacy/data/*.bak_*
 backend/legacy/data/*.bak

@@ -1,23 +1,24 @@
 # Project State
 
-Updated: 2026-07-26
+Updated: 2026-08-01
 
 ## Current Baseline
 
 - Stabilized baseline commit: `1b0c8cb`.
-- The working tree contains an active, uncommitted data-source and factor-coverage change. Do not discard it.
-- Backend full regression suite passes.
+- The July reliability work and August review closure are being organized into auditable Git commits; do not discard unrelated runtime data or ignored recovery backups.
+- Backend full regression collects and passes 615 tests.
 - Frontend production build passes; the remaining Sass legacy API and bundle-size messages are non-blocking warnings.
 - The run#88 cross-process progress mismatch is closed. Pipeline status now reconciles against the newest persisted run/task state, uses a host-level single-flight lock, and requires explicit resume when a database `pending/running` row has no live worker lock.
 
 ## Current Data Health
 
 - CNInfo is the canonical A-share announcement source. Retired CLS/SSE/SZSE direct endpoints and AlphaVantage are disabled by default.
-- CPI, PPI, PMI, and LPR use the current AKShare contracts and select the newest reported period.
+- CPI, PPI, PMI, and LPR use the current AKShare contracts. Historical runs select only observations whose conservative release time is on or before that run's cutoff.
 - Candidate factors use local K-line/quote data first. Remote money/finance factors join ranking only when the whole candidate set is complete; otherwise ranking uniformly falls back to local factors.
 - Money flow uses Sina's per-stock main-flow data. Batch finance uses Sina's five-period lightweight JSON response with hard per-call timeouts; report period and publish date must both be on or before the target date. AData remains explicit opt-in outside the hard-deadline batch path.
 - Same-day valid remote factors are reused. Quarterly finance cache is reusable for at most seven days and stays labeled `finance_cache`; money flow must match the exact target trading date.
 - Remote candidate enrichment has a 90-second batch budget and at most eight concurrent workers. Concurrent coverage relies on the hard deadline instead of an order-dependent cross-stock circuit breaker.
+- After the daily K-line sync completes, a bounded factor warmup reuses the same 90-second enrichment budget for tracker symbols and the latest candidate pool. Success is idempotent by target date; failure stays visible and retries without changing the K-line completion result.
 - Candidate diagnostics split money-flow and finance coverage, source distribution, budget, upstream-empty, unsupported-market, and missing-report-date reasons. Partial remote coverage still ranks the full pool with local factors.
 - WallstreetCN live items use per-item `uri/id`; the fixed channel URL no longer collapses hundreds of messages into one cache row.
 - Industry and concept fund-flow data use Eastmoney where available and independently fall back to THS. THS uses HTTP internally and is explicitly labeled `secondary_low_transport`; missing data remains visible.
@@ -56,6 +57,48 @@ Updated: 2026-07-26
 - Never delete losing tracker trades or rejected signals to improve metrics, backdate prices, rewrite trigger/position status without an audit trail, count untriggered recommendations as tracker profit, replace missing data with neutral values, or change frontend wording/display to manufacture success. Historical corrections must retain reason, before/after values, source, and correction time.
 
 ## Active Review Gate
+
+The 2026-08-01 monthly-plan closure has completed implementation, real-data calibration, full regression, and frontend build.
+
+- Pending-sell text normalizes equivalent comparison phrases such as “达到或高于” before conjunction parsing. New reductions require one parseable target below the current position, and reductions to the same remaining percentage update one rule instead of creating competing actions.
+- The historical招商轮船 rule without `reduce_to` was cancelled through the tracker API and archived as invalid without changing any open/closed position or fabricating a 2026-07-31 trade. The valid 16.80 rule remains subject to its existing two-session early-exit confirmation.
+- Trigger/execution replay now has separate `tracker_buy` and `tracker_sell` scopes. Pending sells, archived sells, exact outbox execution evidence, auto-stop confirmations, early-exit guards, and invalid reductions are reported independently.
+- Snapshot persistence rejects missing, stale, future, or target-date-mismatched quote timestamps instead of relabeling them as target-day 15:00. Outcome entry prices are snapshot-only; missing evidence remains missing and existing unsupported PnL is cleared by backfill.
+- Tracker measurement is frozen as `gross-v1`: lifecycle- and position-weighted gross return, fees/slippage explicitly excluded, and matched-board benchmark attribution. This is honest about the historical schema; a future net-cost model must use a new version rather than rewriting v1.
+- Schema v36 persists live core quantity, T-sleeve limit, economic break-even, known fees/slippage, strategy bucket, T-matched quantity, and cycle ID. Schema v37 binds that boundary to one strategy stock. Deterministic bidirectional lot matching isolates code and cycle, reports known partial costs and open lots, and returns net PnL only when every matched cost is known.
+- The current live account is calibrated to strategy code 600048, a 60,000-share core, 7,900-share maximum T sleeve, and 6.888 economic break-even. The verified 3,200-share T loop has a 1,000 yuan gross spread and 19.91 yuan known partial costs; incomplete slippage/fee evidence keeps net PnL explicitly unknown.
+- Diagnostics now expose post-close factor warmup, single-stock concentration, cash buffer, core/T boundary, tracker sell replay, and tracker recovery state. Current live concentration remains a real warning, not an automatic trade instruction.
+- Backend full regression passes 615 tests; frontend production build, Python compilation, `bash -n start.sh`, and `git diff --check` pass. Final independent audit reports no residual P0/P1/P2. Remaining dependency/build warnings are non-blocking and unchanged.
+
+The 2026-07-30 broker-operation reconciliation and core/T-strategy closure has completed implementation, full regression, and independent re-audit.
+
+- The live account was reconciled from its audited 2026-07-09 baseline instead of being reset. Four screenshot-confirmed Poly Developments trades were appended with source `broker_screenshot`: buy 1,200 at 4.87, buy 2,000 at 4.95, sell 1,800 at 5.18, and sell 2,000 at 5.30. Tracker state and historical live rows were not changed.
+- The resulting live holding is 67,900 shares. The application's remaining-position weighted cost is 6.801, cash is 12,823.50 under the existing fee-exclusive simulation convention, and the 2026-07-30 14:53 user-broker quote is persisted as a non-final 5.28 snapshot with explicit provenance.
+- Cost accounting now stays explicit in the account strategy: 6.801 is the remaining-position weighted cost, while the cumulative economic break-even carried forward from the 6.889 correction baseline is about 6.888 before all later fees. Neither value may be substituted for the other in advice or retrospect.
+- Schema v35 adds a persistent `LiveAccount.strategy_profile`. Live advice receives it as an account-level constraint, manual task state exposes it, and Phase C live review receives both the profile and authoritative same-day `LiveTrade` rows. The policy separates a provisional 60,000-share long-term core from a maximum 7,900-share T sleeve and counts only fee/slippage-adjusted closed spreads as effective T profit.
+- The matched 3,200-share July T loop produced a gross spread of about 1,000 yuan. The additional 600-share net reduction below economic cost offset almost all per-share break-even improvement, so the lower displayed weighted cost is not claimed as equivalent economic profit.
+- Phase C retains account strategy and same-day real trades even when no run-scoped LiveAdvice exists. A real v34 temporary database exercises the v35 migration twice, covering both upgrade and idempotence.
+- Backend full regression collects and passes 558 tests after adding prompt, schema, actual-trade, no-advice, and old-database migration coverage. `compileall` and `git diff --check` pass; the final independent audit reports no P0/P1/P2 finding. The only suite warning remains the existing `py_mini_racer` Python 3.19 deprecation.
+
+The 2026-07-29 tracker-state and manual-stock-context reliability closure has completed implementation, full regression, and independent re-audit.
+
+- Tracker runtime state is no longer allowed to disappear into a synthetic empty account. Every successful primary save refreshes a validated `last-good` copy; a missing primary may recover only from that copy while `PositionTracker` holds the existing cross-process lock.
+- If both tracker files are unavailable while relational tracker positions exist, pipeline decisions, minute monitoring, live-advice tracker context, position-pool APIs, Phase C trigger replay, and diagnostics fail closed. No live account table participates in tracker recovery.
+- A committed primary tracker mutation remains a business success even when the recovery-copy refresh fails. The backup degradation is logged and shown as a diagnostics warning, preventing duplicate retries of an already-committed trade or candidate action.
+- Manual stock-analysis tasks are DB-only and point-in-time. They read the newest persisted snapshot no later than the target trading day and task cutoff, require a same-day non-future factor row, and include only news/history persisted by the task cutoff. Missing or stale evidence remains explicit.
+- The removed eight-second worker no longer continues remote factor writes after an API timeout. SQLite initializes in WAL mode and every application connection has a five-second busy timeout.
+- The prior 2026-07-29 baseline collected and passed 554 tests. Focused recovery/context regression, `compileall`, and `git diff --check` passed; the final independent audit reported no P0/P1/P2 finding.
+
+The 2026-07-28 manual-task idempotency and quote-provenance closure has completed implementation, repeated full regression, frontend build, and independent re-audit.
+
+- Manual task apply is serialized in-process and fenced by a renewable database lease. Applying and finalizing are durable states; stale workers cannot update task state, and a crashed request can resume without regenerating persisted LiveAdvice or StockAnalysis rows.
+- Pipeline decision, live advice, and Phase C notifications use a recoverable finalizing stage. Notification state is recorded before delivery; unknown or partial delivery is visible and never automatically resent, while database/cache/process-state finalization still completes.
+- DingTalk reports expose expected, delivered, and failed message-target counts. A task is marked sent only when every generated message reaches every configured webhook.
+- Schema v33 links manual tasks uniquely to LiveAdvice and StockAnalysis. Schema v34 preserves the most advanced active task per run/stage, cancels superseded rows without deleting audit history, and enforces one active task per run/stage.
+- Automatic API live advice is idempotent by pipeline decision task ID, so a crash between advice persistence and task finalizing does not repeat the model call or create another advice row.
+- Pending task input is immutable: identical context reuses the task; changed context cancels the pending version and creates a new task. Failed tasks with a replacement cannot be resubmitted or applied.
+- Tracker price, observation time, and source move as one tuple. Timezone-aware timestamps are converted to Asia/Shanghai before comparison, and pipeline synchronization cannot overwrite a newer minute-monitor quote.
+- Backend full regression collects and passes 539 tests. Frontend production build passes; only existing dependency deprecation and bundle-size warnings remain. The final independent audit reports no P0/P1/P2 finding.
 
 The 2026-07-26 pipeline-state and historical-trigger audit closure has completed implementation, real dry-run validation, full regression, and independent re-audit.
 

@@ -261,6 +261,29 @@ class PositionTracker:
         event_id = f"{kind}:{item_id}"
         outbox = self._data.setdefault("execution_outbox", [])
         if not any(event.get("id") == event_id for event in outbox):
+            result_item = result.get("item") if isinstance(result, dict) else {}
+            details = result_item if isinstance(result_item, dict) else {}
+            if not details and isinstance(result, dict):
+                details = result
+            result_type = str((result or {}).get("type") or "") if isinstance(result, dict) else ""
+            action = "买入" if kind == "watchlist" else ("减仓" if result_type == "reduce" else "卖出")
+            notification_payload = {
+                "scope": "追踪",
+                "action": action,
+                "name": str(details.get("name") or code),
+                "code": str(code),
+                "signal_price": _nf(price),
+                "target_price": _nf(details.get("exit_price") or details.get("target_price")),
+                "reference_price": _nf(details.get("ref_price") or details.get("exit_price")),
+                "urgency": str(details.get("urgency") or ("high" if kind == "pending_sell" else "medium")),
+                "reason": str(
+                    details.get("lifecycle_reason")
+                    or details.get("exit_reason")
+                    or details.get("reason")
+                    or "盘中条件满足"
+                ),
+            }
+            executed_at = datetime.now().isoformat(timespec="microseconds")
             outbox.append({
                 "id": event_id,
                 "kind": kind,
@@ -269,8 +292,10 @@ class PositionTracker:
                 "price": _nf(price),
                 "position_id": position_id,
                 "result": deepcopy(result),
+                "notification_payload": notification_payload,
                 "status": "pending",
-                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "created_at": executed_at,
+                "executed_at": executed_at,
             })
         return event_id
 
@@ -922,7 +947,7 @@ class PositionTracker:
                 item["status"] = "archived"
                 item["lifecycle_status"] = "archived"
                 item["archived_date"] = today_str
-                item["archived_at"] = datetime.now().isoformat(timespec="seconds")
+                item["archived_at"] = datetime.now().isoformat(timespec="microseconds")
                 item["archive_reason"] = (
                     f"超过 {max_days} 个交易日未触发买入条件（已观察 {age_days} 个交易日）"
                 )
@@ -1108,7 +1133,7 @@ class PositionTracker:
                 item["status"] = "archived"
                 item["lifecycle_status"] = "archived"
                 item["archived_date"] = today
-                item["archived_at"] = datetime.now().isoformat(timespec="seconds")
+                item["archived_at"] = datetime.now().isoformat(timespec="microseconds")
                 item["archive_reason"] = reason
                 item["lifecycle_reason"] = reason
                 item["archive_price"] = _nf(price)
@@ -1173,7 +1198,7 @@ class PositionTracker:
                 target["archive_reason"] = "原持仓不存在，取消加仓"
                 target["lifecycle_reason"] = target["archive_reason"]
                 target["archived_date"] = datetime.now().strftime("%Y-%m-%d")
-                target["archived_at"] = datetime.now().isoformat(timespec="seconds")
+                target["archived_at"] = datetime.now().isoformat(timespec="microseconds")
                 self._data.setdefault("watchlist_archive", []).append(target)
                 self._data["watchlist"] = kept
                 self._save()

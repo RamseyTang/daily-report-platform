@@ -24,6 +24,7 @@ from app.services.pipeline_service import (
     find_resumable_run,
     find_paused_run,
 )
+from app.services.pipeline.cleanup import cancel_run_manual_tasks
 from app.services.config_service import (
     get_ai_config_dict,
     get_news_config_dict,
@@ -279,6 +280,8 @@ def trigger_pipeline(db: Session = Depends(get_db)):
         next_run_id = int(db.query(func.max(AnalysisRun.id)).scalar() or 0) + 1
         cleanup_today_analysis(db, today)
 
+        scoring_config = get_scoring_config_dict(db)
+
         # 创建运行记录
         run = AnalysisRun(
             id=next_run_id,
@@ -286,6 +289,8 @@ def trigger_pipeline(db: Session = Depends(get_db)):
             status="pending",
             trigger="manual",
             strategy_version=settings.STRATEGY_VERSION,
+            high_value_threshold=scoring_config.get("high_value_threshold"),
+            mid_value_threshold=scoring_config.get("mid_value_threshold"),
         )
         db.add(run)
         db.commit()
@@ -296,7 +301,7 @@ def trigger_pipeline(db: Session = Depends(get_db)):
             "ai": get_ai_config_dict(db),
             "news_sources": get_news_config_dict(db),
             "api_keys": get_api_keys_dict(db),
-            "scoring": get_scoring_config_dict(db),
+            "scoring": scoring_config,
             "notification": get_notification_config_dict(db),
         }
 
@@ -548,7 +553,8 @@ def resume_pipeline(db: Session = Depends(get_db)):
 def delete_run(run_id: int, db: Session = Depends(get_db)):
     """
     删除单次运行记录及其所有关联数据（日志、分析结果、推荐、当天的行情/快照
-    仅在只剩这一次 run 时删除），并清理对应的阶段缓存和 AI 缓存文件。
+    仅在只剩这一次 run 时删除），取消未完成手动任务但保留其审计行，并清理
+    对应的阶段缓存和 AI 缓存文件。
     正在运行中的 run 不允许删除。
     """
     from app.models.analysis import AnalyzedNews, AISummary
@@ -577,6 +583,13 @@ def delete_run(run_id: int, db: Session = Depends(get_db)):
           .count()
     )
 
+    # Keep manual-task audit rows, but make every unfinished task inert in the
+    # same transaction as deleting its run.
+    cancel_run_manual_tasks(
+        db,
+        [run_id],
+        reason="关联 pipeline run 已删除，任务不能再提交或应用",
+    )
     db.query(TaskLog).filter(TaskLog.run_id == run_id).delete(synchronize_session=False)
     db.query(AnalyzedNews).filter(AnalyzedNews.run_id == run_id).delete(synchronize_session=False)
     db.query(AISummary).filter(AISummary.run_id == run_id).delete(synchronize_session=False)

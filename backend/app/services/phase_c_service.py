@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime, timedelta
-from typing import Optional, Dict, List
+from typing import Any, Optional, Dict, List
 
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, or_
@@ -36,6 +36,8 @@ from app.models.live_trading import LiveAccount, LiveAdvice, LiveTrade
 from app.utils.legacy_bridge import init_legacy_path
 from app.utils.time_utils import local_now, local_today
 from app.utils.trading_dates import market_snapshot_date_for_run
+from app.services.daily_kline_sync import get_daily_kline_sync_status
+from app.services.operational_health import load_operational_health
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +246,10 @@ USER_RETROSPECT_TRACKING = """【时间信号】
 - mode: {mode}
 {mode_explain}
 
+【本轮数据源健康摘要】
+{source_health_text}
+数据源异常、缺失或低信任仅代表证据不足，不得补成中性结论；复盘中应明确其对判断的限制。
+
 【前一次持仓追踪复盘要点】
 {previous_retrospect}
 
@@ -292,6 +298,10 @@ USER_RETROSPECT_LIVE = """【时间信号】
 - review_date: {review_date}
 - mode: {mode}
 {mode_explain}
+
+【本轮数据源健康摘要】
+{source_health_text}
+数据源异常、缺失或低信任仅代表证据不足，不得补成中性结论；复盘中应明确其对判断的限制。
 
 【前一次实盘运营复盘要点】
 {previous_retrospect}
@@ -556,6 +566,275 @@ def _compose_overall_verdict(
     return f"{prefix}。持仓追踪：{tracking_v}；实盘运营：{live_v}"[:220]
 
 
+_REVIEW_HEALTH_SECTIONS = (
+    "news_sources",
+    "market_data",
+    "macro",
+    "candidate_factors",
+)
+
+
+def _source_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        source = str(row.get("source") or "unknown")
+        counts[source] = counts.get(source, 0) + 1
+    return counts
+
+
+def _valid_health_rows(
+    rows: Any,
+    *,
+    label: str,
+    required_fields: tuple[str, ...] = (),
+    require_one_of: tuple[str, ...] = (),
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Reject malformed persisted source-health rows instead of trusting a non-empty list."""
+    if not isinstance(rows, list):
+        return None, f"{label}缺少有效列表，未将其解释为正常"
+    if not rows:
+        return [], f"{label}为空，未将其解释为正常"
+    invalid_count = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid_count += 1
+            continue
+        if any(not str(row.get(field) or "").strip() for field in required_fields):
+            invalid_count += 1
+            continue
+        if require_one_of and not any(str(row.get(field) or "").strip() for field in require_one_of):
+            invalid_count += 1
+    if invalid_count:
+        return None, f"{label}存在 {invalid_count} 条格式异常记录，未将其解释为正常"
+    return rows, None
+
+
+def _valid_macro_value(value: Any, key: str) -> bool:
+    if not isinstance(value, dict) or not value.get("date"):
+        return False
+    if key in {"cpi", "ppi"}:
+        return value.get("value") is not None
+    if key == "pmi":
+        return value.get("manufacturing") is not None or value.get("services") is not None
+    return value.get("1y_lpr") is not None or value.get("5y_lpr") is not None
+
+
+def _health_record_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    try:
+        return datetime.fromisoformat(str(value or "").replace("Z", "+00:00")).replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return None
+
+
+def _review_source_health(
+    db: Session, review_date: date, run_id: Optional[int],
+) -> tuple[dict[str, Any], list[str]]:
+    """Summarize only health evidence recorded by the reviewed pipeline run."""
+    persisted = load_operational_health()
+    warnings: list[str] = []
+    values: dict[str, dict[str, Any] | None] = {}
+    record_run_ids: dict[str, Any] = {}
+    recorded_at: dict[str, str] = {}
+    stale_sections: list[str] = []
+    reviewed_run = db.get(AnalysisRun, run_id) if run_id is not None else None
+    run_started_at = reviewed_run.started_at if reviewed_run else None
+    run_completed_at = reviewed_run.completed_at if reviewed_run else None
+    now = local_now()
+
+    for section in _REVIEW_HEALTH_SECTIONS:
+        record = persisted.get(section)
+        record = record if isinstance(record, dict) else {}
+        recorded_run_id = record.get("run_id")
+        record_run_ids[section] = recorded_run_id
+        recorded_at[section] = str(record.get("recorded_at") or "")
+        if run_id is None or recorded_run_id != run_id:
+            stale_sections.append(section)
+            values[section] = None
+            warnings.append(
+                f"{section} 健康记录不属于当前 run_id={run_id}，未作为本次复盘输入"
+            )
+            continue
+        observed_at = _health_record_time(record.get("recorded_at"))
+        if (
+            observed_at is None
+            or run_started_at is None
+            or run_completed_at is None
+            or observed_at < run_started_at
+            or observed_at > run_completed_at
+            or observed_at > now
+        ):
+            stale_sections.append(section)
+            values[section] = None
+            warnings.append(
+                f"{section} 健康记录时间无效或不在当前 run 生命周期内，未作为本次复盘输入"
+            )
+            continue
+        value = record.get("value")
+        if not isinstance(value, dict):
+            values[section] = None
+            warnings.append(f"{section} 健康记录为空，未填充中性值")
+            continue
+        values[section] = value
+
+    news = values["news_sources"]
+    channels, channel_warning = _valid_health_rows(
+        news.get("channels") if news else None,
+        label="新闻源健康记录 channels",
+        required_fields=("status",),
+        require_one_of=("name", "source"),
+    )
+    bad_news_sources = []
+    if channels is not None:
+        for row in channels:
+            if row.get("status") in {"ok", "disabled"}:
+                continue
+            bad_news_sources.append({
+                "name": str(row.get("name") or row.get("source") or "unknown"),
+                "status": str(row.get("status") or "unknown"),
+                "reason": str(row.get("reason") or row.get("error") or row.get("message") or ""),
+            })
+        if bad_news_sources:
+            warnings.append(f"新闻源存在 {len(bad_news_sources)} 个异常或陈旧来源")
+    if channel_warning:
+        warnings.append(channel_warning)
+
+    market = values["market_data"]
+    sector_rows, sector_warning = _valid_health_rows(
+        market.get("sector_flow") if market else None,
+        label="行业资金流健康记录 sector_flow",
+        required_fields=("name", "source", "trust_level"),
+    )
+    hot_sector_rows, hot_sector_warning = _valid_health_rows(
+        market.get("hot_sectors") if market else None,
+        label="热门板块健康记录 hot_sectors",
+        required_fields=("name", "source", "trust_level"),
+    )
+    if sector_warning:
+        warnings.append(sector_warning)
+    if hot_sector_warning:
+        warnings.append(hot_sector_warning)
+    sector_trust = sorted({
+        str(row.get("trust_level") or "unknown")
+        for row in sector_rows or []
+    }) if sector_rows is not None else None
+    hot_sector_trust = sorted({
+        str(row.get("trust_level") or "unknown")
+        for row in hot_sector_rows or []
+    }) if hot_sector_rows is not None else None
+    if sector_trust is not None and any(
+        trust != "primary" for trust in sector_trust + (hot_sector_trust or [])
+    ):
+        warnings.append("行业资金流使用低信任或未知来源，结果已显式标注")
+
+    macro = values["macro"]
+    macro_missing = (
+        [key for key in ("cpi", "ppi", "pmi", "lpr") if not _valid_macro_value(macro.get(key), key)]
+        if macro is not None else None
+    )
+    if macro_missing:
+        warnings.append(f"宏观数据缺失：{', '.join(macro_missing)}")
+
+    factors = values["candidate_factors"]
+    money_flow = None
+    finance = None
+    if factors is not None:
+        money_flow = {
+            "covered": factors.get("money_flow_complete_count"),
+            "missing": factors.get("money_flow_missing_count"),
+            "missing_reasons": factors.get("money_flow_missing_reasons"),
+        }
+        finance = {
+            "covered": factors.get("finance_complete_count"),
+            "missing": factors.get("finance_missing_count"),
+            "missing_reasons": factors.get("finance_missing_reasons"),
+        }
+        if factors.get("status") in {"partial", "degraded"}:
+            warnings.append(f"候选因子覆盖为 {factors.get('status')}，缺失原因保持可见")
+        if any(value is None for value in (
+            money_flow["covered"], money_flow["missing"],
+            finance["covered"], finance["missing"],
+        )):
+            warnings.append("候选资金流或财务覆盖字段缺失，未填充中性值")
+
+    kline = get_daily_kline_sync_status()
+    kline_target_date = str(kline.get("target_date") or "")[:10]
+    kline_matches_review_date = kline_target_date == str(review_date)
+    kline_ok = bool(
+        kline.get("status") == "completed"
+        and kline_matches_review_date
+        and not kline.get("last_error")
+        and not kline.get("stale")
+        and not kline.get("missing")
+    )
+    if kline.get("status") != "completed":
+        warnings.append("日K同步未完成，未将其解释为可用覆盖")
+    if not kline_matches_review_date:
+        warnings.append(
+            f"日K同步 target_date={kline_target_date or '缺失'}，与 review_date={review_date} 不一致"
+        )
+    if kline.get("last_error"):
+        warnings.append("日K同步存在错误，未将缺失 K 线视为中性")
+    elif kline.get("stale") or kline.get("missing"):
+        warnings.append("日K同步存在覆盖缺口或陈旧数据")
+
+    source_health = {
+        "status": "warning" if warnings else "ok",
+        "run_id": run_id,
+        "record_run_ids": record_run_ids,
+        "recorded_at": recorded_at,
+        "stale_sections": stale_sections,
+        "news": {
+            "channels": [
+                {
+                    "name": str(row.get("name") or row.get("source") or "unknown"),
+                    "status": str(row.get("status") or "unknown"),
+                    "count": row.get("count"),
+                }
+                for row in channels if isinstance(row, dict)
+            ] if channels is not None else None,
+            "abnormal_sources": bad_news_sources if channels is not None else None,
+        },
+        "industry_fund_flow": {
+            "count": len(sector_rows) if sector_rows is not None else None,
+            "sources": _source_counts(sector_rows) if sector_rows is not None else None,
+            "trust_levels": sector_trust,
+            "hot_sector_sources": _source_counts(hot_sector_rows) if hot_sector_rows is not None else None,
+            "hot_sector_trust_levels": hot_sector_trust,
+        },
+        "macro": {"missing": macro_missing},
+        "candidate_factors": {
+            "status": factors.get("status") if factors is not None else None,
+            "money_flow": {
+                **money_flow,
+                "source_counts": factors.get("money_flow_source_counts"),
+            } if money_flow is not None else None,
+            "finance": {
+                **finance,
+                "source_counts": factors.get("finance_source_counts"),
+            } if finance is not None else None,
+        },
+        "daily_kline_sync": {
+            "status": kline.get("status"),
+            "target_date": kline_target_date or None,
+            "target_matches_review_date": kline_matches_review_date,
+            "stale": kline.get("stale"),
+            "missing": kline.get("missing"),
+            "last_error": kline.get("last_error") or None,
+            "ok": kline_ok,
+        },
+    }
+    return source_health, warnings
+
+
+def _source_health_prompt_text(source_health: dict[str, Any]) -> str:
+    """Keep source limitations explicit without sending full operational payloads to AI."""
+    return json.dumps(source_health, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
 def check_review_data_quality(db: Session, review_date: date, run_id: Optional[int]) -> dict:
     """检查 Phase C 是否具备可复盘的基础数据。
 
@@ -589,6 +868,9 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
     if snapshot_count <= 0:
         issues.append(f"{review_date} 没有个股行情快照，持仓当日涨跌会被误判为 0.00%")
 
+    source_health, source_warnings = _review_source_health(db, review_date, run_id)
+    warnings.extend(source_warnings)
+
     open_codes = [p.code for p in positions_as_of(db, review_date) if p.code]
     covered_positions = 0
     missing_position_codes: list[str] = []
@@ -619,6 +901,7 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
         "open_position_count": len(open_codes),
         "covered_position_count": covered_positions,
         "missing_position_codes": missing_position_codes[:20],
+        "source_health": source_health,
     }
 
 
@@ -1337,21 +1620,12 @@ def run_for_date(
         # 数据完整性闸门：Phase C 只能复盘已经跑完 pipeline 且有当日行情快照的交易日。
         # 否则持仓涨跌会被默认成 0.00%，生成一份“看起来合理但输入为假”的复盘。
         data_quality = _assert_review_data_ready(db, review_date, run_id)
+        source_health_text = _source_health_prompt_text(data_quality["source_health"])
 
-        # Reconcile candidate rules against persisted minute evidence before AI prose.
         # This is tracker-only; live simulation has an independent state machine.
-        from app.services.operational_health import record_operational_health
-        from app.services.trigger_execution_audit import audit_tracker_trigger_execution
-        try:
-            trigger_execution_audit = audit_tracker_trigger_execution(db, review_date)
-        except Exception as e:
-            logger.warning("[phase-c] tracker 触发执行审计失败（不影响主流程）: %s", e)
-            trigger_execution_audit = {
-                "scope": "tracker", "audit_date": str(review_date), "status": "warning",
-                "counts": {}, "items": [], "message": f"审计运行失败：{e}",
-            }
-        record_operational_health(
-            "trigger_execution_audit", trigger_execution_audit, run_id=run_id,
+        from app.services.trigger_execution_audit import run_trigger_execution_audit
+        trigger_execution_audit = run_trigger_execution_audit(
+            db, review_date, run_id=run_id,
         )
 
         # ── Step 1: 触发 outcome 回填（pnl_1d 现在能算了）──
@@ -1405,6 +1679,7 @@ def run_for_date(
             review_date=review_date,
             mode=mode,
             mode_explain=mode_explain,
+            source_health_text=source_health_text,
             high_th=high_th,
             previous_retrospect=prev_tracking_text,
             indices_text=indices_text,
@@ -1419,6 +1694,7 @@ def run_for_date(
             review_date=review_date,
             mode=mode,
             mode_explain=mode_explain,
+            source_health_text=source_health_text,
             high_th=high_th,
             previous_retrospect=prev_live_text,
             indices_text=indices_text,

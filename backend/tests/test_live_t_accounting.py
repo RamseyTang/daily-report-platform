@@ -77,6 +77,14 @@ def test_trade_bucket_respects_persisted_core_boundary(app_module):
     assert _infer_trade_bucket(account, "000001", 60000, "buy", 1200) == ("unclassified", 0)
 
 
+def test_shared_strategy_cap_rejects_automatic_overflow(app_module):
+    from app.services.live_trade_rules import strategy_buy_limit_error
+
+    account = SimpleNamespace(core_quantity=100, max_t_quantity=100, strategy_code="000099")
+    assert strategy_buy_limit_error(account, "000099", 200, 100)
+    assert strategy_buy_limit_error(account, "000099", 100, 100) == ""
+
+
 def test_t_accounting_never_pairs_different_codes_or_cycles(app_module):
     from app.api.live_trading import _t_accounting_summary
 

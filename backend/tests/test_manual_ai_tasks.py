@@ -1011,22 +1011,27 @@ def test_refresh_manual_task_audit_endpoint(app_module, db, client, auth_headers
 
 
 def test_create_task_versions_changed_pending_input_and_preserves_submitted(app_module, db):
+    from app.models.analysis import AnalysisRun
     from app.services.manual_ai_service import (
         TASK_LIVE_ADVICE,
         create_task,
         submit_task,
     )
 
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="test")
+    db.add(run)
+    db.commit()
+
     pending = create_task(
         db,
         TASK_LIVE_ADVICE,
-        run_id=123,
+        run_id=run.id,
         input_json={"version": 1},
     )
     refreshed = create_task(
         db,
         TASK_LIVE_ADVICE,
-        run_id=123,
+        run_id=run.id,
         input_json={"version": 2},
     )
 
@@ -1040,7 +1045,7 @@ def test_create_task_versions_changed_pending_input_and_preserves_submitted(app_
     newer = create_task(
         db,
         TASK_LIVE_ADVICE,
-        run_id=123,
+        run_id=run.id,
         input_json={"version": 3},
     )
 
@@ -1050,12 +1055,17 @@ def test_create_task_versions_changed_pending_input_and_preserves_submitted(app_
 
 
 def test_create_task_dedupes_active_pipeline_task_without_overwriting_submission(app_module, db):
+    from app.models.analysis import AnalysisRun
     from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="test")
+    db.add(run)
+    db.commit()
 
     task = manual_ai_service.create_task(
         db,
         manual_ai_service.TASK_LIVE_ADVICE,
-        run_id=991001,
+        run_id=run.id,
         input_json={"version": 1},
         dedupe_active=True,
     )
@@ -1064,7 +1074,7 @@ def test_create_task_dedupes_active_pipeline_task_without_overwriting_submission
     same = manual_ai_service.create_task(
         db,
         manual_ai_service.TASK_LIVE_ADVICE,
-        run_id=991001,
+        run_id=run.id,
         input_json={"version": 2},
         dedupe_active=True,
     )
@@ -1075,12 +1085,17 @@ def test_create_task_dedupes_active_pipeline_task_without_overwriting_submission
 
 
 def test_new_task_supersedes_failed_same_stage(app_module, db):
+    from app.models.analysis import AnalysisRun
     from app.models.manual_ai import ManualAITask
     from app.services import manual_ai_service
 
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="test")
+    db.add(run)
+    db.commit()
+
     failed = ManualAITask(
         task_type=manual_ai_service.TASK_LIVE_ADVICE,
-        run_id=991002,
+        run_id=run.id,
         status="failed",
         input_json="{}",
         output_json="{}",
@@ -1091,7 +1106,7 @@ def test_new_task_supersedes_failed_same_stage(app_module, db):
     replacement = manual_ai_service.create_task(
         db,
         manual_ai_service.TASK_LIVE_ADVICE,
-        run_id=991002,
+        run_id=run.id,
         input_json={"version": 2},
     )
 
@@ -1100,6 +1115,47 @@ def test_new_task_supersedes_failed_same_stage(app_module, db):
     assert failed.status == "cancelled"
     with pytest.raises(manual_ai_service.ManualTaskStateConflictError):
         manual_ai_service.submit_task(db, failed.id, {})
+
+
+def test_deleted_run_task_cannot_submit_or_apply_but_standalone_stock_task_still_works(
+    app_module, client, db, auth_headers, monkeypatch,
+):
+    from app.models.analysis import AnalysisRun
+    from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="test")
+    db.add(run)
+    db.commit()
+    stale = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_PIPELINE_DECISION,
+        run_id=run.id,
+        input_json={},
+        dedupe_pending=False,
+    )
+
+    deleted = client.delete(f"/api/pipeline/runs/{run.id}", headers=auth_headers)
+    assert deleted.status_code == 200
+    db.expire_all()
+    with pytest.raises(manual_ai_service.ManualTaskStateConflictError, match="run 不存在"):
+        manual_ai_service.submit_task(db, stale.id, {})
+    with pytest.raises(manual_ai_service.ManualTaskStateConflictError, match="run 不存在"):
+        manual_ai_service.apply_task(db, stale.id, push_dingtalk=False)
+
+    standalone = manual_ai_service.create_task(
+        db,
+        manual_ai_service.TASK_STOCK_ANALYSIS,
+        input_json={},
+        dedupe_pending=False,
+    )
+    manual_ai_service.submit_task(db, standalone.id, {})
+    monkeypatch.setattr(
+        manual_ai_service,
+        "_apply_stock_analysis",
+        lambda _db, _task, _output: {"record_id": 101},
+    )
+
+    assert manual_ai_service.apply_task(db, standalone.id, push_dingtalk=False) == {"record_id": 101}
 
 
 def test_apply_heartbeat_advances_lease_timestamp(app_module, db, monkeypatch):

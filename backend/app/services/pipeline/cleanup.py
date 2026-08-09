@@ -11,15 +11,43 @@ from sqlalchemy import desc as _desc
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
-from app.models.snapshot import StockSnapshot, DailyIndex
-from app.models.stock_analysis import Recommendation
-from app.models.task_log import TaskLog
-from app.models.recommendation_outcome import RecommendationOutcome
+from app.models.analysis import AnalysisRun
+from app.models.manual_ai import ManualAITask
 
 from app.services.pipeline.cache import _stage_cache_path, _ai_cache_path
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_MANUAL_TASK_STATUSES = (
+    "pending", "submitted", "applying", "finalizing", "failed",
+)
+
+
+def cancel_run_manual_tasks(
+    db: Session,
+    run_ids: list[int],
+    *,
+    reason: str,
+) -> int:
+    """Cancel unfinished run-scoped manual work without erasing its audit row.
+
+    The caller owns the transaction. Keeping this update beside a run deletion
+    prevents a stale browser submission from being accepted for a removed run.
+    """
+    if not run_ids:
+        return 0
+    return (
+        db.query(ManualAITask)
+        .filter(
+            ManualAITask.run_id.in_(run_ids),
+            ManualAITask.status.in_(_ACTIVE_MANUAL_TASK_STATUSES),
+        )
+        .update({
+            ManualAITask.status: "cancelled",
+            ManualAITask.error_msg: reason,
+            ManualAITask.applying_at: None,
+        }, synchronize_session=False)
+    )
 
 
 def _remove_file(path: str) -> bool:
@@ -74,25 +102,21 @@ def clear_date_cache_files(run_date: date, run_ids: list[int] | None = None) -> 
 
 def cleanup_today_analysis(db: Session, run_date: date):
     """
-    重新分析：删除指定日期的所有分析数据及缓存。
-    - 删除当天所有 AnalysisRun 及其关联 AnalyzedNews/AISummary/Recommendation/Outcome/TaskLog
-    - 删除当天 DailyIndex / StockSnapshot
+    重新分析：取消指定日期旧 run 的未完成手动任务并清理可复用缓存。
+    - 保留旧 AnalysisRun 及其结果/共享快照，直到替代 run 自身可用；这让
+      新流程失败时，现有 latest-completed 查询仍可回退到旧审计链。
+    - 旧 run 的 active ManualAITask 仅取消，不物理删除，以保留审计记录。
     - 删除对应 run_id 的阶段缓存和 AI 缓存文件
     - 保留 Position（持仓是累计状态，不应因重新分析被删）
     """
     old_runs = db.query(AnalysisRun).filter(AnalysisRun.run_date == run_date).all()
     old_run_ids = [r.id for r in old_runs]
 
-    if old_run_ids:
-        db.query(TaskLog).filter(TaskLog.run_id.in_(old_run_ids)).delete(synchronize_session=False)
-        db.query(AnalyzedNews).filter(AnalyzedNews.run_id.in_(old_run_ids)).delete(synchronize_session=False)
-        db.query(AISummary).filter(AISummary.run_id.in_(old_run_ids)).delete(synchronize_session=False)
-        db.query(Recommendation).filter(Recommendation.run_id.in_(old_run_ids)).delete(synchronize_session=False)
-        db.query(RecommendationOutcome).filter(RecommendationOutcome.run_id.in_(old_run_ids)).delete(synchronize_session=False)
-        db.query(AnalysisRun).filter(AnalysisRun.id.in_(old_run_ids)).delete(synchronize_session=False)
-
-    db.query(DailyIndex).filter(DailyIndex.date == run_date).delete(synchronize_session=False)
-    db.query(StockSnapshot).filter(StockSnapshot.date == run_date).delete(synchronize_session=False)
+    cancelled = cancel_run_manual_tasks(
+        db,
+        old_run_ids,
+        reason="当天重新分析已启动，旧 run 的未完成手动任务已取消",
+    )
     db.commit()
 
     # 缓存文件清理：除 run 级 stage/AI 缓存外，也清当天新闻/行情文件缓存。
@@ -100,9 +124,8 @@ def cleanup_today_analysis(db: Session, run_date: date):
     cache_result = clear_date_cache_files(run_date, old_run_ids)
 
     logger.info(
-        f"[cleanup] 已清空 {run_date} 的分析数据: "
-        f"runs={len(old_run_ids)} indices/snapshots/analyzed_news/recommendations/outcomes 已删除，"
-        f"cache_files={cache_result['deleted_count']}"
+        f"[cleanup] 已为 {run_date} 的重新分析保留 {len(old_run_ids)} 条历史 run，"
+        f"取消手动任务={cancelled}，cache_files={cache_result['deleted_count']}"
     )
 
 

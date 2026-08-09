@@ -40,8 +40,10 @@ from app.repositories import position_repo
 from app.schemas.common import ApiResponse
 from app.services.market_data import newest_price, snapshot_price_info_map
 from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
+from app.services.live_trade_rules import infer_trade_bucket, strategy_buy_limit_error
 from app.utils.auth import require_admin
 from app.utils.time_utils import local_now, local_today
+from app.utils.quote_quality import is_trusted_quote_time_quality
 from app.utils.trading_dates import (
     is_trading_day_safe,
     latest_trading_day_on_or_before,
@@ -180,7 +182,43 @@ def _get_fresh_market_price(code: str) -> Optional[float]:
             f"[trade-price] 强刷 snapshot ({code}, snapshot age={age}s "
             f"> {TRADE_PRICE_FRESHNESS_SEC}s)"
         )
-    return _get_market_price(code, prefer_fresh=prefer_fresh)
+    def _validated_price(quote: dict) -> float:
+        price = float(quote.get("price") or 0)
+        quote_at = datetime.fromisoformat(str(quote.get("quote_at") or ""))
+        if quote_at.tzinfo is not None:
+            quote_at = quote_at.astimezone().replace(tzinfo=None)
+        quality = str(quote.get("time_quality") or "unknown")
+        age = (local_now() - quote_at).total_seconds()
+        if not is_trusted_quote_time_quality(quality):
+            raise ValueError(f"报价时间质量不可靠: {quality}")
+        if quote_at.date() != local_today():
+            raise ValueError(f"报价日期不是今天: {quote_at.date()}")
+        if age < -60 or age > TRADE_PRICE_FRESHNESS_SEC:
+            raise ValueError(f"报价时间偏差 {age:.0f}s 超过交易阈值")
+        if price <= 0:
+            raise ValueError("报价价格无效")
+        return price
+
+    try:
+        from app.utils.legacy_bridge import init_legacy_path
+        init_legacy_path()
+        from collectors.stock_universe import StockUniverse
+
+        universe = StockUniverse()
+        attempts = [False] if prefer_fresh else [True, False]
+        last_error: Exception | None = None
+        for use_cache in attempts:
+            try:
+                quote = (universe.get_market_snapshot(use_cache=use_cache) or {}).get(code) or {}
+                return _validated_price(quote)
+            except Exception as exc:
+                last_error = exc
+                if use_cache:
+                    logger.info("[trade-price] %s 缓存报价不可成交，强刷远端: %s", code, exc)
+        raise last_error or ValueError("没有可用报价")
+    except Exception as e:
+        logger.warning("[trade-price] %s 缺少可验证的新鲜报价，禁止成交: %s", code, e)
+        return None
 
 
 def _is_trading_day_today() -> bool:
@@ -189,13 +227,14 @@ def _is_trading_day_today() -> bool:
 
 
 def _require_trading_day_for_trade() -> None:
-    if _is_trading_day_today():
-        return
-    next_td = next_trading_day_safe(local_today())
-    raise HTTPException(
-        status_code=400,
-        detail=f"今日为非交易日，禁止实盘模拟成交；请等下一交易日 {next_td} 再执行。",
-    )
+    if not _is_trading_day_today():
+        next_td = next_trading_day_safe(local_today())
+        raise HTTPException(
+            status_code=400,
+            detail=f"今日为非交易日，禁止实盘模拟成交；请等下一交易日 {next_td} 再执行。",
+        )
+    if not _is_trading_hours_now():
+        raise HTTPException(status_code=400, detail="当前不在 A 股交易时段，禁止实盘模拟成交。")
 
 
 def _is_trading_hours_now() -> bool:
@@ -241,20 +280,7 @@ def _infer_trade_bucket(
     action: str,
     quantity: int,
 ) -> tuple[str, int]:
-    """Classify only the quantity implied by the persisted core/T boundary."""
-    core = max(0, int(acc.core_quantity or 0))
-    strategy_code = str(getattr(acc, "strategy_code", "") or "").strip()
-    if core <= 0 or not strategy_code or str(code or "").strip() != strategy_code:
-        return "unclassified", 0
-    before = max(0, int(holding_quantity or 0))
-    if action == "buy":
-        t_before = max(0, before - core)
-        t_after = max(0, before + quantity - core)
-        t_quantity = min(quantity, max(0, t_after - t_before))
-    else:
-        t_quantity = min(quantity, max(0, before - core))
-    bucket = "t" if t_quantity == quantity else "mixed" if t_quantity > 0 else "core"
-    return bucket, t_quantity
+    return infer_trade_bucket(acc, code, holding_quantity, action, quantity)
 
 
 def _t_accounting_summary(trades: list[LiveTrade]) -> dict:
@@ -374,7 +400,21 @@ def _sync_holdings_from_latest_snapshots(db: Session, holdings: list[LiveHolding
         as_of = row.get("as_of", "")
         incoming_at = datetime.fromisoformat(as_of) if as_of else local_now()
         incoming_source = row.get("source") or "stock_snapshot"
-        if (
+        selected = newest_price(
+            {
+                "price": old,
+                "as_of": h.current_price_at,
+                "source": h.current_price_source or "holding",
+                "candidate": "holding",
+            },
+            {
+                "price": price,
+                "as_of": incoming_at,
+                "source": incoming_source,
+                "candidate": "snapshot",
+            },
+        )
+        if selected.get("candidate") == "snapshot" and (
             abs(old - price) > 1e-6
             or h.current_price_at != incoming_at
             or h.current_price_source != incoming_source
@@ -862,20 +902,13 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
             executed_price_use = current_market    # 用新价成交（真实可成交）
             price_source_note  = f"current_market(was advice {ai_price:.2f})"
         else:
-            if _is_trading_hours_now():
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"采纳 AI 建议时无法取到 {ai_code} 当前市场价。"
-                        "交易时段禁止按旧 advice 价成交，请刷新行情或重新生成建议。"
-                    ),
-                )
-            logger.warning(
-                f"[trade] {ai_code} 非交易时段取不到市场价，回退用 advice 价 "
-                f"{ai_price:.2f} 做模拟补录"
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"采纳 AI 建议时无法取到 {ai_code} 当前市场价。"
+                    "禁止按旧 advice 价成交，请刷新行情或重新生成建议。"
+                ),
             )
-            executed_price_use = ai_price
-            price_source_note  = "advice_only_market_closed"
 
         # 至此校验通过——所有动作内容**全部**从 advice 取，不再信任 req
         locked = {
@@ -949,15 +982,12 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
         raise HTTPException(status_code=400, detail="T 配对股数不能超过本笔成交股数")
     if strategy_bucket == "core" and t_matched_quantity:
         raise HTTPException(status_code=400, detail="底仓交易不能同时计入 T 配对")
-    strategy_code = str(acc.strategy_code or "").strip()
-    if (
-        executed_action == "buy"
-        and strategy_code
-        and executed_code == strategy_code
-        and int(acc.core_quantity or 0) > 0
-        and held_before + executed_quantity > int(acc.core_quantity) + int(acc.max_t_quantity)
-    ):
-        raise HTTPException(status_code=400, detail="买入后将超过已配置的底仓+T仓上限")
+    limit_error = (
+        strategy_buy_limit_error(acc, executed_code, held_before, executed_quantity)
+        if executed_action == "buy" else ""
+    )
+    if limit_error:
+        raise HTTPException(status_code=400, detail=limit_error)
 
     realized_pnl = None
     if executed_action == "buy":
@@ -1233,7 +1263,12 @@ def _build_advice_prompt(
     payload = _apply_snapshot_prices_to_payload(payload, prompt_price_map)
     a = payload["account"]
     holdings = payload["holdings"]
-    from app.config import settings as _settings
+    from app.services.config_service import get_effective_scoring_thresholds
+
+    scoring_thresholds = get_effective_scoring_thresholds(
+        db, last_run.id if last_run else None
+    )
+    high_threshold = scoring_thresholds["high_value_threshold"]
 
     advice_anchor_date = last_run.run_date if last_run and last_run.run_date else local_today()
     factor_date = market_snapshot_date_for_run(last_run) or latest_trading_day_on_or_before(advice_anchor_date)
@@ -1388,7 +1423,7 @@ def _build_advice_prompt(
         high_news_rows = (
             db.query(AnalyzedNews)
               .filter(AnalyzedNews.run_id == last_run.id,
-                      AnalyzedNews.score >= _settings.HIGH_VALUE_THRESHOLD)
+                      AnalyzedNews.score >= high_threshold)
               .order_by(desc(AnalyzedNews.score))
               .limit(10).all()
         )
@@ -1462,7 +1497,7 @@ def _build_advice_prompt(
         holdings_text=holdings_text, trades_text=trades_text,
         prior_strategies_text=prior_strategies_text,
         history_count=HISTORY_DEPTH,
-        high_threshold=_settings.HIGH_VALUE_THRESHOLD,
+        high_threshold=high_threshold,
         high_news_text=high_news_text,
         news_trade_candidates_text=news_trade_candidates_text,
         watchlist_text=watchlist_text, pending_text=pending_text,

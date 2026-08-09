@@ -2,6 +2,12 @@ from datetime import date, timedelta
 import json
 
 
+def _recent_monday() -> date:
+    """Keep fixed-session scenarios within the production 30-day review window."""
+    today = date.today()
+    return today - timedelta(days=today.weekday() + 14)
+
+
 def _reset(db):
     from app.models.position import Position
     from app.models.post_exit_outcome import PostExitOutcome
@@ -10,7 +16,7 @@ def _reset(db):
 
     db.query(PostExitOutcome).delete()
     db.query(Position).delete()
-    db.query(StockKline).delete()
+    db.query(StockKline).execution_options(include_inactive_klines=True).delete()
     db.query(StockSnapshot).delete()
     db.query(DailyIndex).delete()
     db.commit()
@@ -36,8 +42,7 @@ def test_post_exit_review_flags_tight_stop_when_price_hits_target(app_module, db
     from app.services import post_exit_review
 
     _reset(db)
-    # 固定为周一，确保后续三个样本都是交易日，避免测试随当前星期漂移。
-    exit_day = date(2026, 7, 6)
+    exit_day = _recent_monday()
     db.add(Position(
         id="closed_stop_1",
         code="000001",
@@ -74,7 +79,7 @@ def test_post_exit_review_flags_effective_exit_when_price_keeps_falling(app_modu
     from app.services import post_exit_review
 
     _reset(db)
-    exit_day = date(2026, 7, 6)  # Monday, so the three follow-up samples are trading days.
+    exit_day = _recent_monday()
     db.add(Position(
         id="closed_sell_1",
         code="000002",
@@ -109,8 +114,8 @@ def test_post_exit_review_tracks_partial_reduce_and_intraday_target(app_module, 
     from app.services import post_exit_review
 
     _reset(db)
-    exit_day = date(2026, 7, 9)
-    next_day = date(2026, 7, 10)
+    exit_day = _recent_monday() + timedelta(days=3)
+    next_day = exit_day + timedelta(days=1)
     db.add(Position(
         id="open_reduce_1",
         code="000003",
@@ -141,6 +146,9 @@ def test_post_exit_review_tracks_partial_reduce_and_intraday_target(app_module, 
         low=10.6,
         close=11.0,
         volume=1000,
+        adjustment_basis="unadjusted",
+        source_dataset_version="test_v1",
+        is_active=True,
     ))
     db.commit()
 
@@ -225,7 +233,7 @@ def test_stop_rebound_must_outperform_benchmark_after_five_days(app_module, db):
     from app.services import post_exit_review
 
     _reset(db)
-    exit_day = date(2026, 7, 6)
+    exit_day = _recent_monday()
     db.add(Position(
         id="closed_stop_benchmark",
         code="000004",
@@ -240,10 +248,7 @@ def test_stop_rebound_must_outperform_benchmark_after_five_days(app_module, db):
         exit_reason="触发止损",
         realized_pnl=-11,
     ))
-    sessions = [
-        date(2026, 7, 7), date(2026, 7, 8), date(2026, 7, 9),
-        date(2026, 7, 10), date(2026, 7, 13),
-    ]
+    sessions = [exit_day + timedelta(days=offset) for offset in (1, 2, 3, 4, 7)]
     for session, price in zip(sessions, (9.1, 9.3, 9.5, 9.55, 9.6)):
         _snapshot(db, "000004", "跟随大盘反弹", session, price)
     db.add_all([
@@ -296,7 +301,7 @@ def test_profitable_tail_exit_is_not_classified_as_tight_stop(app_module, db):
     from app.services import post_exit_review
 
     _reset(db)
-    exit_day = date(2026, 7, 6)  # Monday, so the three follow-up samples are trading days.
+    exit_day = _recent_monday()
     db.add(Position(
         id="closed_profit_tail",
         code="000004",

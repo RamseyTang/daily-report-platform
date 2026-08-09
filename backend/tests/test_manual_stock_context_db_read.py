@@ -5,6 +5,11 @@ from datetime import datetime, time, timedelta
 from sqlalchemy import text
 
 
+def _available_quote_time(target_date, now):
+    close_time = datetime.combine(target_date, time(15, 0))
+    return min(close_time, now.replace(microsecond=0))
+
+
 def test_manual_stock_context_reads_only_persisted_same_day_evidence(app_module, db, monkeypatch):
     from app.models.analysis import AnalyzedNews
     from app.models.factor import StockFactor
@@ -16,7 +21,7 @@ def test_manual_stock_context_reads_only_persisted_same_day_evidence(app_module,
     code = "CTX901"
     today = latest_trading_day_on_or_before(local_today())
     now = local_now()
-    quote_at = datetime.combine(today, time(15, 0))
+    quote_at = _available_quote_time(today, now)
     db.add_all([
         StockSnapshot(
             date=today, code=code, name="同日快照", price=12.34, change_pct=1.2,
@@ -68,14 +73,15 @@ def test_manual_stock_context_never_mislabels_stale_or_future_factor(app_module,
     from app.models.snapshot import StockSnapshot
     from app.services.stock_analysis_service import StockAnalysisService
     from app.utils.trading_dates import latest_trading_day_on_or_before
-    from app.utils.time_utils import local_today
+    from app.utils.time_utils import local_now, local_today
 
     code = "CTX902"
     today = latest_trading_day_on_or_before(local_today())
+    now = local_now()
     db.add_all([
         StockSnapshot(
             date=today, code=code, name="因子测试", price=10.0,
-            quote_at=datetime.combine(today, time(15, 0)), source="snapshot_source",
+            quote_at=_available_quote_time(today, now), source="snapshot_source",
         ),
         StockFactor(
             date=today - timedelta(days=1), code=code, technical_score=66,
@@ -131,6 +137,8 @@ def test_manual_stock_context_keeps_missing_quote_metadata_visible(app_module, d
 def test_sqlite_connections_wait_and_database_initialization_enables_wal(app_module, db):
     # app_module invokes init_db(), which must configure the shared test SQLite DB.
     assert db.execute(text("PRAGMA busy_timeout")).scalar() == 5000
+    assert db.execute(text("PRAGMA wal_autocheckpoint")).scalar() == 1000
+    assert db.execute(text("PRAGMA journal_size_limit")).scalar() == 268435456
     assert str(db.execute(text("PRAGMA journal_mode")).scalar()).lower() == "wal"
 
 

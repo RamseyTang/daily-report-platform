@@ -106,6 +106,7 @@ class TestLiveTradePriceValidation:
         from app.models.live_trading import LiveAccount, LiveHolding, LiveTrade
 
         monkeypatch.setattr(live_trading, "_is_trading_day_today", lambda: True)
+        monkeypatch.setattr(live_trading, "_is_trading_hours_now", lambda: True)
 
         db = SessionLocal()
         try:
@@ -140,6 +141,7 @@ class TestLiveTradePriceValidation:
             def _get(code, prefer_fresh=False):
                 return price
             monkeypatch.setattr(live_trading, "_get_market_price", _get)
+            monkeypatch.setattr(live_trading, "_get_fresh_market_price", lambda _code: price)
         return _make
 
     def test_within_tolerance_passes(self, client, auth_headers, fixed_market_price):
@@ -190,6 +192,37 @@ class TestLiveTradePriceValidation:
         finally:
             db.close()
 
+    def test_account_view_never_overwrites_newer_trade_price_with_older_snapshot(
+        self, app_module, db,
+    ):
+        from datetime import date, datetime
+        from app.api.live_trading import _sync_holdings_from_latest_snapshots
+        from app.models.live_trading import LiveHolding
+        from app.models.snapshot import StockSnapshot
+
+        db.query(StockSnapshot).filter(StockSnapshot.code == "SYNC02").delete()
+        holding = LiveHolding(
+            account_id=1, code="SYNC02", name="时间单调",
+            quantity=100, avg_cost=10.0, current_price=11.0,
+            current_price_at=datetime(2026, 7, 31, 10, 0),
+            current_price_source="trade_execution",
+        )
+        db.add_all([
+            holding,
+            StockSnapshot(
+                date=date(2026, 7, 30), code="SYNC02", name="时间单调",
+                price=9.0, quote_at=datetime(2026, 7, 30, 15, 0),
+                is_final=True, source="test",
+            ),
+        ])
+        db.commit()
+
+        result = _sync_holdings_from_latest_snapshots(db, [holding])
+
+        assert result["updated"] == []
+        assert holding.current_price == 11.0
+        assert holding.current_price_source == "trade_execution"
+
     def test_excessive_deviation_rejected(self, client, auth_headers, fixed_market_price):
         """偏离 20%（>> 5%）应当拒绝并提示偏离比例"""
         fixed_market_price(10.0)
@@ -220,6 +253,72 @@ class TestLiveTradePriceValidation:
         assert r.status_code == 400
         detail = r.json().get("detail", "")
         assert "无法取到" in detail or "市场价" in detail, f"提示缺失: {detail}"
+
+    def test_non_trading_hours_rejected(self, client, auth_headers, fixed_market_price, monkeypatch):
+        from app.api import live_trading
+
+        fixed_market_price(10.0)
+        monkeypatch.setattr(live_trading, "_is_trading_hours_now", lambda: False)
+        r = client.post("/api/live-trading/trade", json={
+            "code": "TEST03", "name": "闭市测试", "action": "buy",
+            "price": 10.0, "quantity": 100,
+        }, headers=auth_headers)
+        assert r.status_code == 400
+        assert "交易时段" in r.json().get("detail", "")
+
+    def test_trade_price_rejects_stale_upstream_quote_even_when_just_captured(
+        self, app_module, monkeypatch,
+    ):
+        from datetime import timedelta
+        from app.api import live_trading
+        from app.utils.legacy_bridge import init_legacy_path
+        from app.utils.time_utils import local_now
+
+        init_legacy_path()
+        from collectors.stock_universe import StockUniverse
+
+        monkeypatch.setattr(live_trading, "_snapshot_freshness", lambda: {
+            "has_data": True, "age_seconds": 0,
+        })
+        stale_at = local_now() - timedelta(days=1)
+        monkeypatch.setattr(StockUniverse, "get_market_snapshot", lambda *_args, **_kwargs: {
+            "TEST04": {
+                "price": 10.0,
+                "quote_at": stale_at.isoformat(timespec="seconds"),
+                "captured_at": local_now().isoformat(timespec="seconds"),
+                "time_quality": "upstream",
+            },
+        })
+
+        assert live_trading._get_fresh_market_price("TEST04") is None
+
+    def test_trade_price_refreshes_once_when_cached_quote_is_unverifiable(
+        self, app_module, monkeypatch,
+    ):
+        from app.api import live_trading
+        from app.utils.legacy_bridge import init_legacy_path
+        from app.utils.time_utils import local_now
+
+        init_legacy_path()
+        from collectors.stock_universe import StockUniverse
+
+        monkeypatch.setattr(live_trading, "_snapshot_freshness", lambda: {
+            "has_data": True, "age_seconds": 0,
+        })
+        calls = []
+
+        def fake_snapshot(_self, use_cache=True):
+            calls.append(use_cache)
+            return {"TEST04": {
+                "price": 10.0 if use_cache else 10.2,
+                "quote_at": local_now().isoformat(timespec="seconds"),
+                "time_quality": "legacy_unverified" if use_cache else "upstream",
+            }}
+
+        monkeypatch.setattr(StockUniverse, "get_market_snapshot", fake_snapshot)
+
+        assert live_trading._get_fresh_market_price("TEST04") == 10.2
+        assert calls == [True, False]
 
     def test_non_trading_day_rejects_trade(self, client, auth_headers, fixed_market_price, monkeypatch):
         """周末/节假日不允许实盘模拟成交，避免把非交易日 advice 直接入账。"""
@@ -543,8 +642,10 @@ class TestAdvicePathPriceLockdown:
         默认返回 12.30（与 advice 价一致），偏离 0%，符合测试预期。"""
         from app.api import live_trading
         monkeypatch.setattr(live_trading, "_is_trading_day_today", lambda: True)
+        monkeypatch.setattr(live_trading, "_is_trading_hours_now", lambda: True)
         monkeypatch.setattr(live_trading, "_get_market_price",
                              lambda code, prefer_fresh=False: 12.30)
+        monkeypatch.setattr(live_trading, "_get_fresh_market_price", lambda _code: 12.30)
 
     @pytest.fixture(autouse=True)
     def _setup(self, app_module):
@@ -689,8 +790,7 @@ class TestAdvicePathPriceLockdown:
     def test_advice_path_rejects_when_market_drifted(self, client, auth_headers, monkeypatch):
         """advice 价 12.30，但当前市场已涨到 14.00（偏离 >5%）→ 必须拒绝"""
         from app.api import live_trading
-        monkeypatch.setattr(live_trading, "_get_market_price",
-                             lambda code, prefer_fresh=False: 14.0)
+        monkeypatch.setattr(live_trading, "_get_fresh_market_price", lambda _code: 14.0)
         r = client.post("/api/live-trading/trade", json={
             "code": "AAA001", "name": "x", "action": "buy",
             "price": 12.30, "quantity": 100,
@@ -705,8 +805,7 @@ class TestAdvicePathPriceLockdown:
         from app.database import SessionLocal
         from app.models.live_trading import LiveTrade
 
-        monkeypatch.setattr(live_trading, "_get_market_price",
-                             lambda code, prefer_fresh=False: 12.50)
+        monkeypatch.setattr(live_trading, "_get_fresh_market_price", lambda _code: 12.50)
         r = client.post("/api/live-trading/trade", json={
             "code": "AAA001", "name": "x", "action": "buy",
             "price": 12.30, "quantity": 100,
@@ -727,7 +826,7 @@ class TestAdvicePathPriceLockdown:
         """交易时段采纳 advice 时取不到当前价，不能再回退旧 advice 价成交。"""
         from app.api import live_trading
 
-        monkeypatch.setattr(live_trading, "_get_market_price", lambda code, prefer_fresh=False: None)
+        monkeypatch.setattr(live_trading, "_get_fresh_market_price", lambda _code: None)
         monkeypatch.setattr(live_trading, "_is_trading_hours_now", lambda: True)
 
         r = client.post("/api/live-trading/trade", json={

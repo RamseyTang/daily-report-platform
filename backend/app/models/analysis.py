@@ -21,6 +21,8 @@ class AnalysisRun(Base):
     total_news = Column(Integer)
     high_value_count = Column(Integer)
     mid_value_count = Column(Integer)
+    high_value_threshold = Column(Float)
+    mid_value_threshold = Column(Float)
     pdf_path = Column(String(500))
     error_msg = Column(Text)
     trigger = Column(String(20), default="manual")

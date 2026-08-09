@@ -169,3 +169,23 @@ class LiveQuoteSample(Base):
     volume = Column(Float)
     source = Column(String(30), default="trigger_monitor")
     sampled_at = Column(DateTime, default=local_now, index=True)
+
+
+class LiveNotificationOutbox(Base):
+    """Durable per-webhook at-least-once delivery state for trigger notifications."""
+    __tablename__ = "live_notification_outbox"
+    __table_args__ = (
+        Index("uq_live_notification_event_target", "event_key", "target_key", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    event_key = Column(String(64), nullable=False)
+    target_key = Column(String(64), nullable=False)
+    target_index = Column(Integer, nullable=False)
+    title = Column(String(200), nullable=False)
+    content = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text)
+    created_at = Column(DateTime, default=local_now, index=True)
+    sent_at = Column(DateTime)

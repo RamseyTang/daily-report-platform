@@ -147,6 +147,9 @@ def test_position_attribution_uses_terminal_return_for_benchmark(app_module, db)
         StockKline(
             code=code, name="归因测试", date=end, year=end.year,
             open=10, high=12, low=9, close=10.5, volume=1000,
+            adjustment_basis="unadjusted",
+            source_dataset_version="test_v1",
+            is_active=True,
         ),
         DailyIndex(date=start, index_name="深证成指", price=100, change_pct=0),
         DailyIndex(date=end, index_name="深证成指", price=102, change_pct=2),

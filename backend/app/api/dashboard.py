@@ -11,6 +11,7 @@ from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
 from app.models.snapshot import DailyIndex
 from app.models.position import Position
 from app.models.stock_analysis import Recommendation
+from app.services.config_service import get_effective_scoring_thresholds
 from app.services.pipeline_service import get_pipeline_state
 from app.schemas.common import ApiResponse
 from app.utils.time_utils import local_today
@@ -61,10 +62,13 @@ def get_dashboard(db: Session = Depends(get_db)):
 
     # 3. Top 新闻
     top_news = []
+    scoring_thresholds = get_effective_scoring_thresholds(
+        db, last_run.id if last_run else None
+    )
     if last_run:
         news_items = db.query(AnalyzedNews).filter(
             AnalyzedNews.run_id == last_run.id,
-            AnalyzedNews.score >= 7.0
+            AnalyzedNews.score >= scoring_thresholds["high_value_threshold"]
         ).order_by(desc(AnalyzedNews.score)).limit(10).all()
         for n in news_items:
             top_news.append({
@@ -146,6 +150,7 @@ def get_dashboard(db: Session = Depends(get_db)):
         "indices": indices,
         "market_date": str(market_date) if market_date else None,
         "pipeline_status": pipeline_status,
+        "scoring_thresholds": scoring_thresholds,
         "top_news": top_news,
         "recommendations": recommendations,
         "positions": positions,

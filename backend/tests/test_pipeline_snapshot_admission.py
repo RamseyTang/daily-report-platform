@@ -33,6 +33,18 @@ def _missing_snapshot_recommendations():
     }
 
 
+def test_market_wide_snapshot_requires_trusted_quote_time(app_module):
+    from app.services.pipeline_service import _assert_snapshot_authority
+
+    snapshot = {
+        f"{i:06d}": {"price": 10.0, "quote_at": "2026-08-01T15:00:00"}
+        for i in range(1200)
+    }
+
+    with pytest.raises(RuntimeError, match="可信时间覆盖不足"):
+        _assert_snapshot_authority(snapshot, date(2026, 8, 1))
+
+
 class _TrackerSpy:
     add_calls = []
 
@@ -95,6 +107,24 @@ def _assert_snapshot_skips(captured):
     ]
     assert all("禁止使用 AI/client entry_price" in row["skip_reason"] for row in rows)
     assert _TrackerSpy.add_calls == []
+
+
+def test_review_sell_and_reduce_block_without_snapshot_price(app_module):
+    from app.services.pipeline_service import _backfill_prices_into_review
+
+    review = {
+        "sell_recommendations": [{"code": "000701", "exit_price": 71.0}],
+        "reduce_recommendations": [{"code": "000702", "exit_price": 72.0}],
+        "hold_reviews": [],
+    }
+
+    _backfill_prices_into_review(review, {}, tracker=object())
+
+    for item in review["sell_recommendations"] + review["reduce_recommendations"]:
+        assert item["exit_price"] == 0.0
+        assert item["execution_status"] == "blocked"
+        assert item["snapshot_price_status"] == "missing"
+        assert "既有待卖监控保持不变" in item["execution_block_reason"]
 
 
 def test_api_full_pipeline_skips_initial_and_add_candidates_without_snapshot(app_module, db, monkeypatch):
@@ -170,6 +200,13 @@ def test_manual_pipeline_skips_initial_and_add_candidates_without_snapshot(app_m
     monkeypatch.setattr(pipeline_service, "_apply_candidate_lifecycle_reviews", lambda *args, **kwargs: 0)
     monkeypatch.setattr("app.api.live_trading.generate_live_advice", lambda *args, **kwargs: None)
 
+    audit_calls = []
+    def fake_audit(session, audit_date, *, run_id):
+        completed_run = session.get(AnalysisRun, run_id)
+        audit_calls.append((audit_date, run_id, completed_run.completed_at))
+        return {"status": "ok"}
+    monkeypatch.setattr(pipeline_service, "run_trigger_execution_audit", fake_audit)
+
     captured = {}
     monkeypatch.setattr(
         pipeline_service,
@@ -200,8 +237,28 @@ def test_manual_pipeline_skips_initial_and_add_candidates_without_snapshot(app_m
 
         assert result["status"] == "completed"
         _assert_snapshot_skips(captured)
+        assert audit_calls == [(run.market_snapshot_date, run.id, run.completed_at)]
+        assert audit_calls[0][2] is not None
     finally:
         cache.clear()
+
+
+def test_completed_audit_skips_manual_waiting_run(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.services import pipeline_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
+    db.add(run)
+    db.commit()
+    calls = []
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_trigger_execution_audit",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    assert pipeline_service._record_completed_trigger_execution_audit(db, run) is None
+    assert calls == []
 
 
 def test_legacy_watchlist_preserves_external_execution_conditions_and_live_admission_blocks(

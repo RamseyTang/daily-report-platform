@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
+import sqlite3
 import sys
 from datetime import datetime
 
@@ -57,10 +59,49 @@ def _backup_inputs() -> str:
     db_path = str(engine.url.database or "")
     positions_path = position_tracker.POSITIONS_FILE
     if os.path.exists(db_path):
-        shutil.copy2(db_path, os.path.join(backup_dir, "daily_report.db"))
+        destination = os.path.join(backup_dir, "daily_report.db")
+        source_db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        backup_db = sqlite3.connect(destination)
+        try:
+            source_db.backup(backup_db)
+        finally:
+            backup_db.close()
+            source_db.close()
     if os.path.exists(positions_path):
-        shutil.copy2(positions_path, os.path.join(backup_dir, "positions.json"))
+        lock_path = f"{positions_path}.lock"
+        with open(lock_path, "a+", encoding="utf-8") as lock_handle:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            try:
+                shutil.copy2(positions_path, os.path.join(backup_dir, "positions.json"))
+            finally:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    _prune_managed_backups(os.path.dirname(backup_dir))
     return backup_dir
+
+
+def _prune_managed_backups(archive_dir: str, keep_recent: int = 5) -> None:
+    """Keep recent repair backups plus one newest baseline per month."""
+    try:
+        paths = [
+            os.path.join(archive_dir, name)
+            for name in os.listdir(archive_dir)
+            if name.startswith("tracker_performance_")
+            and os.path.isdir(os.path.join(archive_dir, name))
+        ]
+    except OSError:
+        return
+    paths.sort(key=os.path.getmtime, reverse=True)
+    keep = set(paths[:max(1, keep_recent)])
+    monthly = set()
+    for path in paths:
+        stamp = os.path.basename(path).removeprefix("tracker_performance_")
+        month = stamp[:6]
+        if len(month) == 6 and month.isdigit() and month not in monthly:
+            monthly.add(month)
+            keep.add(path)
+    for path in paths:
+        if path not in keep:
+            shutil.rmtree(path)
 
 
 def run(apply: bool = False) -> dict:

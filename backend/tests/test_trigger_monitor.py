@@ -1811,14 +1811,20 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
     monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
     notices = []
+
+    class FakeNotifier:
+        targets = [{"webhook": "https://example.test/only", "secret": ""}]
+        has_targets = True
+
+        def _do_send(self, *, title, content, **_kwargs):
+            notices.append({"title": title, "content": content})
+            return True
+
+    notifier = FakeNotifier()
     monkeypatch.setattr(
-        trigger_monitor,
-        "_notify_trigger",
-        lambda _db, title, lines, **kwargs: notices.append({
-            "title": title,
-            "content": "\n".join(lines),
-        }),
+        trigger_monitor, "_configured_notification_targets", lambda _db: notifier.targets,
     )
+    monkeypatch.setattr(trigger_monitor, "_build_trigger_notifier", lambda _db: notifier)
 
     db.query(LiveTrade).delete()
     db.query(LiveHolding).delete()
@@ -3302,6 +3308,7 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
     app_module, db, tmp_path, monkeypatch,
 ):
     from app.models.position import Position
+    from app.models.live_trading import LiveNotificationOutbox
     from app.repositories import position_repo
     from app.services import trigger_monitor
     from app.utils.legacy_bridge import init_legacy_path
@@ -3318,6 +3325,12 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
     monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
     monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
     tracker = pt.PositionTracker()
+    db.query(LiveNotificationOutbox).delete()
+    monkeypatch.setattr(
+        trigger_monitor,
+        "_configured_notification_targets",
+        lambda _db: [{"webhook": "https://example.test/recovery", "secret": ""}],
+    )
     real_replace = pt.os.replace
     replace_calls = []
     monkeypatch.setattr(
@@ -3330,7 +3343,8 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
     # One validated atomic replacement maintains last-good, then one updates
     # the primary state file.
     assert len(replace_calls) == 2
-    assert tracker.get_pending_execution_events()
+    pending_events = tracker.get_pending_execution_events()
+    assert pending_events[0]["notification_payload"]["code"] == "000106"
 
     tracker.apply_add_position(
         result["id"], reason="outbox 提交前继续加仓", size="2%", ref_price=12.0,
@@ -3343,6 +3357,9 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
     assert row.entry_price == pytest.approx(current["entry_price"])
     assert row.position_size == current["position_size"]
     assert tracker.get_pending_execution_events() == []
+    notice = db.query(LiveNotificationOutbox).one()
+    assert notice.event_key == trigger_monitor._notification_event_key(result["_execution_event_id"])
+    assert "补偿测试" in notice.title
 
 
 def test_incomplete_outbox_event_stays_pending(app_module, db):
@@ -3723,6 +3740,175 @@ def test_archive_commit_prevents_stale_session_from_executing_candidate(app_modu
     candidate = db.query(LiveTriggerCandidate).filter_by(id=candidate.id).one()
     assert candidate.status == "archived"
     assert db.query(LiveTrade).filter_by(code="000123").count() == 0
+
+
+def test_live_auto_buy_respects_core_and_t_cap(app_module, db):
+    from app.models.live_trading import LiveAccount, LiveHolding, LiveTrade, LiveTriggerCandidate
+    from app.services import trigger_monitor
+    from app.utils.time_utils import local_now
+
+    db.query(LiveTriggerCandidate).delete()
+    db.query(LiveTrade).delete()
+    db.query(LiveHolding).delete()
+    db.query(LiveAccount).delete()
+    epoch = local_now()
+    db.add(LiveAccount(
+        id=1, name="自动上限", initial_capital=100000, cash_balance=99800,
+        strategy_code="000124", core_quantity=100, max_t_quantity=100,
+        created_at=epoch,
+    ))
+    db.add(LiveHolding(
+        account_id=1, code="000124", name="自动上限",
+        quantity=200, avg_cost=1.0, current_price=1.0,
+    ))
+    candidate = LiveTriggerCandidate(
+        account_id=1, tracker_item_id="auto-cap", code="000124", name="自动上限",
+        ref_price=1.0, target_price=1.2, stop_loss=0.9, position_size="3%",
+        account_epoch=epoch, status="pending", lifecycle_status="watching",
+    )
+    db.add(candidate)
+    db.commit()
+
+    trade = trigger_monitor._execute_live_buy(
+        db, candidate, {"price": 1.0, "quote_source": "test"}, "达到触发条件",
+    )
+    db.commit()
+
+    assert trade is None
+    assert candidate.status == "blocked"
+    assert "底仓+T仓上限" in candidate.lifecycle_reason
+    assert db.query(LiveTrade).filter_by(code="000124").count() == 0
+    assert db.query(LiveHolding).filter_by(code="000124").one().quantity == 200
+
+
+def test_trigger_notification_outbox_retries_only_failed_webhook(app_module, db, monkeypatch):
+    from app.models.live_trading import LiveNotificationOutbox
+    from app.services import trigger_monitor
+    from app.database import SessionLocal
+
+    first_commit_visible = []
+
+    class FakeNotifier:
+        targets = [
+            {"webhook": "https://example.test/one", "secret": ""},
+            {"webhook": "https://example.test/two", "secret": ""},
+        ]
+        has_targets = True
+
+        def __init__(self):
+            self.fail_second = True
+
+        def _do_send(self, *, target_idx, **_kwargs):
+            if target_idx == 2:
+                with SessionLocal() as check_db:
+                    first_commit_visible.append(
+                        check_db.query(LiveNotificationOutbox)
+                        .filter_by(target_index=1)
+                        .one()
+                        .status
+                    )
+            return not (self.fail_second and target_idx == 2)
+
+    db.query(LiveNotificationOutbox).delete()
+    notifier = FakeNotifier()
+    row_ids = trigger_monitor._queue_trigger_notification(
+        db, notifier.targets, "触发测试", ["内容"], stock_names=["测试股"],
+    )
+    db.commit()
+    monkeypatch.setattr(trigger_monitor, "_build_trigger_notifier", lambda _db: notifier)
+
+    first = trigger_monitor._deliver_trigger_notification_outbox(db, row_ids)
+    assert first == {"attempted": 2, "sent": 1, "failed": 1}
+    rows = db.query(LiveNotificationOutbox).order_by(LiveNotificationOutbox.target_index).all()
+    assert [row.status for row in rows] == ["sent", "failed"]
+    assert all(row.event_key in row.content for row in rows)
+    assert first_commit_visible == ["sent"]
+
+    notifier.fail_second = False
+    second = trigger_monitor._deliver_trigger_notification_outbox(db)
+    assert second == {"attempted": 1, "sent": 1, "failed": 0}
+    assert [row.status for row in rows] == ["sent", "sent"]
+    assert [row.attempts for row in rows] == [1, 2]
+
+
+def test_trigger_notification_outbox_ignores_duplicate_webhook_config(app_module, db):
+    from app.models.live_trading import LiveNotificationOutbox
+    from app.services import trigger_monitor
+
+    class FakeNotifier:
+        targets = [
+            {"webhook": "https://example.test/same", "secret": "one"},
+            {"webhook": "https://example.test/same", "secret": "two"},
+        ]
+        has_targets = True
+
+    db.query(LiveNotificationOutbox).delete()
+    row_ids = trigger_monitor._queue_trigger_notification(
+        db, FakeNotifier.targets, "触发测试", ["内容"], stock_names=["测试股"],
+    )
+    db.commit()
+
+    assert len(row_ids) == 1
+    assert db.query(LiveNotificationOutbox).count() == 1
+
+
+def test_notification_config_failure_recovers_into_per_target_rows(app_module, db, monkeypatch):
+    from app.models.live_trading import LiveNotificationOutbox
+    from app.services import trigger_monitor
+
+    class FakeNotifier:
+        targets = [{"webhook": "https://example.test/recovered", "secret": ""}]
+
+        def _do_send(self, **_kwargs):
+            return True
+
+    db.query(LiveNotificationOutbox).delete()
+    event_key = "config-recovery-event"
+    ids = trigger_monitor._queue_notification_config_failure(
+        db,
+        event_key=event_key,
+        title="配置恢复测试",
+        lines=["内容"],
+        error=RuntimeError("temporary config error"),
+    )
+    db.commit()
+    monkeypatch.setattr(trigger_monitor, "_build_trigger_notifier", lambda _db: FakeNotifier())
+
+    recovered = trigger_monitor._deliver_trigger_notification_outbox(db, ids)
+    assert recovered == {"attempted": 1, "sent": 1, "failed": 0}
+    rows = db.query(LiveNotificationOutbox).order_by(LiveNotificationOutbox.id).all()
+    assert [row.status for row in rows] == ["sent", "pending"]
+    assert rows[1].event_key == event_key
+
+    delivered = trigger_monitor._deliver_trigger_notification_outbox(db)
+    assert delivered == {"attempted": 1, "sent": 1, "failed": 0}
+    assert [row.status for row in rows] == ["sent", "sent"]
+
+
+def test_notification_target_resolution_does_not_construct_notifier(app_module, db, monkeypatch):
+    from app.services import config_service, trigger_monitor
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    from notifier.dingtalk import DingTalkNotifier
+
+    monkeypatch.setattr(
+        config_service,
+        "get_notification_config_dict",
+        lambda _db: {
+            "dingtalk_webhook": "https://example.test/only",
+            "dingtalk_secret": "secret",
+        },
+    )
+    monkeypatch.setattr(
+        DingTalkNotifier,
+        "__init__",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应构造 notifier")),
+    )
+
+    assert trigger_monitor._configured_notification_targets(db) == [{
+        "webhook": "https://example.test/only", "secret": "secret",
+    }]
 
 
 def test_shared_tracker_instance_serializes_mutations_across_threads(

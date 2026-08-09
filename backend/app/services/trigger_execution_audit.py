@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import re
 from datetime import date, datetime, time
 from copy import deepcopy
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.models.analysis import AnalysisRun
 from app.models.live_trading import LiveQuoteSample
 from app.models.position import Position
 from app.models.recommendation_outcome import RecommendationOutcome
 from app.repositories import position_repo
+from app.services.operational_health import load_operational_health, record_operational_health
 from app.services.trigger_monitor import (
     DEFAULT_STOP_LOSS_CONFIRM_TICKS,
     _average_daily_volume,
@@ -31,6 +35,12 @@ from app.services.trigger_monitor import (
     evaluate_trigger_candidate,
     machine_condition_issue,
 )
+from app.utils.trading_dates import market_snapshot_date_for_run
+from app.utils.time_utils import local_now
+
+logger = logging.getLogger(__name__)
+
+TRIGGER_AUDIT_SCHEMA_VERSION = 2
 
 
 def _as_date(value: Any) -> date | None:
@@ -46,11 +56,37 @@ def _as_date(value: Any) -> date | None:
 
 def _as_datetime(value: Any) -> datetime | None:
     if isinstance(value, datetime):
-        return value
+        return value.replace(tzinfo=None)
     try:
-        return datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        return datetime.fromisoformat(
+            str(value or "").replace("Z", "+00:00")
+        ).replace(tzinfo=None)
     except (TypeError, ValueError):
         return None
+
+
+def _timestamp_precision(value: Any) -> str:
+    if isinstance(value, datetime):
+        return "microsecond" if value.microsecond else "second"
+    return "microsecond" if re.search(r"[T ]\d{2}:\d{2}:\d{2}\.\d+", str(value or "")) else "second"
+
+
+def _inclusive_archive_end(value: Any) -> datetime | None:
+    """Interpret legacy second-only archive timestamps as that whole second."""
+    parsed = _as_datetime(value)
+    if parsed is None or isinstance(value, datetime):
+        return parsed
+    has_fractional_seconds = bool(
+        re.search(r"[T ]\d{2}:\d{2}:\d{2}\.\d+", str(value or "").strip())
+    )
+    return parsed if has_fractional_seconds else parsed.replace(microsecond=999999)
+
+
+def _is_opening_expiry_archive(item: dict[str, Any], audit_date: date) -> bool:
+    """A date-based expiry is a non-execution for the whole audit day."""
+    if _as_date(item.get("archived_date")) != audit_date:
+        return False
+    return "交易日未触发买入条件" in str(item.get("archive_reason") or "")
 
 
 def _candidate_in_scope(item: dict[str, Any], audit_date: date) -> bool:
@@ -59,8 +95,10 @@ def _candidate_in_scope(item: dict[str, Any], audit_date: date) -> bool:
     return bool(added and added <= audit_date and (not archived or archived >= audit_date))
 
 
-def _tracker_items(audit_date: date) -> list[dict[str, Any]]:
-    state = position_repo.load_full()
+def _tracker_items(
+    audit_date: date, tracker_state: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    state = tracker_state if tracker_state is not None else position_repo.load_full()
     items = list(state.get("watchlist", []))
     items.extend(
         item for item in state.get("watchlist_archive", [])
@@ -89,46 +127,74 @@ def _candidate_window(item: dict[str, Any], audit_date: date) -> tuple[datetime,
         archived_at = _as_datetime(item.get("archived_at"))
         if not archived_at or archived_at.date() != audit_date:
             return start, end, "候选当日归档但缺少可审计 archived_at"
-        end = min(end, archived_at)
+        end = min(end, _inclusive_archive_end(item.get("archived_at")) or archived_at)
     if end < start:
         return start, end, "候选生命周期时间窗无效"
     return start, end, ""
 
 
-def _record_execution(
-    mapping: dict[str, list[datetime | date]], item_id: Any, when: datetime | date | None,
-) -> None:
-    key = str(item_id or "")
-    if key and when is not None:
-        mapping.setdefault(key, []).append(when)
+def _buy_execution_evidence(
+    db: Session, audit_date: date, state: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect exact watchlist execution evidence plus legacy historical dates.
 
-
-def _execution_times(db: Session, audit_date: date) -> dict[str, list[datetime | date]]:
-    """Collect only executions that can be proven by the audit cutoff.
-
-    JSON carries tracker ``entry_at``.  Relational outcomes have no execution
-    time, so same-day outcome-only rows cannot certify an intraday trigger.
+    Same-day execution needs a time and the exact tracker item/code.  A
+    date-only historical position can still prove a candidate was already
+    executed before this audit day, but never certifies an intraday trigger.
     """
-    mapping: dict[str, list[datetime | date]] = {}
-    state = position_repo.load_full()
+    mapping: dict[str, list[dict[str, Any]]] = {}
+
+    def add(
+        item_id: Any,
+        code: Any,
+        when: datetime | date | None,
+        source: str,
+        precision: str = "date",
+    ) -> None:
+        key = str(item_id or "")
+        normalized_code = str(code or "")
+        if key and normalized_code and when is not None:
+            mapping.setdefault(key, []).append({
+                "time": when, "code": normalized_code, "source": source,
+                "precision": precision,
+            })
+
+    for event in state.get("execution_outbox", []):
+        if str(event.get("kind") or "") != "watchlist":
+            continue
+        raw_executed_at = event.get("executed_at") or event.get("created_at")
+        executed_at = _as_datetime(raw_executed_at)
+        # The durable outbox is the authoritative same-day tracker evidence.
+        if executed_at:
+            add(
+                event.get("item_id"), event.get("code"), executed_at,
+                "execution_outbox", _timestamp_precision(raw_executed_at),
+            )
+
     for bucket in ("open", "closed"):
         for position in state.get(bucket, []):
             item_id = position.get("source_watchlist_item_id")
             at = _as_datetime(position.get("entry_at"))
             entry_date = _as_date(position.get("entry_date"))
             if at:
-                _record_execution(mapping, item_id, at)
+                add(
+                    item_id, position.get("code"), at, "tracker_position",
+                    _timestamp_precision(position.get("entry_at")),
+                )
             elif entry_date and entry_date < audit_date:
-                _record_execution(mapping, item_id, entry_date)
+                add(item_id, position.get("code"), entry_date, "tracker_position_date")
 
     for position in db.query(Position).filter(Position.source_watchlist_item_id.isnot(None)).all():
         entry_date = _as_date(position.entry_date)
         if entry_date and entry_date < audit_date:
-            _record_execution(mapping, position.source_watchlist_item_id, entry_date)
+            add(position.source_watchlist_item_id, position.code, entry_date, "position_date")
         elif entry_date == audit_date:
             created_at = _as_datetime(position.created_at)
             if created_at and created_at.date() == audit_date:
-                _record_execution(mapping, position.source_watchlist_item_id, created_at)
+                add(
+                    position.source_watchlist_item_id, position.code, created_at,
+                    "position", _timestamp_precision(position.created_at),
+                )
 
     for outcome in (
         db.query(RecommendationOutcome)
@@ -138,17 +204,40 @@ def _execution_times(db: Session, audit_date: date) -> dict[str, list[datetime |
     ):
         execution_date = _as_date(outcome.execution_date)
         if execution_date and execution_date < audit_date:
-            _record_execution(mapping, outcome.watchlist_item_id, execution_date)
+            # Outcomes lack a reliable code/time, so only preserve their
+            # historical date-only item evidence.
+            mapping.setdefault(str(outcome.watchlist_item_id), []).append({
+                "time": execution_date, "code": "", "source": "outcome_date",
+            })
     return mapping
 
 
-def _execution_precedes_trigger(
-    executions: list[datetime | date], trigger_time: datetime,
-) -> bool:
-    return any(
-        value <= trigger_time if isinstance(value, datetime) else value < trigger_time.date()
-        for value in executions
-    )
+def _buy_execution_after_trigger(
+    item: dict[str, Any],
+    executions: list[dict[str, Any]],
+    trigger_time: datetime,
+    cutoff: datetime,
+    audit_date: date,
+) -> tuple[bool, bool]:
+    """Return (executed, ambiguous_second_precision) for matching evidence."""
+    code = str(item.get("code") or "")
+    ambiguous = False
+    for evidence in executions:
+        value = evidence["time"]
+        if isinstance(value, datetime):
+            if evidence.get("code") == code and trigger_time <= value <= cutoff:
+                return True, False
+            if (
+                evidence.get("code") == code
+                and evidence.get("precision") == "second"
+                and value.replace(microsecond=0) == trigger_time.replace(microsecond=0)
+                and value <= cutoff
+            ):
+                ambiguous = True
+        elif value < audit_date:
+            # Historic date-only evidence remains readable for migrated data.
+            return True, False
+    return False, ambiguous
 
 
 def _empty_counts() -> dict[str, int]:
@@ -167,7 +256,8 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
         if str(event.get("kind") or "") != "pending_sell":
             continue
         item_id = str(event.get("item_id") or "")
-        executed_at = _as_datetime(event.get("created_at"))
+        raw_executed_at = event.get("executed_at") or event.get("created_at")
+        executed_at = _as_datetime(raw_executed_at)
         position_id = str(event.get("position_id") or "")
         code = str(event.get("code") or "")
         if not item_id or not executed_at or not position_id or not code:
@@ -177,6 +267,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "position_id": position_id,
             "code": code,
             "source": "execution_outbox",
+            "precision": _timestamp_precision(raw_executed_at),
         })
 
     for item in state.get("pending_sells_archive", []):
@@ -193,6 +284,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "position_id": position_id,
             "code": code,
             "source": "pending_sells_archive",
+            "precision": _timestamp_precision(item.get("executed_at")),
         })
     return mapping
 
@@ -223,7 +315,7 @@ def _tracker_sell_items(
                     if row.get("time") and row["time"].date() == archived_date
                 ]
                 if exact:
-                    item["archived_at"] = min(exact).isoformat(timespec="seconds")
+                    item["archived_at"] = min(exact).isoformat()
         if _candidate_in_scope(item, audit_date):
             by_id[item_id] = item
     return list(by_id.values())
@@ -234,17 +326,24 @@ def _sell_execution_after_trigger(
     trigger_time: datetime,
     audit_date: date,
     evidence: dict[str, list[dict[str, Any]]],
-) -> bool:
+) -> tuple[bool, bool]:
     item_id = str(item.get("id") or "")
     position_id = str(item.get("position_id") or "")
     code = str(item.get("code") or "")
     cutoff = datetime.combine(audit_date, time.max)
-    return any(
-        row.get("position_id") == position_id
-        and row.get("code") == code
-        and trigger_time <= row["time"] <= cutoff
-        for row in evidence.get(item_id, [])
-    )
+    ambiguous = False
+    for row in evidence.get(item_id, []):
+        if row.get("position_id") != position_id or row.get("code") != code:
+            continue
+        if trigger_time <= row["time"] <= cutoff:
+            return True, False
+        if (
+            row.get("precision") == "second"
+            and row["time"].replace(microsecond=0) == trigger_time.replace(microsecond=0)
+            and row["time"] <= cutoff
+        ):
+            ambiguous = True
+    return False, ambiguous
 
 
 def _sell_has_date_only_execution(item: dict[str, Any], audit_date: date) -> bool:
@@ -411,7 +510,7 @@ def _audit_tracker_sells(
                 )
                 if decision.get("action") == "trigger":
                     trigger = {
-                        "time": sample_time.isoformat(timespec="seconds"),
+                        "time": sample_time.isoformat(),
                         "price": sample.price,
                         "volume_ratio": round(volume_ratio, 4),
                         "reason": decision.get("reason", ""),
@@ -425,13 +524,17 @@ def _audit_tracker_sells(
 
             if trigger:
                 trigger_time = _as_datetime(trigger["time"])
-                executed = bool(
-                    trigger_time and _sell_execution_after_trigger(
-                        item, trigger_time, audit_date, evidence,
-                    )
+                executed, ambiguous_execution = (
+                    _sell_execution_after_trigger(item, trigger_time, audit_date, evidence)
+                    if trigger_time else (False, False)
                 )
                 if executed:
                     state_name, reason = "triggered_and_executed", trigger["reason"]
+                elif ambiguous_execution:
+                    state_name, reason = (
+                        "evidence_insufficient",
+                        f"{trigger['reason']}；成交仅有秒级时间，无法证明同秒内先触发后成交",
+                    )
                 elif _sell_has_date_only_execution(item, audit_date):
                     state_name, reason = (
                         "evidence_insufficient",
@@ -478,16 +581,28 @@ def _audit_tracker_sells(
 
 def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, Any]:
     """Replay tracker candidates using only evidence available at each sample time."""
-    position_repo.require_tracker_state_ready(db, operation="收盘触发执行审计")
-    execution_times = _execution_times(db, audit_date)
+    tracker_state = position_repo.require_tracker_state_ready(
+        db, operation="收盘触发执行审计",
+    )
+    execution_evidence = _buy_execution_evidence(db, audit_date, tracker_state)
+    tracker_items = _tracker_items(audit_date, tracker_state)
     rows: list[dict[str, Any]] = []
     counts = _empty_counts()
 
     start = datetime.combine(audit_date, time.min)
     end = datetime.combine(audit_date, time.max)
-    for item in _tracker_items(audit_date):
+    for item in tracker_items:
         item_id = str(item.get("id") or "")
         code = str(item.get("code") or "")
+        if _is_opening_expiry_archive(item, audit_date):
+            counts["condition_not_met"] += 1
+            rows.append({
+                "scope": "tracker", "watchlist_item_id": item_id, "code": code,
+                "name": str(item.get("name") or ""), "state": "condition_not_met",
+                "reason": "候选在开盘有效期检查时到期归档，当日未进入触发监控，非漏单",
+                "trigger": None, "archive_status": "expired_before_monitor",
+            })
+            continue
         sample_start, sample_end, window_error = _candidate_window(item, audit_date)
         if window_error:
             counts["evidence_insufficient"] += 1
@@ -538,7 +653,7 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
             )
             if decision.get("action") == "trigger":
                 trigger = {
-                    "time": sample_time.isoformat(timespec="seconds"),
+                    "time": sample_time.isoformat(),
                     "price": sample.price,
                     "volume_ratio": round(volume_ratio, 4),
                     "reason": decision.get("reason", ""),
@@ -552,15 +667,25 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
 
         if trigger:
             trigger_time = _as_datetime(trigger["time"])
-            executed = bool(
-                trigger_time and _execution_precedes_trigger(
-                    execution_times.get(item_id, []), trigger_time,
+            execution_cutoff = min(end, sample_end)
+            executed, ambiguous_execution = (
+                _buy_execution_after_trigger(
+                    item, execution_evidence.get(item_id, []), trigger_time,
+                    execution_cutoff, audit_date,
+                ) if trigger_time else (False, False)
+            )
+            if executed:
+                state, reason = "triggered_and_executed", trigger["reason"]
+            elif ambiguous_execution:
+                state, reason = (
+                    "evidence_insufficient",
+                    f"{trigger['reason']}；成交仅有秒级时间，无法证明同秒内先触发后成交",
                 )
-            )
-            state = "triggered_and_executed" if executed else "triggered_but_not_executed"
-            reason = trigger["reason"] if executed else (
-                f"{trigger['reason']}；未找到不晚于触发时点的 tracker 执行证据"
-            )
+            else:
+                state, reason = (
+                    "triggered_but_not_executed",
+                    f"{trigger['reason']}；未找到同一待买项和股票在触发后且审计截止前的执行证据",
+                )
         elif not samples:
             state, reason = "evidence_insufficient", "当日没有分钟行情样本"
         elif conclusive_seen:
@@ -584,7 +709,7 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
         "counts": counts, "items": rows,
         "repair_required": bool(counts["triggered_but_not_executed"]),
     }
-    sell_report = _audit_tracker_sells(db, audit_date, position_repo.load_full())
+    sell_report = _audit_tracker_sells(db, audit_date, tracker_state)
     status = (
         "error" if "error" in (buy_status, sell_report["status"])
         else "warning" if "warning" in (buy_status, sell_report["status"])
@@ -606,3 +731,112 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
                    "部分 tracker 待买或待卖项缺少足够证据" if status == "warning" else
                    "tracker 待买与待卖触发执行一致",
     }
+
+
+def run_trigger_execution_audit(
+    db: Session,
+    audit_date: date | datetime | str | None,
+    *,
+    run_id: int | None = None,
+) -> dict[str, Any]:
+    """Run and persist the tracker audit without interrupting its caller."""
+    normalized_date = _as_date(audit_date)
+    if normalized_date is None:
+        result: dict[str, Any] = {
+            "scope": "tracker",
+            "audit_date": str(audit_date or ""),
+            "status": "warning",
+            "counts": {},
+            "items": [],
+            "message": "审计运行失败：缺少有效 audit_date",
+            "audit_completed": False,
+            "audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
+        }
+    else:
+        try:
+            result = audit_tracker_trigger_execution(db, normalized_date)
+        except Exception as exc:
+            logger.warning("[trigger-audit] 审计失败（不影响主流程）: %s", exc)
+            result = {
+                "scope": "tracker",
+                "audit_date": str(normalized_date),
+                "status": "warning",
+                "counts": {},
+                "items": [],
+                "message": f"审计运行失败：{exc}",
+                "audit_completed": False,
+                "audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
+            }
+
+    if "audit_completed" not in result:
+        result = {
+            **result,
+            "audit_completed": True,
+            "audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
+        }
+
+    # Keep the in-memory result and the health record explicitly tied to the
+    # run that requested the audit, so diagnostics can reject stale results.
+    result = {**result, "run_id": run_id}
+    try:
+        record_operational_health("trigger_execution_audit", result, run_id=run_id)
+    except Exception as exc:
+        logger.warning("[trigger-audit] 健康记录失败（不影响主流程）: %s", exc)
+    return result
+
+
+def reconcile_latest_completed_trigger_audit(db: Session) -> dict[str, Any]:
+    """Refresh a missing/stale audit record for the newest completed run."""
+    try:
+        run = (
+            db.query(AnalysisRun)
+            .filter(AnalysisRun.status == "completed")
+            .order_by(AnalysisRun.id.desc())
+            .first()
+        )
+        if run is None:
+            return {"status": "noop", "message": "没有已完成的 pipeline run"}
+
+        audit_date = market_snapshot_date_for_run(run)
+        if audit_date is None:
+            logger.warning("[trigger-audit] run#%s 缺少 market snapshot date，跳过启动对账", run.id)
+            return {
+                "status": "warning",
+                "run_id": run.id,
+                "message": "最新 completed run 缺少 market snapshot date",
+            }
+
+        record = load_operational_health().get("trigger_execution_audit") or {}
+        value = record.get("value") if isinstance(record, dict) else {}
+        recorded_at = _as_datetime(record.get("recorded_at")) if isinstance(record, dict) else None
+        record_is_fresh = bool(
+            recorded_at is not None
+            and recorded_at <= local_now()
+            and (run.completed_at is None or recorded_at >= run.completed_at)
+        )
+        completed_audit = bool(
+            isinstance(value, dict)
+            and value.get("audit_completed") is True
+            and value.get("audit_schema_version") == TRIGGER_AUDIT_SCHEMA_VERSION
+            and isinstance(value.get("scopes"), dict)
+            and {"tracker_buy", "tracker_sell"}.issubset(value["scopes"])
+            and isinstance(value.get("counts_by_scope"), dict)
+            and {"tracker_buy", "tracker_sell"}.issubset(value["counts_by_scope"])
+        )
+        if (
+            isinstance(value, dict)
+            and record.get("run_id") == run.id
+            and str(value.get("audit_date") or "") == str(audit_date)
+            and record_is_fresh
+            and completed_audit
+        ):
+            return {
+                "status": "noop",
+                "run_id": run.id,
+                "audit_date": str(audit_date),
+                "message": "最新 completed run 已有匹配审计记录",
+            }
+        return run_trigger_execution_audit(db, audit_date, run_id=run.id)
+    except Exception as exc:
+        logger.warning("[trigger-audit] 启动对账失败（不影响启动）: %s", exc)
+        return {"status": "warning", "message": f"启动审计对账失败：{exc}"}

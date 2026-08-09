@@ -51,6 +51,10 @@ APPLY_LEASE_SECONDS = 1800
 APPLY_HEARTBEAT_SECONDS = 30
 _APPLY_LOCKS: dict[int, threading.Lock] = {}
 _APPLY_LOCKS_GUARD = threading.Lock()
+_ACTIVE_MANUAL_TASK_STATUSES = (
+    "pending", "submitted", "applying", "finalizing", "failed",
+)
+_WRITABLE_RUN_STATUSES = {"manual_waiting", "completed", "paused"}
 
 
 class ManualTaskStateConflictError(ValueError):
@@ -977,6 +981,7 @@ def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     task = db.get(ManualAITask, task_id)
     if not task:
         raise ValueError("任务不存在")
+    _validate_task_run_for_write(db, task)
 
     parsed = _parse_output(output)
     if task.status == "failed" and _has_active_replacement(db, task):
@@ -1119,6 +1124,7 @@ def _claim_task_apply(db: Session, task_id: int) -> tuple[ManualAITask, str, boo
     task = db.get(ManualAITask, task_id)
     if not task:
         raise ValueError("任务不存在")
+    _validate_task_run_for_write(db, task)
     if task.status == "applied":
         return task, "", False
     if task.status == "failed" and _has_active_replacement(db, task):
@@ -1188,6 +1194,43 @@ def _has_active_replacement(db: Session, task: ManualAITask) -> bool:
         ManualAITask.task_type == task.task_type,
         ManualAITask.status.in_(("pending", "submitted", "applying", "finalizing")),
     ).first() is not None
+
+
+def _validate_task_run_for_write(db: Session, task: ManualAITask) -> None:
+    """Fence run-scoped tasks from deleted or no-longer-actionable runs.
+
+    Standalone work, including manual stock analysis, deliberately has no run
+    and remains independent of pipeline lifecycle changes.
+    """
+    if task.run_id is None:
+        return
+
+    # Workers can retain a Session across an HTTP deletion in another Session.
+    # Reload the run instead of trusting the identity map in that case.
+    run = (
+        db.query(AnalysisRun)
+        .populate_existing()
+        .filter(AnalysisRun.id == task.run_id)
+        .first()
+    )
+    if run and run.status in _WRITABLE_RUN_STATUSES:
+        return
+
+    if task.status in _ACTIVE_MANUAL_TASK_STATUSES:
+        task.status = "cancelled"
+        task.applying_at = None
+        task.error_msg = (
+            "关联 pipeline run 已不存在，任务已取消"
+            if run is None
+            else f"关联 pipeline run 状态为 {run.status}，任务已取消"
+        )
+        db.commit()
+
+    if run is None:
+        raise ManualTaskStateConflictError("关联 pipeline run 不存在，任务不能再提交或应用")
+    raise ManualTaskStateConflictError(
+        f"关联 pipeline run 状态为 {run.status}，任务不能再提交或应用"
+    )
 
 
 def _token_update(
@@ -2778,8 +2821,7 @@ def _apply_phase_c(
         _normalize_review_section,
         _push_to_dingtalk,
     )
-    from app.services.operational_health import record_operational_health
-    from app.services.trigger_execution_audit import audit_tracker_trigger_execution
+    from app.services.trigger_execution_audit import run_trigger_execution_audit
 
     input_data = _json_loads(task.input_json, {})
     review_date = input_data.get("review_date") or output.get("review_date") or str(local_today())
@@ -2834,16 +2876,8 @@ def _apply_phase_c(
     metrics["workflow_guardrails"] = input_data.get("workflow_guardrails") or get_manual_workflow_guardrails(TASK_PHASE_C)
     metrics["state_audit_warnings"] = (input_data.get("state_audit") or {}).get("warnings", [])
     metrics["manual_consistency_warnings"] = consistency_warnings
-    try:
-        trigger_execution_audit = audit_tracker_trigger_execution(db, review_dt)
-    except Exception as e:
-        logger.warning("[manual-ai] tracker 触发执行审计失败（不影响入库）: %s", e)
-        trigger_execution_audit = {
-            "scope": "tracker", "audit_date": str(review_dt), "status": "warning",
-            "counts": {}, "items": [], "message": f"审计运行失败：{e}",
-        }
-    record_operational_health(
-        "trigger_execution_audit", trigger_execution_audit, run_id=task.run_id,
+    trigger_execution_audit = run_trigger_execution_audit(
+        db, review_dt, run_id=task.run_id,
     )
     metrics["trigger_execution_audit"] = trigger_execution_audit
 

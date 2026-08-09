@@ -1,5 +1,7 @@
 from datetime import date, datetime, timedelta
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -66,6 +68,217 @@ def _sell_item(audit_date, *, code="000081", position_id="pos_sell_audit"):
         "is_reduce": True,
         "reduce_to": "剩余1%",
     }
+
+
+def test_shared_audit_entry_binds_run_and_date_and_degrades_to_warning(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 6)
+    records = []
+    monkeypatch.setattr(
+        audit,
+        "record_operational_health",
+        lambda section, value, *, run_id=None: records.append((section, value, run_id)),
+    )
+    monkeypatch.setattr(
+        audit,
+        "audit_tracker_trigger_execution",
+        lambda db, value: {"scope": "tracker", "audit_date": str(value), "status": "ok", "counts": {}, "items": []},
+    )
+
+    result = audit.run_trigger_execution_audit(db, audit_date, run_id=88)
+
+    assert result["audit_date"] == "2026-08-06"
+    assert result["run_id"] == 88
+    assert records == [("trigger_execution_audit", result, 88)]
+
+    monkeypatch.setattr(
+        audit,
+        "audit_tracker_trigger_execution",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("replay unavailable")),
+    )
+    warning = audit.run_trigger_execution_audit(db, audit_date, run_id=88)
+
+    assert warning["status"] == "warning"
+    assert "replay unavailable" in warning["message"]
+
+
+def test_startup_reconcile_recomputes_only_when_latest_completed_audit_is_stale(
+    app_module, db, monkeypatch,
+):
+    from app.models.analysis import AnalysisRun
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 7)
+    run = AnalysisRun(
+        run_date=audit_date, market_snapshot_date=audit_date,
+        status="completed", trigger="test",
+        started_at=datetime(2026, 8, 7, 9), completed_at=datetime(2026, 8, 7, 16),
+    )
+    db.add(run)
+    db.commit()
+    calls = []
+    monkeypatch.setattr(audit, "load_operational_health", lambda: {})
+    monkeypatch.setattr(
+        audit,
+        "run_trigger_execution_audit",
+        lambda _db, value, *, run_id=None: calls.append((value, run_id)) or {
+            "status": "ok", "audit_date": str(value), "run_id": run_id,
+        },
+    )
+
+    refreshed = audit.reconcile_latest_completed_trigger_audit(db)
+
+    assert calls == [(audit_date, run.id)]
+    assert refreshed["run_id"] == run.id
+
+    monkeypatch.setattr(audit, "local_now", lambda: datetime(2026, 8, 7, 18))
+    monkeypatch.setattr(audit, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id,
+            "recorded_at": "2026-08-07T16:01:00",
+            "value": {
+                "audit_date": str(audit_date), "status": "ok",
+                "audit_completed": True,
+                "audit_schema_version": audit.TRIGGER_AUDIT_SCHEMA_VERSION,
+                "scopes": {"tracker_buy": {}, "tracker_sell": {}},
+                "counts_by_scope": {"tracker_buy": {}, "tracker_sell": {}},
+            },
+        },
+    })
+    no_op = audit.reconcile_latest_completed_trigger_audit(db)
+
+    assert no_op["status"] == "noop"
+    assert calls == [(audit_date, run.id)]
+
+
+@pytest.mark.parametrize("recorded_at", ["", "not-a-time", "2026-08-08T15:59:59", "2026-08-08T18:01:00"])
+def test_startup_reconcile_recomputes_matching_record_with_invalid_freshness(
+    app_module, db, monkeypatch, recorded_at,
+):
+    from app.models.analysis import AnalysisRun
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 8)
+    run = AnalysisRun(
+        run_date=audit_date, market_snapshot_date=audit_date,
+        status="completed", trigger="test",
+        started_at=datetime(2026, 8, 8, 9), completed_at=datetime(2026, 8, 8, 16),
+    )
+    db.add(run)
+    db.commit()
+    calls = []
+    monkeypatch.setattr(audit, "local_now", lambda: datetime(2026, 8, 8, 18))
+    monkeypatch.setattr(audit, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id, "recorded_at": recorded_at,
+            "value": {"audit_date": str(audit_date), "status": "ok"},
+        },
+    })
+    monkeypatch.setattr(
+        audit,
+        "run_trigger_execution_audit",
+        lambda _db, value, *, run_id=None: calls.append((value, run_id)) or {"status": "ok"},
+    )
+
+    audit.reconcile_latest_completed_trigger_audit(db)
+
+    assert calls == [(audit_date, run.id)]
+
+
+def test_startup_reconcile_retries_matching_failed_audit_record(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 9)
+    run = AnalysisRun(
+        run_date=audit_date, market_snapshot_date=audit_date,
+        status="completed", trigger="test",
+        started_at=datetime(2026, 8, 9, 9), completed_at=datetime(2026, 8, 9, 16),
+    )
+    db.add(run)
+    db.commit()
+    calls = []
+    monkeypatch.setattr(audit, "local_now", lambda: datetime(2026, 8, 9, 18))
+    monkeypatch.setattr(audit, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id, "recorded_at": "2026-08-09T16:01:00",
+            "value": {
+                "audit_date": str(audit_date), "status": "warning",
+                "audit_completed": False,
+                "audit_schema_version": audit.TRIGGER_AUDIT_SCHEMA_VERSION,
+                "message": "审计运行失败：replay unavailable",
+            },
+        },
+    })
+    monkeypatch.setattr(
+        audit, "run_trigger_execution_audit",
+        lambda _db, value, *, run_id=None: calls.append((value, run_id)) or {"status": "ok"},
+    )
+
+    audit.reconcile_latest_completed_trigger_audit(db)
+
+    assert calls == [(audit_date, run.id)]
+
+
+def test_audit_uses_one_tracker_snapshot_for_candidates_and_execution_evidence(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 7, 21)
+    item = _item(audit_date, code="000021")
+    state = {
+        "watchlist": [item], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": item["id"], "code": item["code"],
+            "created_at": "2026-07-21T10:01:00",
+        }],
+    }
+    loads = []
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: loads.append(True) or state)
+    _sample(db, audit_date, code=item["code"])
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert loads == [True]
+    assert result["counts"]["triggered_and_executed"] == 1
+
+
+def test_startup_audit_reconciliation_schedules_daemon_and_closes_its_session(
+    app_module, monkeypatch,
+):
+    from app import main
+    from app.services import trigger_execution_audit as audit
+
+    release = threading.Event()
+    closed = threading.Event()
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            closed.set()
+
+    monkeypatch.setattr(main, "SessionLocal", lambda: FakeSession())
+    monkeypatch.setattr(
+        audit,
+        "reconcile_latest_completed_trigger_audit",
+        lambda session: calls.append(session) or release.wait(timeout=2),
+    )
+    monkeypatch.setattr(main, "_trigger_audit_reconcile_thread", None)
+
+    started = time.monotonic()
+    assert main.start_trigger_execution_audit_reconciliation() is True
+    assert main.start_trigger_execution_audit_reconciliation() is False
+    assert time.monotonic() - started < 0.2
+    assert not closed.wait(timeout=0.05)
+
+    release.set()
+    assert closed.wait(timeout=1)
+    assert len(calls) == 1
 
 
 def test_as_of_factor_never_reads_future_row(app_module, db):
@@ -157,7 +370,7 @@ def test_audit_reports_triggered_but_not_executed(app_module, db, monkeypatch):
     from app.services import trigger_execution_audit as audit
 
     audit_date = date(2026, 7, 20)
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [_item(audit_date)])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [_item(audit_date)])
     _sample(db, audit_date)
 
     result = audit.audit_tracker_trigger_execution(db, audit_date)
@@ -173,12 +386,12 @@ def test_audit_does_not_flag_existing_tracker_position(app_module, db, monkeypat
 
     audit_date = date(2026, 7, 21)
     item = _item(audit_date, code="000011")
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [item])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
     _sample(db, audit_date, code=item["code"])
     db.add(Position(
         id="pos_audit", code=item["code"], name="审计测试股", entry_date=audit_date,
         entry_price=10.6, source_watchlist_item_id=item["id"], status="open",
-        created_at=datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=9, minutes=59),
+        created_at=datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=10, minutes=1),
     ))
     db.commit()
 
@@ -189,13 +402,96 @@ def test_audit_does_not_flag_existing_tracker_position(app_module, db, monkeypat
     assert result["counts"]["triggered_but_not_executed"] == 0
 
 
+@pytest.mark.parametrize(
+    ("label", "event_time", "expected_success"),
+    [
+        ("after", timedelta(hours=10, minutes=1), True),
+        ("same_time", timedelta(hours=10), True),
+        ("before", timedelta(hours=9, minutes=59), False),
+        ("future_day", timedelta(days=1, hours=10), False),
+    ],
+)
+def test_buy_scope_requires_exact_post_trigger_watchlist_outbox_evidence(
+    app_module, db, monkeypatch, label, event_time, expected_success,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 7, 21)
+    item = _item(audit_date, code=f"0001{len(label)}")
+    state = {
+        "open": [], "closed": [], "watchlist": [], "watchlist_archive": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": item["id"], "code": item["code"],
+            "created_at": (datetime.combine(audit_date, datetime.min.time()) + event_time).isoformat(),
+        }],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=item["code"])
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["triggered_and_executed"] == int(expected_success)
+    assert result["counts"]["triggered_but_not_executed"] == int(not expected_success)
+
+
+def test_buy_scope_does_not_use_same_day_add_outbox_for_another_watchlist_item(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 7, 21)
+    item = _item(audit_date, code="000019")
+    state = {
+        "open": [], "closed": [], "watchlist": [], "watchlist_archive": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": "watch_000019_same_day_add", "code": item["code"],
+            "created_at": "2026-07-21T10:01:00",
+        }],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=item["code"])
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["triggered_but_not_executed"] == 1
+
+
+def test_buy_scope_keeps_legacy_prior_day_date_only_execution_evidence(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 7, 21)
+    item = _item(audit_date, code="000020")
+    item["added_date"] = str(audit_date - timedelta(days=1))
+    state = {
+        "watchlist": [], "watchlist_archive": [], "pending_sells": [],
+        "pending_sells_archive": [], "execution_outbox": [], "closed": [],
+        "open": [{
+            "source_watchlist_item_id": item["id"], "code": item["code"],
+            "entry_date": str(audit_date - timedelta(days=1)),
+        }],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=item["code"])
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["triggered_and_executed"] == 1
+
+
 def test_audit_does_not_treat_future_execution_as_same_day_completion(app_module, db, monkeypatch):
     from app.models.position import Position
     from app.services import trigger_execution_audit as audit
 
     audit_date = date(2026, 7, 21)
     item = _item(audit_date, code="000012")
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [item])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: {"open": [], "closed": []})
     _sample(db, audit_date, code=item["code"])
     db.add(Position(
@@ -216,7 +512,7 @@ def test_audit_marks_same_day_candidate_without_lifecycle_time_as_insufficient(a
     audit_date = date(2026, 7, 22)
     item = _item(audit_date, code="000013")
     item.pop("added_at")
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [item])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
     _sample(db, audit_date, code=item["code"])
 
     result = audit.audit_tracker_trigger_execution(db, audit_date)
@@ -234,7 +530,7 @@ def test_audit_excludes_samples_after_same_day_archive(app_module, db, monkeypat
     item["added_date"] = str(audit_date - timedelta(days=1))
     item["archived_date"] = str(audit_date)
     item["archived_at"] = datetime.combine(audit_date, datetime.min.time()) + timedelta(hours=9, minutes=45)
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [item])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
     _sample(db, audit_date, code=item["code"])
 
     result = audit.audit_tracker_trigger_execution(db, audit_date)
@@ -248,7 +544,10 @@ def test_audit_marks_missing_samples_as_insufficient_not_missed_execution(app_mo
     from app.services import trigger_execution_audit as audit
 
     audit_date = date(2026, 7, 22)
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [_item(audit_date, code="000015")])
+    monkeypatch.setattr(
+        audit, "_tracker_items",
+        lambda _date, _state=None: [_item(audit_date, code="000015")],
+    )
 
     result = audit.audit_tracker_trigger_execution(db, audit_date)
 
@@ -272,7 +571,7 @@ def test_early_expected_minute_warmup_does_not_make_whole_day_insufficient(
         "confirm_condition": "连续15分钟站稳10.50",
         "max_chase_pct": 5.0,
     }
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [item])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
     db.add(StockSnapshot(
         date=audit_date - timedelta(days=1), code="000001", name="审计测试股",
         price=10.0, volume=1000,
@@ -299,7 +598,7 @@ def test_sell_scope_reports_missed_execution_without_mixing_buy_counts(
 
     audit_date = date(2026, 7, 31)
     item = _sell_item(audit_date)
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
         "pending_sells": [item], "pending_sells_archive": [], "execution_outbox": [],
         "open": [], "closed": [],
@@ -333,7 +632,7 @@ def test_sell_scope_accepts_only_matching_post_trigger_execution(
         }],
         "open": [], "closed": [],
     }
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
     _sample(db, audit_date, code=item["code"], price=10.6)
 
@@ -368,7 +667,7 @@ def test_sell_scope_rejects_mismatched_or_future_execution(
         }],
         "open": [], "closed": [],
     }
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
     _sample(db, audit_date, code=item["code"], price=10.6)
 
@@ -385,7 +684,7 @@ def test_sell_scope_date_only_execution_is_insufficient_not_success(
     audit_date = date(2026, 8, 3)
     item = _sell_item(audit_date, code="000084")
     item.update({"status": "executed", "executed_date": str(audit_date)})
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
         "pending_sells": [], "pending_sells_archive": [item],
         "execution_outbox": [], "open": [], "closed": [],
@@ -409,7 +708,7 @@ def test_sell_scope_marks_reduce_without_target_as_invalid_rule(
     audit_date = date(2026, 8, 3)
     item = _sell_item(audit_date, code="000088")
     item["reduce_to"] = ""
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
         "pending_sells": [item], "pending_sells_archive": [],
         "execution_outbox": [], "open": [], "closed": [],
@@ -437,7 +736,7 @@ def test_sell_scope_replays_auto_stop_confirmation(app_module, db, monkeypatch):
     })
     monkeypatch.setenv("STOP_LOSS_CONFIRM_TICKS", "2")
     monkeypatch.setenv("STOP_LOSS_VOLUME_RATIO", "99")
-    monkeypatch.setattr(audit, "_tracker_items", lambda _: [])
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
     monkeypatch.setattr(audit.position_repo, "load_full", lambda: {
         "pending_sells": [item], "pending_sells_archive": [],
         "execution_outbox": [], "open": [], "closed": [],

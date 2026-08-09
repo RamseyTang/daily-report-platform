@@ -142,11 +142,13 @@
 
         <!-- 高价值新闻 -->
         <div class="stat-card">
-          <h3 style="margin:0 0 12px;font-size:16px">高价值资讯 TOP10</h3>
+          <h3 style="margin:0 0 12px;font-size:16px">
+            高价值资讯 TOP10（评分 ≥ {{ scoringThresholds.high_value_threshold ?? '-' }}）
+          </h3>
           <el-table :data="dashboard.top_news" size="small" stripe>
             <el-table-column label="评分" width="70">
               <template #default="{ row }">
-                <span :class="row.score >= 8 ? 'score-high' : 'score-mid'">{{ row.score }}</span>
+                <span :class="row.score >= scoringThresholds.high_value_threshold ? 'score-high' : 'score-mid'">{{ row.score }}</span>
               </template>
             </el-table-column>
             <el-table-column prop="title" label="标题" show-overflow-tooltip />
@@ -238,6 +240,7 @@ const dashboard = ref<any>({
   summary: [],
 })
 const latestRetrospect = ref<any>(null)
+const scoringThresholds = computed(() => dashboard.value.scoring_thresholds || {})
 
 onMounted(async () => {
   try {

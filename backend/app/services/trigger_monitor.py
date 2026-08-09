@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -15,6 +16,7 @@ import threading
 import time
 import json
 import fcntl
+import uuid
 from datetime import date, datetime, time as dt_time, timedelta
 from math import floor, isfinite
 from typing import Any, Dict, Iterable, Optional
@@ -27,6 +29,7 @@ from app.database import SessionLocal
 from app.models.live_trading import (
     LiveAccount,
     LiveHolding,
+    LiveNotificationOutbox,
     LiveQuoteSample,
     LiveTrade,
     LiveTriggerCandidate,
@@ -37,6 +40,7 @@ from app.models.factor import StockFactor
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
+from app.services.live_trade_rules import infer_trade_bucket, strategy_buy_limit_error
 from app.utils.legacy_bridge import init_legacy_path
 from app.utils.time_utils import local_now, local_now_iso, local_today
 from app.utils.trading_dates import (
@@ -2593,6 +2597,7 @@ def _reconcile_tracker_execution_outbox(db: Session, tracker) -> int:
         else:
             logger.warning("[trigger-monitor] 未识别 tracker outbox 事件: %s", event.get("id"))
             continue
+        _queue_tracker_execution_notification(db, event)
         event_ids.append(str(event.get("id") or ""))
 
     if not event_ids:
@@ -2955,6 +2960,19 @@ def _execute_live_buy(
         LiveHolding.account_id == acc.id,
         LiveHolding.code == candidate.code,
     ).first()
+    held_before = int(holding.quantity if holding else 0)
+    limit_error = strategy_buy_limit_error(acc, candidate.code, held_before, quantity)
+    if limit_error:
+        candidate.status = "blocked"
+        candidate.archive_reason = limit_error
+        candidate.lifecycle_status = "blocked"
+        candidate.lifecycle_reason = limit_error
+        candidate.last_price = price
+        candidate.last_checked_at = local_now()
+        return None
+    strategy_bucket, t_matched_quantity = infer_trade_bucket(
+        acc, candidate.code, held_before, "buy", quantity,
+    )
     if holding:
         new_qty = holding.quantity + quantity
         holding.avg_cost = (holding.avg_cost * holding.quantity + amount) / new_qty
@@ -2988,6 +3006,9 @@ def _execute_live_buy(
         realized_pnl=None,
         reason=f"{candidate.reason or '待触发候选自动买入'}；{reason}",
         source="trigger_monitor",
+        strategy_bucket=strategy_bucket,
+        t_matched_quantity=t_matched_quantity,
+        t_cycle_id=(f"{candidate.code}-{local_today()}" if t_matched_quantity > 0 else None),
     )
     db.add(trade)
     db.flush()
@@ -3109,17 +3130,235 @@ def _signal_lines(
 
 def _notify_trigger(db: Session, title: str, lines: list[str], *, stock_names: list[str] | None = None) -> None:
     try:
-        init_legacy_path()
-        from app.services.config_service import get_notification_config_dict
-        from app.utils.legacy_bridge import patch_legacy_config
-        from notifier.dingtalk import DingTalkNotifier
-
-        patch_legacy_config(notification_config=get_notification_config_dict(db))
-        notifier = DingTalkNotifier()
+        notifier = _build_trigger_notifier(db)
         if notifier.has_targets:
-            notifier._send_markdown(_notify_title(title, stock_names), "\n".join(lines))
+            delivered = notifier._send_markdown(_notify_title(title, stock_names), "\n".join(lines))
+            if delivered <= 0:
+                logger.warning("[trigger-monitor] 钉钉提醒全部发送失败: %s", title)
     except Exception as e:
         logger.warning("[trigger-monitor] 钉钉提醒失败: %s", e)
+
+
+def _build_trigger_notifier(db: Session):
+    init_legacy_path()
+    from app.services.config_service import get_notification_config_dict
+    from app.utils.legacy_bridge import patch_legacy_config
+    from notifier.dingtalk import DingTalkNotifier
+
+    patch_legacy_config(notification_config=get_notification_config_dict(db))
+    return DingTalkNotifier()
+
+
+def _configured_notification_targets(db: Session) -> list[dict]:
+    """Resolve configured targets without constructing a notifier or doing network work."""
+    init_legacy_path()
+    from app.services.config_service import get_notification_config_dict
+    from notifier.dingtalk import DingTalkNotifier
+
+    config = get_notification_config_dict(db)
+    return DingTalkNotifier._build_targets(
+        config.get("dingtalk_webhook", ""),
+        config.get("dingtalk_secret", ""),
+    )
+
+
+def _target_key(webhook: str) -> str:
+    return hashlib.sha256(str(webhook or "").encode("utf-8")).hexdigest()
+
+
+_NOTIFICATION_CONFIG_TARGET_KEY = _target_key("notification-config-resolution")
+
+
+def _notification_event_key(execution_event_id: str) -> str:
+    return hashlib.sha256(f"tracker:{execution_event_id}".encode("utf-8")).hexdigest()
+
+
+def _queue_trigger_notification(
+    db: Session,
+    targets: list[dict],
+    title: str,
+    lines: list[str],
+    *,
+    stock_names: list[str] | None = None,
+    event_key: str | None = None,
+) -> list[int]:
+    if not targets:
+        return []
+    event_key = str(event_key or uuid.uuid4().hex)[:64]
+    resolved_title = _notify_title(title, stock_names)
+    content = "\n".join([*lines, "", f"> 通知事件ID: `{event_key}`"])
+    rows = []
+    existing_targets = {
+        value for (value,) in db.query(LiveNotificationOutbox.target_key).filter(
+            LiveNotificationOutbox.event_key == event_key,
+        ).all()
+    }
+    seen_targets: set[str] = set()
+    for idx, target in enumerate(targets, 1):
+        target_key = _target_key(target.get("webhook", ""))
+        if target_key in seen_targets or target_key in existing_targets:
+            continue
+        seen_targets.add(target_key)
+        row = LiveNotificationOutbox(
+            event_key=event_key,
+            target_key=target_key,
+            target_index=idx,
+            title=resolved_title,
+            content=content,
+            status="pending",
+            attempts=0,
+        )
+        db.add(row)
+        rows.append(row)
+    db.flush()
+    return [row.id for row in rows]
+
+
+def _queue_notification_config_failure(
+    db: Session,
+    *,
+    event_key: str,
+    title: str,
+    lines: list[str],
+    error: Exception,
+) -> list[int]:
+    existing = db.query(LiveNotificationOutbox).filter(
+        LiveNotificationOutbox.event_key == event_key,
+        LiveNotificationOutbox.target_key == _NOTIFICATION_CONFIG_TARGET_KEY,
+    ).first()
+    if existing:
+        return [existing.id]
+    row = LiveNotificationOutbox(
+        event_key=event_key,
+        target_key=_NOTIFICATION_CONFIG_TARGET_KEY,
+        target_index=0,
+        title=title,
+        content="\n".join([*lines, "", f"> 通知事件ID: `{event_key}`"]),
+        status="failed",
+        attempts=0,
+        last_error=f"通知配置解析失败: {type(error).__name__}: {error}"[:1000],
+    )
+    db.add(row)
+    db.flush()
+    return [row.id]
+
+
+def _tracker_execution_notification(event: dict) -> dict:
+    payload = event.get("notification_payload")
+    if isinstance(payload, dict) and payload.get("code"):
+        return dict(payload)
+    result = event.get("result") if isinstance(event.get("result"), dict) else {}
+    details = result.get("item") if isinstance(result.get("item"), dict) else result
+    action = "买入" if event.get("kind") == "watchlist" else (
+        "减仓" if result.get("type") == "reduce" else "卖出"
+    )
+    return {
+        "scope": "追踪",
+        "action": action,
+        "name": details.get("name") or event.get("code"),
+        "code": event.get("code"),
+        "signal_price": event.get("price"),
+        "target_price": details.get("exit_price") or details.get("target_price"),
+        "reference_price": details.get("ref_price") or details.get("exit_price"),
+        "urgency": details.get("urgency") or ("high" if event.get("kind") == "pending_sell" else "medium"),
+        "reason": details.get("lifecycle_reason") or details.get("exit_reason") or details.get("reason") or "盘中条件满足",
+    }
+
+
+def _queue_tracker_execution_notification(db: Session, event: dict) -> list[int]:
+    payload = _tracker_execution_notification(event)
+    event_key = _notification_event_key(str(event.get("id") or ""))
+    title = _signal_title(**{
+        key: payload[key]
+        for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
+    })
+    lines = _signal_lines(**payload)
+    try:
+        targets = _configured_notification_targets(db)
+    except Exception as exc:
+        logger.warning("[trigger-monitor] 读取通知目标失败，已写入可诊断 outbox: %s", exc)
+        return _queue_notification_config_failure(
+            db, event_key=event_key, title=title, lines=lines, error=exc,
+        )
+    return _queue_trigger_notification(db, targets, title, lines, event_key=event_key)
+
+
+def _deliver_trigger_notification_outbox(db: Session, row_ids: list[int] | None = None) -> dict:
+    query = db.query(LiveNotificationOutbox).filter(
+        LiveNotificationOutbox.status.in_(("pending", "failed")),
+        LiveNotificationOutbox.attempts < 5,
+    )
+    if row_ids:
+        query = query.filter(LiveNotificationOutbox.id.in_(row_ids))
+    rows = query.order_by(LiveNotificationOutbox.id).limit(100).all()
+    if not rows:
+        return {"attempted": 0, "sent": 0, "failed": 0}
+    notifier = _build_trigger_notifier(db)
+    targets = {
+        _target_key(target.get("webhook", "")): (idx, target)
+        for idx, target in enumerate(notifier.targets, 1)
+    }
+    sent = failed = 0
+    for row in rows:
+        if row.target_key == _NOTIFICATION_CONFIG_TARGET_KEY:
+            row.attempts = int(row.attempts or 0) + 1
+            if not notifier.targets:
+                row.last_error = "通知配置仍未解析出 webhook，继续等待配置恢复"
+                failed += 1
+                db.commit()
+                continue
+            target_rows = [
+                {
+                    "webhook": target.get("webhook", ""),
+                    "secret": target.get("secret", ""),
+                }
+                for target in notifier.targets
+            ]
+            _queue_trigger_notification(
+                db,
+                target_rows,
+                row.title,
+                row.content.rsplit("\n\n> 通知事件ID:", 1)[0].splitlines(),
+                event_key=row.event_key,
+            )
+            row.status = "sent"
+            row.sent_at = local_now()
+            row.last_error = "通知配置已恢复，已生成逐 webhook 待发送记录"
+            db.commit()
+            sent += 1
+            continue
+        target_info = targets.get(row.target_key)
+        row.attempts = int(row.attempts or 0) + 1
+        if not target_info:
+            row.status = "failed"
+            row.last_error = "配置中已找不到原 webhook，保留待人工处理"
+            failed += 1
+            db.commit()
+            continue
+        idx, target = target_info
+        try:
+            ok = notifier._do_send(
+                title=row.title,
+                content=row.content,
+                webhook=target["webhook"],
+                secret=target["secret"],
+                target_idx=idx,
+            )
+        except Exception as exc:
+            ok = False
+            row.last_error = f"{type(exc).__name__}: {exc}"[:1000]
+        if not ok:
+            row.status = "failed"
+            row.last_error = row.last_error or "webhook 返回失败或请求异常"
+            failed += 1
+        else:
+            row.status = "sent"
+            row.sent_at = local_now()
+            row.last_error = None
+            sent += 1
+        # Per-target commit narrows the unavoidable at-least-once crash window.
+        db.commit()
+    return {"attempted": len(rows), "sent": sent, "failed": failed}
 
 
 def run_trigger_monitor_once(
@@ -3160,12 +3399,24 @@ def run_trigger_monitor_once(
                 "live_triggered": 0,
             }
         with live_account_write_lock():
-            return _run_trigger_monitor_once_unlocked(
+            result = _run_trigger_monitor_once_unlocked(
                 db,
                 require_trading_day=require_trading_day,
                 require_trading_hours=require_trading_hours,
                 quotes=quotes,
             )
+        outbox_ids = result.pop("_notification_outbox_ids", [])
+        try:
+            result["notification_delivery"] = _deliver_trigger_notification_outbox(
+                db, outbox_ids or None,
+            )
+        except Exception as e:
+            db.rollback()
+            logger.warning("[trigger-monitor] outbox 投递失败，等待下轮重试: %s", e)
+            result["notification_delivery"] = {
+                "attempted": 0, "sent": 0, "failed": 0, "error": str(e),
+            }
+        return result
     finally:
         if lock_handle is not None:
             try:
@@ -3448,6 +3699,7 @@ def _run_trigger_monitor_once_unlocked(
                     "reference_price": item.get("ref_price"),
                     "urgency": item.get("urgency") or "medium",
                     "reason": decision["reason"],
+                    "_execution_event_id": result.get("_execution_event_id"),
                 })
 
     for item in pending_sells:
@@ -3517,6 +3769,7 @@ def _run_trigger_monitor_once_unlocked(
             "position_target_price": linked_position.get("target_price"),
             "urgency": item.get("urgency") or ("high" if _is_auto_stop_loss_item(item) else "medium"),
             "reason": decision["reason"],
+            "_execution_event_id": result.get("_execution_event_id"),
         })
 
     tracker_item_by_id = {str(w.get("id") or ""): w for w in tracker_items}
@@ -3627,27 +3880,43 @@ def _run_trigger_monitor_once_unlocked(
         _cleanup_quote_samples(db)
     except Exception as e:
         logger.debug("[trigger-monitor] 清理旧行情采样失败（忽略）: %s", e)
+    notification_outbox_ids: list[int] = []
+    all_notification_events = [*warning_events, *notify_events]
+    if all_notification_events:
+        target_error: Exception | None = None
+        try:
+            targets = _configured_notification_targets(db)
+        except Exception as exc:
+            targets = []
+            target_error = exc
+            logger.warning("[trigger-monitor] 读取通知目标失败，已写入可诊断 outbox: %s", exc)
+        for event in all_notification_events:
+            title = _signal_title(**{
+                key: event[key]
+                for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
+            })
+            lines = _signal_lines(**{
+                key: event.get(key)
+                for key in (
+                    "scope", "action", "name", "code", "signal_price", "target_price",
+                    "urgency", "reason", "reference_price", "position_target_price", "quantity",
+                )
+            })
+            event_key = (
+                _notification_event_key(str(event.get("_execution_event_id")))
+                if event.get("_execution_event_id") else uuid.uuid4().hex
+            )
+            if target_error is not None:
+                notification_outbox_ids.extend(_queue_notification_config_failure(
+                    db, event_key=event_key, title=title, lines=lines, error=target_error,
+                ))
+            else:
+                notification_outbox_ids.extend(_queue_trigger_notification(
+                    db, targets, title, lines, event_key=event_key,
+                ))
     db.commit()
     if execution_event_ids:
         tracker.mark_execution_events_synced(execution_event_ids)
-    for event in warning_events:
-        _notify_trigger(
-            db,
-            _signal_title(**{
-                key: event[key]
-                for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
-            }),
-            _signal_lines(**event),
-        )
-    for event in notify_events:
-        _notify_trigger(
-            db,
-            _signal_title(**{
-                key: event[key]
-                for key in ("scope", "action", "name", "code", "signal_price", "target_price", "urgency")
-            }),
-            _signal_lines(**event),
-        )
 
     return {
         "skipped": False,
@@ -3665,6 +3934,7 @@ def _run_trigger_monitor_once_unlocked(
         "stale_quote_reasons": stale_quote_reasons,
         "quote_sources": quote_sources,
         "reconciled_execution_events": reconciled_events,
+        "_notification_outbox_ids": notification_outbox_ids,
         "codes": sorted(codes),
     }
 

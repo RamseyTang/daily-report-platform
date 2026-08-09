@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.config import tracker_position_strategy_version
 from app.utils.legacy_bridge import init_legacy_path, patch_legacy_config
 from app.utils.log_handler import set_current_run_id
+from app.utils.quote_quality import is_trusted_quote_time_quality
 from app.utils.time_utils import local_now, local_now_iso, local_today
 from app.utils.trading_dates import latest_trading_day_on_or_before, market_snapshot_date_for_run
 from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
@@ -71,6 +72,7 @@ from app.services.trigger_monitor import (
 from app.services.market_data import snapshot_price_info_map
 from app.services.data_health import classify_candidate_data_health
 from app.services.operational_health import record_operational_health
+from app.services.trigger_execution_audit import run_trigger_execution_audit
 
 logger = logging.getLogger(__name__)
 
@@ -121,10 +123,21 @@ def _set_run_market_snapshot_date(run: AnalysisRun, market_date: date | None) ->
     return True
 
 
+def _record_completed_trigger_execution_audit(
+    db: Session, run: AnalysisRun,
+) -> dict | None:
+    """Record the tracker audit only after this run has durably completed."""
+    if run.status != "completed" or run.completed_at is None:
+        return None
+    audit_date = run.market_snapshot_date or market_snapshot_date_for_run(run)
+    return run_trigger_execution_audit(db, audit_date, run_id=run.id)
+
+
 def _ensure_snapshot_persisted(db: Session, snapshot: dict, target_date: date | None) -> None:
     """Stage cache hits must still have a complete DB copy for Phase C/outcome review."""
     if not snapshot or not target_date:
         return
+    _assert_snapshot_authority(snapshot, target_date)
     codes = [str(code or "").strip() for code in snapshot.keys() if str(code or "").strip()]
     if not codes:
         return
@@ -147,6 +160,35 @@ def _ensure_snapshot_persisted(db: Session, snapshot: dict, target_date: date | 
         f"[B2/8] 缓存快照已补写到数据库：date={target_date} "
         f"missing_rows={len(missing_snapshot)} total_snapshot={len(snapshot)}"
     )
+
+
+def _assert_snapshot_authority(snapshot: dict, target_date: date) -> None:
+    """Reject a market-wide snapshot whose price time cannot support this run."""
+    if not snapshot:
+        raise RuntimeError(f"全市场快照为空，不能继续分析 target_date={target_date}")
+    if len(snapshot) < 1000:
+        return
+    trusted = 0
+    for data in snapshot.values():
+        if not isinstance(data, dict):
+            continue
+        try:
+            quote_at = datetime.fromisoformat(str(data.get("quote_at") or ""))
+        except (TypeError, ValueError):
+            continue
+        if quote_at.tzinfo is not None:
+            quote_at = quote_at.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+        quality = str(data.get("time_quality") or "unknown")
+        if not is_trusted_quote_time_quality(quality):
+            continue
+        if quote_at.date() == target_date and float(data.get("price") or 0) > 0:
+            trusted += 1
+    minimum = max(1000, int(len(snapshot) * 0.90))
+    if trusted < minimum:
+        raise RuntimeError(
+            f"全市场快照可信时间覆盖不足：trusted={trusted}/{len(snapshot)}，"
+            f"minimum={minimum} target_date={target_date}"
+        )
 
 
 def _ensure_indices_persisted(db: Session, market_data: dict, target_date: date | None) -> None:
@@ -900,6 +942,7 @@ def run_full_pipeline(
             logger.info("[B2/8] 采集全量A股行情快照...")
             snapshot = StockUniverse().get_market_snapshot(use_cache=True)
             logger.info(f"  行情快照: {len(snapshot)} 只")
+            _assert_snapshot_authority(snapshot, _market_data_date)
             _save_snapshots(db, snapshot, target_date=_market_data_date)
             stage_cache.set("market_data_date", str(_market_data_date))
             stage_cache.set("snapshot", snapshot)
@@ -1107,20 +1150,6 @@ def run_full_pipeline(
                     factor_map=factor_map,
                 )
 
-                # 关键修复：sell/reduce 的成交价必须用 snapshot 当日真实价，
-                # AI 给的 exit_price 只是"理想价"，按它走会和实盘脱节。
-                # 缺快照时用 AI 价兜底并打日志，避免静默错。
-                def _market_price(code: str, ai_price: float, label: str) -> float:
-                    snap_p = float((snapshot.get(code) or {}).get("price") or 0)
-                    if snap_p > 0:
-                        return snap_p
-                    if ai_price > 0:
-                        logger.warning(
-                            f"  [{label}] {code} 当日快照缺失，回退用 AI 参考价 {ai_price}（可能不准）"
-                        )
-                        return float(ai_price)
-                    return 0.0
-
                 # ── 卖出建议（高紧迫度）：统一进待卖区，由盘中分钟监控触发执行 ──
                 for sell in review_result.get("sell_recommendations", []):
                     if sell.get("urgency") != "high":
@@ -1131,7 +1160,9 @@ def run_full_pipeline(
                     )
                     if not pos_id:
                         continue
-                    actual_exit = _market_price(code, sell.get("exit_price", 0) or 0, "卖出")
+                    actual_exit = _snapshot_exit_price_or_block(sell, snapshot, code, "卖出")
+                    if actual_exit <= 0:
+                        continue
                     tracker.add_to_pending_sells(
                         position_id=pos_id,
                         code=code,
@@ -1177,7 +1208,9 @@ def run_full_pipeline(
                         continue
                     reduce_to = rec.get("reduce_to") or rec.get("target_size") or ""
                     reason = rec.get("reduce_reason") or rec.get("suggestion") or rec.get("action") or "AI建议减仓"
-                    actual_exit = _market_price(code, rec.get("exit_price", 0) or 0, "减仓")
+                    actual_exit = _snapshot_exit_price_or_block(rec, snapshot, code, "减仓")
+                    if actual_exit <= 0:
+                        continue
                     tracker.add_to_pending_sells(
                         position_id=pos_id,
                         code=code,
@@ -1559,6 +1592,8 @@ def run_full_pipeline(
         except Exception:
             pass
 
+        _record_completed_trigger_execution_audit(db, run)
+
         _pipeline_state.update(
             running=False, current_step="完成", progress=100,
             interrupted_run_id=None,
@@ -1683,17 +1718,8 @@ def apply_manual_pipeline_decision(
     open_positions = tracker.get_open_positions()
     review_input_positions = _clone_positions(open_positions)
 
-    def _market_price(code: str, fallback: float = 0.0) -> float:
-        try:
-            p = float((snapshot.get(code) or {}).get("price") or 0)
-        except (TypeError, ValueError):
-            p = 0.0
-        if p > 0:
-            return p
-        try:
-            return float(fallback or 0)
-        except (TypeError, ValueError):
-            return 0.0
+    def _market_price(code: str) -> float:
+        return _snap_price(snapshot, code)
 
     # 手动 review_result 仍按持仓口径落入待卖区，不让人工 JSON 绕过盘中触发规则。
     for sell in review_result.get("sell_recommendations", []) or []:
@@ -1703,7 +1729,9 @@ def apply_manual_pipeline_decision(
         pos_id = next((p.get("id") for p in open_positions if p.get("code") == code), None)
         if not pos_id:
             continue
-        actual_exit = _market_price(code, sell.get("exit_price", 0) or 0)
+        actual_exit = _snapshot_exit_price_or_block(sell, snapshot, code, "手动卖出")
+        if actual_exit <= 0:
+            continue
         tracker.add_to_pending_sells(
             position_id=pos_id,
             code=code,
@@ -1745,7 +1773,9 @@ def apply_manual_pipeline_decision(
             continue
         reduce_to = rec.get("reduce_to") or rec.get("target_size") or ""
         reason = rec.get("reduce_reason") or rec.get("suggestion") or rec.get("action") or "手动AI建议减仓"
-        actual_exit = _market_price(code, rec.get("exit_price", 0) or 0)
+        actual_exit = _snapshot_exit_price_or_block(rec, snapshot, code, "手动减仓")
+        if actual_exit <= 0:
+            continue
         tracker.add_to_pending_sells(
             position_id=pos_id,
             code=code,
@@ -1801,7 +1831,7 @@ def apply_manual_pipeline_decision(
         if not code:
             _mark_buy_candidate(rec, "skipped_no_code", reason="缺少股票代码")
             continue
-        snapshot_ref_price = _market_price(code, 0)
+        snapshot_ref_price = _market_price(code)
         if snapshot_ref_price <= 0:
             _mark_buy_candidate(
                 rec, "skipped_missing_snapshot",
@@ -2088,6 +2118,7 @@ def apply_manual_pipeline_decision(
     run.completed_at = local_now()
     run.error_msg = None
     db.commit()
+    _record_completed_trigger_execution_audit(db, run)
 
     if push_dingtalk:
         try:
@@ -2246,6 +2277,7 @@ def finalize_manual_pipeline_after_live_advice(
     _set_run_market_snapshot_date(run, market_data_date)
     run.error_msg = None
     db.commit()
+    _record_completed_trigger_execution_audit(db, run)
 
     if push_dingtalk:
         patch_legacy_config(notification_config=get_notification_config_dict(db))
@@ -2987,32 +3019,33 @@ def _backfill_prices_into_rec(rec_result: dict, snapshot: dict):
             rec.setdefault("entry_price", float(rec.get("entry_price") or 0))
 
 
+def _snapshot_exit_price_or_block(record: dict, snapshot: dict, code: str, label: str) -> float:
+    """Return only an authoritative snapshot price, otherwise preserve a block reason."""
+    price = _snap_price(snapshot, code)
+    if price > 0:
+        return price
+    record["exit_price"] = 0.0
+    record["execution_status"] = "blocked"
+    record["execution_block_reason"] = (
+        "当日行情快照缺少有效价格，未创建新的待卖动作；既有待卖监控保持不变"
+    )
+    record["snapshot_price_status"] = "missing"
+    logger.warning("  [%s] %s 当日快照缺少有效价格，已阻断新待卖动作", label, code)
+    return 0.0
+
+
 def _backfill_prices_into_review(review_result: dict, snapshot: dict, tracker):
     """对 review_result 三组（hold/reduce/sell）每条 dict 写入真实价。
 
     - sell_recommendations[*].exit_price → 当日 snapshot 真实价（卖出参考）
     - reduce_recommendations[*].exit_price → 同上（用于钉钉提示卖价）
     - hold_reviews[*].current_price → 当日 snapshot 价（前端兼容）
-    若 snapshot 缺，回退到持仓 current_price。
+    snapshot 缺失时明确阻断卖出/减仓，不回退 AI 或持仓价格。
     """
     if not isinstance(review_result, dict):
         return
-    # 持仓现价表：兜底用
-    holding_price = {}
-    try:
-        for p in tracker.get_open_positions():
-            try:
-                holding_price[p["code"]] = float(p.get("current_price") or 0)
-            except (TypeError, ValueError):
-                continue
-    except Exception:
-        pass
-
     def _resolve(code: str) -> float:
-        m = _snap_price(snapshot, code)
-        if m > 0:
-            return m
-        return holding_price.get(code, 0.0)
+        return _snap_price(snapshot, code)
 
     for sell in review_result.get("sell_recommendations", []) or []:
         if isinstance(sell, dict):
@@ -3020,7 +3053,7 @@ def _backfill_prices_into_review(review_result: dict, snapshot: dict, tracker):
             if p > 0:
                 sell["exit_price"] = p
             else:
-                sell.setdefault("exit_price", float(sell.get("exit_price") or 0))
+                _snapshot_exit_price_or_block(sell, snapshot, sell.get("code", ""), "卖出")
 
     for red in review_result.get("reduce_recommendations", []) or []:
         if isinstance(red, dict):
@@ -3028,7 +3061,7 @@ def _backfill_prices_into_review(review_result: dict, snapshot: dict, tracker):
             if p > 0:
                 red["exit_price"] = p
             else:
-                red.setdefault("exit_price", float(red.get("exit_price") or 0))
+                _snapshot_exit_price_or_block(red, snapshot, red.get("code", ""), "减仓")
 
     for hold in review_result.get("hold_reviews", []) or []:
         if isinstance(hold, dict):

@@ -6,6 +6,8 @@ import json
 import logging
 from datetime import date, datetime
 
+from sqlalchemy import and_, or_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -22,6 +24,7 @@ from app.utils.trading_dates import (
     next_trading_day_safe,
 )
 from app.utils.time_utils import local_today
+from app.utils.quote_quality import is_trusted_quote_time_quality
 
 logger = logging.getLogger(__name__)
 
@@ -112,17 +115,19 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
             continue
         quote_at = _quote_datetime(data.get("quote_at"))
         captured_at = _quote_datetime(data.get("captured_at"))
+        time_quality = str(data.get("time_quality") or "unknown")
         # A snapshot without an upstream market timestamp cannot establish that
         # this price belongs to the requested trading day.  Do not synthesize a
         # close timestamp here: downstream execution and outcome logic treats
         # persisted snapshots as the single trusted price source.
-        if quote_at is None:
+        if quote_at is None or not is_trusted_quote_time_quality(time_quality):
             logger.warning(
-                "[snapshot] reject quote without usable market timestamp: "
-                "code=%s target_date=%s source=%s",
+                "[snapshot] reject quote without trusted market timestamp: "
+                "code=%s target_date=%s source=%s quality=%s",
                 code,
                 today,
                 data.get("quote_source") or data.get("source") or "unknown",
+                time_quality,
             )
             continue
         # Do not relabel an upstream stale quote as this run's close.  Keeping it
@@ -147,35 +152,63 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
             "market_phase": str(data.get("market_phase") or default_meta["market_phase"]),
             "is_final": bool(data.get("is_final")) if has_final else default_meta["is_final"],
         }
-        batch.append(StockSnapshot(
-            date=today, code=code, name=data.get("name", ""),
-            price=data.get("price", 0), change_pct=data.get("change_pct", 0),
-            volume=data.get("volume", 0), turnover=data.get("turnover", 0),
-            mkt_cap=data.get("mkt_cap", 0), pe=data.get("pe", 0),
-            pb=data.get("pb", 0), high_52w=data.get("high_52w", 0),
-            low_52w=data.get("low_52w", 0),
-            **item_meta,
-        ))
-    for item in batch:
-        existing = db.query(StockSnapshot).filter_by(date=today, code=item.code).first()
-        if existing:
-            existing.name = item.name
-            existing.price = item.price
-            existing.change_pct = item.change_pct
-            existing.volume = item.volume
-            existing.turnover = item.turnover
-            existing.mkt_cap = item.mkt_cap
-            existing.pe = item.pe
-            existing.pb = item.pb
-            existing.high_52w = item.high_52w
-            existing.low_52w = item.low_52w
-            existing.quote_at = item.quote_at
-            existing.captured_at = item.captured_at
-            existing.source = item.source
-            existing.market_phase = item.market_phase
-            existing.is_final = item.is_final
-        else:
-            db.add(item)
+        batch.append({
+            "date": today, "code": code, "name": data.get("name", ""),
+            "price": data.get("price", 0), "change_pct": data.get("change_pct", 0),
+            "volume": data.get("volume", 0), "turnover": data.get("turnover", 0),
+            "mkt_cap": data.get("mkt_cap", 0), "pe": data.get("pe", 0),
+            "pb": data.get("pb", 0), "high_52w": data.get("high_52w", 0),
+            "low_52w": data.get("low_52w", 0), **item_meta,
+        })
+
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite defaults to 999 bind variables.  Stay below that limit while
+        # preserving one transaction and one final commit for the whole batch.
+        column_count = len(batch[0]) if batch else 1
+        chunk_size = max(1, 900 // column_count)
+        mutable_columns = tuple(
+            key for key in batch[0]
+            if key not in {"date", "code", "created_at", "id"}
+        ) if batch else ()
+        for offset in range(0, len(batch), chunk_size):
+            statement = sqlite_insert(StockSnapshot).values(batch[offset:offset + chunk_size])
+            statement = statement.on_conflict_do_update(
+                index_elements=("date", "code"),
+                set_={key: getattr(statement.excluded, key) for key in mutable_columns},
+                # A final close must never be downgraded by an intraday quote.
+                # ``REPLACE`` is intentionally avoided because it changes id and created_at.
+                where=and_(
+                    or_(
+                        StockSnapshot.quote_at.is_(None),
+                        statement.excluded.quote_at >= StockSnapshot.quote_at,
+                    ),
+                    or_(
+                        StockSnapshot.is_final.is_(False),
+                        statement.excluded.is_final.is_(True),
+                    ),
+                ),
+            )
+            db.execute(statement)
+    else:
+        # Non-SQLite engines retain a single read, with the same freshness and
+        # finality guard as the SQLite conditional upsert.
+        with db.no_autoflush:
+            existing_by_code = {
+                row.code: row
+                for row in db.query(StockSnapshot).filter(StockSnapshot.date == today).all()
+            }
+        for item in batch:
+            existing = existing_by_code.get(item["code"])
+            if existing is None:
+                db.add(StockSnapshot(**item))
+                continue
+            if (
+                (existing.quote_at is None or item["quote_at"] >= existing.quote_at)
+                and (not existing.is_final or item["is_final"])
+            ):
+                for key, value in item.items():
+                    if key not in {"date", "code", "created_at", "id"}:
+                        setattr(existing, key, value)
     db.commit()
 
 

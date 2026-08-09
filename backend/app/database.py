@@ -15,7 +15,7 @@
 """
 
 from sqlalchemy import create_engine, event, text, inspect
-from sqlalchemy.orm import sessionmaker, DeclarativeBase
+from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session, with_loader_criteria
 
 from app.config import settings
 
@@ -34,6 +34,8 @@ if _IS_SQLITE:
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA busy_timeout = 5000")
+            cursor.execute("PRAGMA wal_autocheckpoint = 1000")
+            cursor.execute("PRAGMA journal_size_limit = 268435456")
         finally:
             cursor.close()
 
@@ -45,7 +47,27 @@ def _ensure_sqlite_wal():
     with engine.connect() as conn:
         conn.exec_driver_sql("PRAGMA journal_mode=WAL")
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+class AppSession(Session):
+    pass
+
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=AppSession)
+
+
+@event.listens_for(AppSession, "do_orm_execute")
+def _only_active_kline_dataset(execute_state):
+    """Keep all ORM consumers on one explicitly activated K-line dataset."""
+    if not execute_state.is_select or execute_state.execution_options.get("include_inactive_klines"):
+        return
+    from app.models.kline import StockKline
+
+    execute_state.statement = execute_state.statement.options(
+        with_loader_criteria(
+            StockKline,
+            lambda model: model.is_active.is_(True),
+            include_aliases=True,
+        )
+    )
 
 
 class Base(DeclarativeBase):
@@ -64,7 +86,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 37   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 42   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -1410,6 +1432,121 @@ def _migrate_runtime_columns():
         _ensure_column("live_accounts", "strategy_code", "TEXT")
         _set_schema_version(37)
         log.info("[schema] 升级到 v37（实盘底仓/T仓边界绑定单一股票）")
+
+    if v < 38:
+        # 新表由 init_db() 前面的 Base.metadata.create_all 幂等创建。
+        _set_schema_version(38)
+        log.info("[schema] 升级到 v38（分钟触发通知持久化 outbox）")
+
+    if v < 39:
+        _ensure_column("stock_klines", "adjustment_basis", "TEXT NOT NULL DEFAULT 'legacy_unknown'")
+        _ensure_column("stock_klines", "source_dataset_version", "TEXT NOT NULL DEFAULT 'legacy_v1'")
+        _ensure_column("stock_klines", "is_active", "BOOLEAN NOT NULL DEFAULT 0")
+        if inspect(engine).has_table("stock_klines"):
+            unique_sets = {
+                tuple(constraint.get("column_names") or [])
+                for constraint in inspect(engine).get_unique_constraints("stock_klines")
+            }
+            desired = ("date", "code", "adjustment_basis", "source_dataset_version")
+            if _IS_SQLITE and desired not in unique_sets:
+                # SQLite cannot drop its auto-created two-column UNIQUE constraint.
+                with engine.begin() as conn:
+                    conn.execute(text("DROP TABLE IF EXISTS stock_klines_v39"))
+                    conn.execute(text("""
+                        CREATE TABLE stock_klines_v39 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            code VARCHAR(10) NOT NULL,
+                            name VARCHAR(50),
+                            date DATE NOT NULL,
+                            year INTEGER NOT NULL,
+                            open FLOAT,
+                            high FLOAT,
+                            low FLOAT,
+                            close FLOAT,
+                            volume BIGINT,
+                            change_pct FLOAT,
+                            source VARCHAR(50),
+                            adjustment_basis VARCHAR(20) NOT NULL DEFAULT 'legacy_unknown',
+                            source_dataset_version VARCHAR(80) NOT NULL DEFAULT 'legacy_v1',
+                            is_active BOOLEAN NOT NULL DEFAULT 0,
+                            created_at DATETIME,
+                            updated_at DATETIME,
+                            CONSTRAINT uix_kline_date_code_dataset UNIQUE (
+                                date, code, adjustment_basis, source_dataset_version
+                            )
+                        )
+                    """))
+                    conn.execute(text("""
+                        INSERT INTO stock_klines_v39 (
+                            id, code, name, date, year, open, high, low, close, volume,
+                            change_pct, source, adjustment_basis, source_dataset_version,
+                            is_active, created_at, updated_at
+                        )
+                        SELECT id, code, name, date, year, open, high, low, close, volume,
+                               change_pct, source,
+                               COALESCE(adjustment_basis, 'legacy_unknown'),
+                               COALESCE(source_dataset_version, 'legacy_v1'),
+                               COALESCE(is_active, 0), created_at, updated_at
+                        FROM stock_klines
+                    """))
+                    conn.execute(text("DROP TABLE stock_klines"))
+                    conn.execute(text("ALTER TABLE stock_klines_v39 RENAME TO stock_klines"))
+                    for column in (
+                        "code", "date", "year", "adjustment_basis",
+                        "source_dataset_version", "is_active",
+                    ):
+                        conn.execute(text(
+                            f"CREATE INDEX IF NOT EXISTS ix_stock_klines_{column} "
+                            f"ON stock_klines ({column})"
+                        ))
+            elif not _IS_SQLITE and desired not in unique_sets:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        "ALTER TABLE stock_klines DROP CONSTRAINT IF EXISTS uix_kline_date_code"
+                    ))
+                    conn.execute(text(
+                        "ALTER TABLE stock_klines ADD CONSTRAINT uix_kline_date_code_dataset "
+                        "UNIQUE (date, code, adjustment_basis, source_dataset_version)"
+                    ))
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE stock_klines SET is_active = 0 "
+                    "WHERE adjustment_basis = 'legacy_unknown' OR adjustment_basis IS NULL"
+                ))
+        _set_schema_version(39)
+        log.info("[schema] 升级到 v39（日K复权口径与来源数据集版本）")
+
+    if v < 40:
+        _ensure_column("analysis_runs", "high_value_threshold", "FLOAT")
+        _ensure_column("analysis_runs", "mid_value_threshold", "FLOAT")
+        _set_schema_version(40)
+        log.info("[schema] 升级到 v40（分析运行评分阈值快照）")
+
+    if v < 41:
+        if inspect(engine).has_table("stock_klines"):
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_stock_klines_active_code_date "
+                    "ON stock_klines (is_active, code, date DESC)"
+                ))
+        _set_schema_version(41)
+        log.info("[schema] 升级到 v41（活动日K按股票和日期查询索引）")
+
+    if v < 42:
+        _ensure_column("stock_klines", "short_history_verified", "BOOLEAN NOT NULL DEFAULT 0")
+        _ensure_column("stock_klines", "verified_listing_date", "DATE")
+        _ensure_column("stock_klines", "verification_source", "TEXT")
+        if inspect(engine).has_table("stock_klines"):
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE stock_klines SET is_active = 0 "
+                    "WHERE is_active = 1 AND code IN ("
+                    "SELECT code FROM stock_klines WHERE is_active = 1 "
+                    "GROUP BY code HAVING COUNT(*) < 147 "
+                    "AND MAX(COALESCE(short_history_verified, 0)) = 0)"
+                ))
+        _set_schema_version(42)
+        log.info("[schema] 升级到 v42（短历史活动集上市凭证）")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

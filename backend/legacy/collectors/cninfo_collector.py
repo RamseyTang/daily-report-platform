@@ -7,6 +7,7 @@ cninfo_collector.py
 
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List
@@ -48,6 +49,11 @@ def _env_int(name: str, default: int) -> int:
 
 class CninfoCollector:
     BASE = "https://www.cninfo.com.cn"
+    STOCK_LIST_URL = BASE + "/new/data/szse_stock.json"
+    # ``szse_stock.json`` currently returns the all-market list.  Keep a
+    # conservative floor so a transient partial response does not silently
+    # shrink the universe.
+    ALL_MARKET_STOCK_MIN = 4000
 
     def __init__(self):
         self.session = no_proxy_session()
@@ -168,13 +174,30 @@ class CninfoCollector:
 
     # ──────────────────────────────────────────────────────────
     def get_all_stocks(self, exclude_st: bool = True) -> List[Dict[str, str]]:
-        stocks = []
-        for url, market in [
-            ("https://www.cninfo.com.cn/new/data/szse_stock.json", "深市"),
-            ("https://www.cninfo.com.cn/new/data/sse_stock.json",  "沪市"),
-            ("https://www.cninfo.com.cn/new/data/bse_stock.json",  "北交所"),
-        ]:
-            stocks += self._fetch_stock_json(url, market)
+        # CNInfo's historical ``szse_stock.json`` name is misleading: it now
+        # returns the all-market stock universe.  Treat that as the single
+        # source of truth when it has a plausible full-market size.  Calling
+        # the stale sse/bse endpoints on every run only creates warnings and
+        # used to overwrite all market labels with "深市".
+        stocks = self._fetch_stock_json(self.STOCK_LIST_URL, market=None)
+        if len(stocks) >= self.ALL_MARKET_STOCK_MIN:
+            logger.info("  [全市场股票] 单一巨潮源 %s 只", len(stocks))
+        else:
+            logger.warning(
+                "  [全市场股票] 主源仅 %s 只，低于完整阈值 %s，启用兼容回退",
+                len(stocks), self.ALL_MARKET_STOCK_MIN,
+            )
+            for url, market in [
+                ("https://www.cninfo.com.cn/new/data/sse_stock.json", "沪市"),
+                ("https://www.cninfo.com.cn/new/data/bse_stock.json", "北交所"),
+            ]:
+                stocks.extend(self._fetch_stock_json(url, market))
+
+        stocks = self._dedupe_stocks(stocks)
+        if not self.is_complete_stock_list(stocks, self.ALL_MARKET_STOCK_MIN):
+            counts = self._stock_market_counts(stocks)
+            logger.error("  [全市场股票] 最终列表不完整，拒绝作为股票池: %s", counts)
+            return []
 
         if exclude_st:
             before = len(stocks)
@@ -184,7 +207,100 @@ class CninfoCollector:
             logger.info(f"  [全量股票] {before} 只 → 去ST后 {len(stocks)} 只")
         return stocks
 
-    def _fetch_stock_json(self, url: str, market: str) -> List[Dict]:
+    @classmethod
+    def _stock_market_counts(cls, stocks: List[Dict]) -> Dict[str, int]:
+        counts = {"沪市": 0, "深市": 0, "北交所": 0, "未知": 0}
+        for stock in stocks or []:
+            market = cls._market_from_code(str(stock.get("code") or ""))
+            counts[market] = counts.get(market, 0) + 1
+        counts["total"] = sum(value for key, value in counts.items() if key != "total")
+        return counts
+
+    @classmethod
+    def is_complete_stock_list(cls, stocks: List[Dict], minimum: int = None) -> bool:
+        counts = cls._stock_market_counts(stocks)
+        total = counts["total"]
+        required = cls.ALL_MARKET_STOCK_MIN if minimum is None else int(minimum)
+        if total < required:
+            return False
+        # Small fixtures deliberately lower ALL_MARKET_STOCK_MIN; production lists
+        # must also prove that no entire exchange disappeared.
+        if required < 1000:
+            return True
+        return bool(
+            counts["沪市"] >= int(total * 0.30)
+            and counts["深市"] >= int(total * 0.35)
+            and counts["北交所"] >= int(total * 0.03)
+        )
+
+    @staticmethod
+    def _market_from_code(code: str) -> str:
+        """Infer the exchange from CNInfo's six-digit stock code."""
+        if code.startswith(("43", "83", "87", "88", "92")):
+            return "北交所"
+        if code.startswith(("6", "9")):
+            return "沪市"
+        if code.startswith(("0", "2", "3")):
+            return "深市"
+        return "未知"
+
+    @staticmethod
+    def _dedupe_stocks(stocks: List[Dict]) -> List[Dict]:
+        """Choose one current security per corporate identity without trusting source order."""
+        unique: List[Dict] = []
+        seen_codes = set()
+        for stock in stocks:
+            code = str(stock.get("code") or "").strip()
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            unique.append(dict(stock))
+
+        groups: Dict[str, List[Dict]] = {}
+        order: List[str] = []
+        for stock in unique:
+            org_id = str(stock.get("org_id") or "").strip()
+            key = f"org:{org_id}" if org_id else f"code:{stock['code']}"
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(stock)
+
+        def priority(item: Dict) -> int:
+            code = str(item.get("code") or "")
+            if code.startswith("92"):
+                return 50
+            if code.startswith(("0", "3", "6")):
+                return 40
+            if code.startswith(("43", "83", "87", "88")):
+                return 30
+            if code.startswith(("2", "9")):
+                return 10
+            return 0
+
+        result: List[Dict] = []
+        for key in order:
+            members = groups[key]
+            current = dict(max(members, key=priority))
+            code = str(current.get("code") or "")
+            aliases = []
+            for member in members:
+                alias = str(member.get("code") or "")
+                if alias and alias != code and alias not in aliases:
+                    aliases.append(alias)
+            org_id = str(current.get("org_id") or "").strip()
+            legacy_match = re.fullmatch(r"gfbj0(\d{6})", org_id)
+            if code.startswith("92") and legacy_match:
+                alias = legacy_match.group(1)
+                if alias != code and alias not in aliases:
+                    aliases.append(alias)
+            current["market"] = CninfoCollector._market_from_code(code)
+            if aliases:
+                current["legacy_codes"] = aliases
+            result.append(current)
+        return result
+
+    def _fetch_stock_json(self, url: str, market: str = None) -> List[Dict]:
         try:
             resp = self.session.get(url, timeout=10)
             stock_list = resp.json().get("stockList", [])
@@ -197,12 +313,12 @@ class CninfoCollector:
                         "code": code, "name": name,
                         "org_id": str(s.get("orgId", "")),
                         "industry": str(s.get("industry", "")),
-                        "market": market,
+                        "market": market or self._market_from_code(code),
                     })
-            logger.info(f"  [{market}] {len(result)} 只")
+            logger.info("  [%s] %s 只", market or "全市场", len(result))
             return result
         except Exception as e:
-            logger.warning(f"  [{market}股票列表] 失败: {e}")
+            logger.warning("  [%s股票列表] 失败: %s", market or "全市场", e)
             return []
 
     # ──────────────────────────────────────────────────────────

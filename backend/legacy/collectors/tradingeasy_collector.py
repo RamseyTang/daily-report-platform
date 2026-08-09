@@ -119,9 +119,24 @@ class TradingEasyCollector:
         self.max_content_chars = max(300, _env_int("TRADINGEASY_MAX_CONTENT_CHARS", 1800))
         self.max_age_hours = max(1, _env_int("TRADINGEASY_MAX_AGE_HOURS", 24))
 
-    def collect(self) -> List[Dict]:
+    def collect(
+        self,
+        window_start: datetime | None = None,
+        window_end: datetime | None = None,
+    ) -> List[Dict]:
+        """Collect reports inside the caller's news window.
+
+        Direct callers retain the historical max_age_hours window when no bounds are
+        provided, while NewsCollector supplies its shared collection window.
+        """
         if not self.username or not self.password:
             logger.info("  [TradingEasy研报] 未配置账号凭据，跳过")
+            return []
+
+        window_end = window_end or datetime.now()
+        window_start = window_start or (window_end - timedelta(hours=self.max_age_hours))
+        if window_start > window_end:
+            logger.warning("  [TradingEasy研报] 时间窗无效，跳过")
             return []
 
         session = no_proxy_session()
@@ -141,20 +156,21 @@ class TradingEasyCollector:
             timeout=self.timeout,
         )
         preview.raise_for_status()
-        cutoff = datetime.now() - timedelta(hours=self.max_age_hours)
-        reports = self._recent_reports(preview.json(), cutoff)
+        reports = self._recent_reports(preview.json(), window_start, window_end)
 
         items: List[Dict] = []
         for report in reports[: self.max_reports]:
             items.extend(self._collect_report(session, report))
         return items
 
-    def _recent_reports(self, payload: dict, cutoff: datetime) -> List[Dict]:
+    def _recent_reports(
+        self, payload: dict, window_start: datetime, window_end: datetime
+    ) -> List[Dict]:
         reports: List[Dict] = []
         for market in ("cn", "us"):
             for raw in payload.get(market) or []:
                 report_dt = self._parse_report_date(raw.get("date"))
-                if report_dt and report_dt >= cutoff:
+                if report_dt and window_start <= report_dt <= window_end:
                     reports.append({**raw, "_market": market, "_datetime": report_dt})
         reports.sort(key=lambda item: item["_datetime"], reverse=True)
         return reports

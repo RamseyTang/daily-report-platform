@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -23,10 +24,44 @@ from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
+_INSUFFICIENT_HISTORY_PREFIX = "insufficient_history:"
+
 
 DEFAULT_PERIODS = [20, 50, 100, 200]
 DEFAULT_MA_TYPES = ["ema", "sma"]
+KNOWN_ADJUSTMENT_BASES = ("qfq", "unadjusted")
 _KLINE_UPDATE_LOCK = threading.Lock()
+
+
+def _kline_dataset_version(adjustment_basis: str, source: str) -> str:
+    provider = re.sub(r"[^a-z0-9]+", "_", str(source or "unknown").lower()).strip("_")
+    return f"cn_daily_{adjustment_basis}_{provider or 'unknown'}_v1"[:80]
+
+
+def _may_activate_short_history(
+    stock: dict,
+    history: list[dict],
+    required_start: date | None,
+) -> bool:
+    listing_date = _date_from_value(stock.get("_listing_date"))
+    required_date = _date_from_value(stock.get("_required_date"))
+    history_dates = [
+        _date_from_value(row.get("date")) for row in history if isinstance(row, dict)
+    ]
+    earliest = min((value for value in history_dates if value), default=None)
+    return bool(
+        stock.get("_allow_short_history")
+        and not stock.get("_has_active_dataset")
+        and required_start is None
+        and listing_date
+        and stock.get("_listing_verification_source") in {
+            "tushare_stock_basic", "tushare_new_share",
+        }
+        and required_date
+        and listing_date <= required_date
+        and earliest
+        and abs((earliest - listing_date).days) <= 20
+    )
 
 
 def _f(v: Any, default: float = 0.0) -> float:
@@ -346,18 +381,91 @@ def _fetch_history_for_stock(stock: dict, history_days: int) -> tuple[dict, list
         init_legacy_path()
         from collectors.stock_universe import StockUniverse
 
-        history = StockUniverse().get_price_history(
+        universe = StockUniverse()
+        history = universe.get_price_history(
             stock["code"],
             days=int(stock.get("_history_days") or history_days),
             use_cache=True,
         ) or []
         if not history:
             return stock, [], f"{stock.get('code')}: 远端未返回历史K线"
+        sources = {
+            str(row.get("_source") or "").strip()
+            for row in history
+            if isinstance(row, dict) and row.get("_source")
+        }
+        if len(sources) != 1 or any(
+            not row.get("_source") for row in history if isinstance(row, dict)
+        ):
+            refreshed = universe.get_price_history(
+                stock["code"],
+                days=int(stock.get("_history_days") or history_days),
+                use_cache=False,
+            ) or []
+            if refreshed:
+                history = refreshed
         required = _date_from_value(stock.get("_required_date"))
         history_dates = [_date_from_value(row.get("date")) for row in history]
         latest = max((day for day in history_dates if day), default=None)
         if required and (latest is None or latest < required):
             return stock, [], f"{stock.get('code')}: 远端日K仅到 {latest or '未知'}，目标 {required}"
+        if any(
+            not _date_from_value(row.get("date"))
+            or not all(_f(row.get(field)) > 0 for field in ("open", "high", "low", "close"))
+            for row in history
+            if isinstance(row, dict)
+        ):
+            return stock, [], f"{stock.get('code')}: 历史K线存在日期或OHLC缺口，已跳过"
+        sources = {
+            str(row.get("_source") or "").strip()
+            for row in history
+            if isinstance(row, dict) and row.get("_source")
+        }
+        if len(sources) > 1:
+            return stock, [], f"{stock.get('code')}: 历史K线混合多个来源，已跳过"
+        if sources and any(not row.get("_source") for row in history if isinstance(row, dict)):
+            return stock, [], f"{stock.get('code')}: 历史K线部分行缺少来源口径，已跳过"
+        source = next(iter(sources), "")
+        if source.endswith("_unadjusted") or source == "tushare_daily":
+            adjustment_basis = "unadjusted"
+        elif source.endswith("_qfq"):
+            adjustment_basis = "qfq"
+        else:
+            return stock, [], f"{stock.get('code')}: 无法确认K线复权口径，已跳过"
+        dates = [_date_from_value(row.get("date")) for row in history if isinstance(row, dict)]
+        if len(set(dates)) != len(dates):
+            return stock, [], f"{stock.get('code')}: K线日期重复，未切换活动数据集"
+        requested_days = max(1, int(stock.get("_history_days") or history_days))
+        required_start = _date_from_value(stock.get("_required_start_date"))
+        min_rows = (
+            max(120, int(requested_days * 0.45))
+            if required_start else max(35, min(200, int(requested_days * 0.35)))
+        )
+        if len(history) < min_rows:
+            if stock.get("_has_active_dataset") and stock.get("_short_history_verified"):
+                # A validated new listing remains short until enough sessions accrue.
+                # Storage still rejects provider switches that shorten existing coverage.
+                stock["_short_history_update_rows"] = len(history)
+            elif _may_activate_short_history(stock, history, required_start):
+                stock["_short_history_rows"] = len(history)
+                stock["_short_history_verified"] = True
+                stock["_verified_listing_date"] = stock.get("_listing_date")
+                stock["_verification_source"] = stock.get("_listing_verification_source")
+            else:
+                return stock, [], (
+                    f"{_INSUFFICIENT_HISTORY_PREFIX}{stock.get('code')}: "
+                    f"K线仅 {len(history)} 条，低于激活阈值 {min_rows}，"
+                    "保留原活动数据集"
+                )
+        earliest = min(dates) if dates else None
+        if required_start and (earliest is None or earliest > required_start + timedelta(days=10)):
+            return stock, [], (
+                f"{stock.get('code')}: K线起点 {earliest or '未知'} 晚于要求 {required_start}，"
+                "保留原活动数据集"
+            )
+        stock["_adjustment_basis"] = adjustment_basis
+        stock["_source_dataset_version"] = _kline_dataset_version(adjustment_basis, source)
+        stock["_dataset_source"] = source
         return stock, history, ""
     except Exception as e:
         return stock, [], f"{stock.get('code')}: {type(e).__name__} {e}"
@@ -376,21 +484,70 @@ def _store_stock_klines(db: Session, stock: dict, history: list[dict]) -> tuple[
 
     code = str(stock.get("code") or "")
     name = str(stock.get("name") or "")
+    adjustment_basis = str(stock.get("_adjustment_basis") or "")
+    dataset_version = str(stock.get("_source_dataset_version") or "")
+    if adjustment_basis not in KNOWN_ADJUSTMENT_BASES or not dataset_version:
+        raise ValueError(f"{code}: K线复权口径或数据集版本缺失")
     dates = [x[0] for x in parsed]
+    active_stats = (
+        db.query(
+            StockKline.adjustment_basis,
+            StockKline.source_dataset_version,
+            func.min(StockKline.date),
+            func.max(StockKline.date),
+            func.count(StockKline.id),
+        )
+        .filter(StockKline.code == code, StockKline.is_active.is_(True))
+        .group_by(StockKline.adjustment_basis, StockKline.source_dataset_version)
+        .all()
+    )
+    incoming_dataset = (adjustment_basis, dataset_version)
+    for old_basis, old_version, old_start, old_end, old_count in active_stats:
+        if (old_basis, old_version) == incoming_dataset:
+            continue
+        incoming_start = min(dates)
+        incoming_end = max(dates)
+        if (
+            (old_start and incoming_start > old_start)
+            or (old_end and incoming_end < old_end)
+            or len(set(dates)) < int(old_count or 0)
+        ):
+            raise ValueError(
+                f"{code}: 新K线数据集 {dataset_version} 覆盖 "
+                f"{incoming_start}~{incoming_end}/{len(set(dates))} 条，短于活动数据集 "
+                f"{old_version} 的 {old_start}~{old_end}/{int(old_count or 0)} 条，拒绝降级"
+            )
     existing = {
         x.date: x
         for x in db.query(StockKline).filter(
             StockKline.code == code,
             StockKline.date.in_(dates),
-        ).all()
+            StockKline.adjustment_basis == adjustment_basis,
+            StockKline.source_dataset_version == dataset_version,
+        ).execution_options(include_inactive_klines=True).all()
     }
+
+    db.query(StockKline).filter(
+        StockKline.code == code,
+        StockKline.is_active.is_(True),
+        ~(
+            (StockKline.adjustment_basis == adjustment_basis)
+            & (StockKline.source_dataset_version == dataset_version)
+        ),
+    ).update({StockKline.is_active: False}, synchronize_session=False)
 
     inserted = 0
     updated = 0
     for d, row in parsed:
         item = existing.get(d)
         if item is None:
-            item = StockKline(code=code, date=d, year=d.year)
+            item = StockKline(
+                code=code,
+                date=d,
+                year=d.year,
+                adjustment_basis=adjustment_basis,
+                source_dataset_version=dataset_version,
+            )
             db.add(item)
             inserted += 1
         else:
@@ -401,9 +558,40 @@ def _store_stock_klines(db: Session, stock: dict, history: list[dict]) -> tuple[
         item.low = _f(row.get("low"), _f(row.get("close")))
         item.close = _f(row.get("close"))
         item.volume = int(_f(row.get("volume")))
-        item.change_pct = _f(row.get("change_pct"))
-        item.source = str(row.get("_source") or "legacy_stock_universe")
+        raw_change_pct = row.get("change_pct")
+        item.change_pct = None if raw_change_pct is None else _f(raw_change_pct)
+        item.source = str(row.get("_source") or stock.get("_dataset_source") or "stock_universe")
+        item.is_active = True
+        if "_short_history_verified" in stock:
+            item.short_history_verified = bool(stock.get("_short_history_verified"))
+            item.verified_listing_date = _date_from_value(stock.get("_verified_listing_date"))
+            item.verification_source = str(stock.get("_verification_source") or "") or None
     return inserted, updated
+
+
+def _dataset_coverage_rows(db: Session, codes: list[str], *conditions):
+    if not codes:
+        return []
+    return (
+        db.query(
+            StockKline.code,
+            StockKline.adjustment_basis,
+            StockKline.source_dataset_version,
+            func.max(StockKline.date).label("max_date"),
+            func.count(StockKline.id).label("n"),
+        )
+        .filter(
+            StockKline.code.in_(codes),
+            StockKline.adjustment_basis.in_(KNOWN_ADJUSTMENT_BASES),
+            *conditions,
+        )
+        .group_by(
+            StockKline.code,
+            StockKline.adjustment_basis,
+            StockKline.source_dataset_version,
+        )
+        .all()
+    )
 
 
 def _codes_with_local_year_klines(
@@ -416,20 +604,15 @@ def _codes_with_local_year_klines(
 ) -> set[str]:
     if not codes:
         return set()
-    rows = (
-        db.query(
-            StockKline.code,
-            func.max(StockKline.date).label("max_date"),
-            func.count(StockKline.id).label("n"),
-        )
-        .filter(StockKline.year == target_year, StockKline.code.in_(codes))
-        .group_by(StockKline.code)
-        .all()
-    )
+    rows = _dataset_coverage_rows(db, codes, StockKline.year == target_year)
+    datasets_by_code: dict[str, list] = {}
+    for row in rows:
+        datasets_by_code.setdefault(str(row[0]), []).append(row)
     complete = set()
-    for code, max_date, count in rows:
-        if not code or not count:
+    for code, datasets in datasets_by_code.items():
+        if len(datasets) != 1:
             continue
+        _, _, _, max_date, count = datasets[0]
         if latest_date and max_date and max_date < latest_date:
             continue
         if int(count or 0) < max(1, int(min_rows or 1)):
@@ -448,21 +631,15 @@ def _codes_with_local_klines_since(
 ) -> set[str]:
     if not codes:
         return set()
-    rows = (
-        db.query(
-            StockKline.code,
-            func.max(StockKline.date).label("max_date"),
-            func.count(StockKline.id).label("n"),
-        )
-        .filter(
-            StockKline.date >= start_date,
-            StockKline.code.in_(codes),
-        )
-        .group_by(StockKline.code)
-        .all()
-    )
+    rows = _dataset_coverage_rows(db, codes, StockKline.date >= start_date)
+    datasets_by_code: dict[str, list] = {}
+    for row in rows:
+        datasets_by_code.setdefault(str(row[0]), []).append(row)
     complete = set()
-    for code, max_date, count in rows:
+    for code, datasets in datasets_by_code.items():
+        if len(datasets) != 1:
+            continue
+        _, _, _, max_date, count = datasets[0]
         if not code or int(count or 0) < max(1, int(min_rows or 1)):
             continue
         if latest_date and max_date and max_date < latest_date:
@@ -492,17 +669,13 @@ def _local_kline_freshness(
     if not codes or not latest_date:
         return base
 
-    rows = (
-        db.query(
-            StockKline.code,
-            func.max(StockKline.date).label("max_date"),
-        )
-        .filter(StockKline.year == target_year, StockKline.code.in_(codes))
-        .group_by(StockKline.code)
-        .all()
-    )
-    max_dates = [x[1] for x in rows if x[1]]
-    up_to_date = sum(1 for _, max_date in rows if max_date and max_date >= latest_date)
+    rows = _dataset_coverage_rows(db, codes, StockKline.year == target_year)
+    datasets_by_code: dict[str, list] = {}
+    for row in rows:
+        datasets_by_code.setdefault(str(row[0]), []).append(row)
+    consistent = [datasets[0] for datasets in datasets_by_code.values() if len(datasets) == 1]
+    max_dates = [x[3] for x in consistent if x[3]]
+    up_to_date = sum(1 for *_, max_date, _ in consistent if max_date and max_date >= latest_date)
     latest_local = max(max_dates) if max_dates else None
     stale_count = max(0, total - up_to_date)
     coverage_pct = round(up_to_date / total * 100, 1) if total else 0.0
@@ -521,7 +694,12 @@ def _local_kline_freshness(
     return base
 
 
-def _history_from_local_klines(db: Session, code: str, latest_date: date | None, history_days: int) -> list[dict]:
+def _history_from_local_klines(
+    db: Session,
+    code: str,
+    latest_date: date | None,
+    history_days: int,
+) -> tuple[list[dict], str, dict]:
     if latest_date:
         start_date = latest_date - timedelta(days=max(int(history_days or 420), 1))
         q = db.query(StockKline).filter(
@@ -531,8 +709,25 @@ def _history_from_local_klines(db: Session, code: str, latest_date: date | None,
         )
     else:
         q = db.query(StockKline).filter(StockKline.code == code)
-    rows = q.order_by(StockKline.date.asc()).all()
-    return [{
+    datasets = q.with_entities(
+        StockKline.adjustment_basis,
+        StockKline.source_dataset_version,
+        func.max(StockKline.date),
+    ).group_by(StockKline.adjustment_basis, StockKline.source_dataset_version).all()
+    if len(datasets) != 1:
+        return [], f"{code}: 没有唯一且口径明确的活动K线序列", {}
+    adjustment_basis, dataset_version, max_date = datasets[0]
+    if adjustment_basis not in KNOWN_ADJUSTMENT_BASES:
+        return [], f"{code}: K线复权口径未知，已跳过", {}
+    if latest_date and max_date != latest_date:
+        return [], f"{code}: K线缺口，序列仅到 {max_date or '未知'}，目标 {latest_date}", {}
+    rows = q.filter(
+        StockKline.adjustment_basis == adjustment_basis,
+        StockKline.source_dataset_version == dataset_version,
+    ).order_by(StockKline.date.asc()).all()
+    if any(not all(_f(value) > 0 for value in (x.open, x.high, x.low, x.close)) for x in rows):
+        return [], f"{code}: K线存在OHLC缺口，已跳过", {}
+    history = [{
         "date": str(x.date),
         "open": x.open,
         "high": x.high,
@@ -541,28 +736,19 @@ def _history_from_local_klines(db: Session, code: str, latest_date: date | None,
         "volume": x.volume,
         "change_pct": x.change_pct,
     } for x in rows]
+    return history, "", {
+        "adjustment_basis": adjustment_basis,
+        "source_dataset_version": dataset_version,
+    }
 
 
-def _history_from_local_range(db: Session, code: str, start_date: date, end_date: date) -> list[dict]:
-    rows = (
-        db.query(StockKline)
-        .filter(
-            StockKline.code == code,
-            StockKline.date >= start_date,
-            StockKline.date <= end_date,
-        )
-        .order_by(StockKline.date.asc())
-        .all()
-    )
-    return [{
-        "date": str(x.date),
-        "open": x.open,
-        "high": x.high,
-        "low": x.low,
-        "close": x.close,
-        "volume": x.volume,
-        "change_pct": x.change_pct,
-    } for x in rows]
+def _history_from_local_range(
+    db: Session,
+    code: str,
+    start_date: date,
+    end_date: date,
+) -> tuple[list[dict], str, dict]:
+    return _history_from_local_klines(db, code, end_date, (end_date - start_date).days)
 
 
 def ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=None, **kwargs) -> dict:
@@ -642,39 +828,78 @@ def _ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=N
         )
     done_codes = local_codes | {c for c in checkpoint_codes if c in codes}
     pending_stocks = [s for s in stocks if s["code"] not in done_codes]
-    local_counts = dict(
-        db.query(StockKline.code, func.count(StockKline.id))
-        .filter(StockKline.code.in_([s["code"] for s in pending_stocks]))
-        .group_by(StockKline.code)
-        .all()
-    ) if pending_stocks else {}
+    listing_metadata = {}
+    if kwargs.get("allow_short_history", False):
+        try:
+            init_legacy_path()
+            from collectors.stock_universe import StockUniverse
+
+            listing_metadata = StockUniverse().get_listing_metadata_map()
+        except Exception as exc:
+            logger.warning("[kline] 上市日期主数据不可用，短历史不会自动激活: %s", exc)
+    active_metadata = {
+        str(row[0]): {
+            "verified": bool(row[1]),
+            "listing_date": row[2],
+            "source": str(row[3] or ""),
+        }
+        for row in db.query(
+            StockKline.code,
+            func.max(StockKline.short_history_verified),
+            func.max(StockKline.verified_listing_date),
+            func.max(StockKline.verification_source),
+        ).filter(
+            StockKline.code.in_([stock["code"] for stock in pending_stocks]),
+            StockKline.is_active.is_(True),
+        ).group_by(StockKline.code).all()
+    } if pending_stocks else {}
     for stock in pending_stocks:
+        active = active_metadata.get(stock["code"], {})
         stock["_required_date"] = latest_date
-        # 已有足够长历史时只补近端缺口；历史不足仍拉完整窗口以支持 MA200。
-        if int(local_counts.get(stock["code"]) or 0) >= 220:
-            stock["_history_days"] = min(history_days, 45)
+        stock["_required_start_date"] = required_start_date
+        stock["_history_days"] = history_days
+        stock["_allow_short_history"] = bool(kwargs.get("allow_short_history", False))
+        stock["_has_active_dataset"] = stock["code"] in active_metadata
+        stock["_short_history_verified"] = bool(active.get("verified"))
+        stock["_verified_listing_date"] = active.get("listing_date")
+        stock["_verification_source"] = active.get("source", "")
+        listing = listing_metadata.get(stock["code"], {})
+        stock["_listing_date"] = listing.get("list_date", "")
+        stock["_listing_verification_source"] = listing.get("source", "")
     base_done = len(done_codes)
     inserted_rows = 0
     updated_rows = 0
     fetched = 0
     errors: list[str] = []
+    insufficient_history: list[str] = []
+    short_history_activated = 0
 
     if progress_cb:
         progress_cb(base_done, len(stocks), {}, "kline_fetch")
 
     def handle_result(idx: int, stock: dict, history: list[dict], err: str):
-        nonlocal inserted_rows, updated_rows, fetched
+        nonlocal inserted_rows, updated_rows, fetched, short_history_activated
         done = base_done + idx
         inserted = 0
         updated = 0
         if history:
-            inserted, updated = _store_stock_klines(db, stock, history)
-            db.commit()
-            inserted_rows += inserted
-            updated_rows += updated
-            fetched += 1
+            try:
+                inserted, updated = _store_stock_klines(db, stock, history)
+                db.commit()
+                inserted_rows += inserted
+                updated_rows += updated
+                fetched += 1
+                if stock.get("_short_history_rows"):
+                    short_history_activated += 1
+            except ValueError as exc:
+                db.rollback()
+                err = str(exc)
+                errors.append(err)
         elif err:
-            errors.append(err)
+            if err.startswith(_INSUFFICIENT_HISTORY_PREFIX):
+                insufficient_history.append(err.removeprefix(_INSUFFICIENT_HISTORY_PREFIX))
+            else:
+                errors.append(err)
         if progress_cb:
             progress_cb(done, len(stocks), stock, "kline_fetch")
         if stock_done_cb:
@@ -711,13 +936,17 @@ def _ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=N
         "updated_rows": updated_rows,
         "errors": len(errors),
         "error_samples": errors[:10],
+        "insufficient_history": len(insufficient_history),
+        "insufficient_history_samples": insufficient_history[:10],
+        "short_history_activated": short_history_activated,
         "target_year": target_year,
         "latest_snapshot_date": str(latest_snapshot_date),
         "elapsed_seconds": elapsed,
         **freshness,
         "message": (
             f"K线本地化完成：股票 {len(stocks)} 只，已有 {base_done} 只，"
-            f"本次拉取 {fetched} 只，新增 {inserted_rows} 行，更新 {updated_rows} 行"
+            f"本次拉取 {fetched} 只，新增 {inserted_rows} 行，更新 {updated_rows} 行，"
+            f"历史样本不足 {len(insufficient_history)} 只"
         ),
     }
 
@@ -770,14 +999,14 @@ def _scan_one_stock(stock: dict, params: dict) -> tuple[list[dict], str]:
 def _scan_one_stock_local(stock: dict, params: dict) -> tuple[list[dict], str]:
     try:
         with SessionLocal() as db:
-            history = _history_from_local_klines(
+            history, history_error, dataset = _history_from_local_klines(
                 db,
                 stock["code"],
                 params.get("latest_date"),
                 int(params["history_days"]),
             )
         if not history:
-            return [], f"{stock.get('code')}: 本地K线缺失"
+            return [], history_error or f"{stock.get('code')}: 本地K线缺失"
         history, source = _append_snapshot_close_if_needed(history, stock, params.get("latest_date"))
         if source == "ohlc_stale":
             return [], f"{stock.get('code')}: 本地日K未覆盖快照日 {params.get('latest_date')}"
@@ -808,6 +1037,7 @@ def _scan_one_stock_local(stock: dict, params: dict) -> tuple[list[dict], str]:
                 "pe": _f(stock.get("pe")),
                 "pb": _f(stock.get("pb")),
                 "data_source": source,
+                **dataset,
                 "history_points": len(history),
             })
         return matches, ""
@@ -1074,8 +1304,8 @@ def _summarize_backtest(trades: list[dict]) -> dict:
             "total_trades": 0,
             "win_rate_pct": 0,
             "avg_return_pct": 0,
-            "total_return_pct": 0,
-            "max_drawdown_pct": 0,
+            "signal_compounded_return_pct": 0,
+            "signal_sequence_max_drawdown_pct": 0,
             "profit_factor": 0,
             "avg_hold_days": 0,
         }
@@ -1093,8 +1323,8 @@ def _summarize_backtest(trades: list[dict]) -> dict:
         "total_trades": len(trades),
         "win_rate_pct": round(len(wins) / len(trades) * 100, 1),
         "avg_return_pct": round(sum(pnls) / len(pnls), 2),
-        "total_return_pct": round((equity - 1) * 100, 2),
-        "max_drawdown_pct": round(max_dd, 2),
+        "signal_compounded_return_pct": round((equity - 1) * 100, 2),
+        "signal_sequence_max_drawdown_pct": round(max_dd, 2),
         "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) else 0,
         "avg_hold_days": round(sum(int(x["hold_days"]) for x in trades) / len(trades), 1),
         "best_trade_pct": round(max(pnls), 2),
@@ -1137,20 +1367,31 @@ def backtest_ma_retest(db: Session, progress_cb=None, stock_done_cb=None, **kwar
         "round_trip_fee_pct": _f(kwargs.get("round_trip_fee_pct"), 0.13),
         "signal_start_date": signal_start_date,
     }
-    trades: list[dict] = []
-    errors: list[str] = []
-    for idx, stock in enumerate(stocks, 1):
-        history = _history_from_local_range(db, stock["code"], warmup_start_date, latest_date)
+    skip_codes = {str(code) for code in (kwargs.get("skip_codes") or [])}
+    completed_codes = {stock["code"] for stock in stocks if stock["code"] in skip_codes}
+    pending_stocks = [stock for stock in stocks if stock["code"] not in completed_codes]
+    trades: list[dict] = list(kwargs.get("initial_items") or [])
+    errors: list[str] = list(kwargs.get("initial_errors") or [])
+    base_done = len(completed_codes)
+    if progress_cb:
+        progress_cb(base_done, len(stocks), {})
+    for idx, stock in enumerate(pending_stocks, 1):
+        history, history_error, _dataset = _history_from_local_range(
+            db, stock["code"], warmup_start_date, latest_date,
+        )
         if not history:
-            errors.append(f"{stock['code']}: 本地K线缺失")
+            error = history_error or f"{stock['code']}: 本地K线缺失"
+            errors.append(error)
             stock_trades = []
         else:
+            error = ""
             stock_trades = _backtest_one_stock(stock, history, params)
             trades.extend(stock_trades)
+        done = base_done + idx
         if progress_cb:
-            progress_cb(idx, len(stocks), stock)
+            progress_cb(done, len(stocks), stock)
         if stock_done_cb:
-            stock_done_cb(stock, stock_trades, "", idx, len(stocks))
+            stock_done_cb(stock, stock_trades, error, done, len(stocks))
 
     trades.sort(key=lambda x: (x["exit_date"], x["pnl_pct"]), reverse=True)
     limit = max(1, min(int(kwargs.get("trade_limit") or 500), 5000))
@@ -1166,6 +1407,14 @@ def backtest_ma_retest(db: Session, progress_cb=None, stock_done_cb=None, **kwar
         "latest_snapshot_date": str(latest_date),
         "start_date": str(signal_start_date),
         "elapsed_seconds": elapsed,
+        "statistics_basis": "independent_signal_theoretical",
+        "portfolio_accounting": False,
+        "survivorship_bias": True,
+        "universe_basis": "latest_snapshot_survivors",
+        "survivorship_bias_warning": (
+            "回测使用最新快照股票池，未纳入历史退市或已退出当前股票池的证券，"
+            "存在显著幸存者偏差；结果仅用于信号研究。"
+        ),
         "params": {k: (str(v) if isinstance(v, date) else v) for k, v in params.items()},
-        "message": f"回测 {len(stocks)} 只，产生 {len(trades)} 笔交易，用时 {elapsed}s",
+        "message": f"独立信号理论回测 {len(stocks)} 只，产生 {len(trades)} 笔交易，用时 {elapsed}s",
     }

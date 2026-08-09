@@ -18,6 +18,10 @@ os.environ["DAILY_KLINE_SYNC_ENABLED"] = "0"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"daily_report_test_{os.getpid()}.db")
+_TEST_RUNTIME_DIR = tempfile.mkdtemp(prefix=f"daily_report_test_{os.getpid()}_")
+os.environ["OPERATIONAL_HEALTH_FILE"] = os.path.join(
+    _TEST_RUNTIME_DIR, "operational_health.json"
+)
 for _suffix in ("", "-wal", "-shm"):
     _path = f"{_TEST_DB_FILE}{_suffix}"
     if os.path.exists(_path):
@@ -54,6 +58,30 @@ def app_module():
     finally:
         db.close()
     return app
+
+
+@pytest.fixture(autouse=True)
+def isolate_runtime_coordination_files(monkeypatch, tmp_path):
+    """Tests must not share state or host locks with a running development service."""
+    from app.services import daily_kline_sync, trigger_monitor
+
+    with daily_kline_sync._state_lock:
+        previous = dict(daily_kline_sync._state)
+        daily_kline_sync._state.clear()
+        daily_kline_sync._state.update(daily_kline_sync._STATE_DEFAULTS)
+    monkeypatch.setattr(
+        daily_kline_sync, "_KLINE_SYNC_STATE_FILE", str(tmp_path / "daily_kline_sync.json"),
+    )
+    monkeypatch.setattr(
+        daily_kline_sync, "_FACTOR_WARMUP_STATE_FILE", str(tmp_path / "daily_factor_warmup.json"),
+    )
+    monkeypatch.setattr(
+        trigger_monitor, "_PROCESS_LOCK_FILE", str(tmp_path / "trigger-monitor.lock"),
+    )
+    yield
+    with daily_kline_sync._state_lock:
+        daily_kline_sync._state.clear()
+        daily_kline_sync._state.update(previous)
 
 
 @pytest.fixture()

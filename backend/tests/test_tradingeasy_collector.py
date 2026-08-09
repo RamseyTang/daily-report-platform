@@ -79,6 +79,50 @@ def test_report_collector_filters_age_and_marks_secondary_source(monkeypatch):
     assert "old.html" not in items[0]["url"]
 
 
+def test_report_collector_uses_caller_collection_window(monkeypatch):
+    from legacy.collectors import tradingeasy_collector as module
+
+    now = datetime.now().replace(microsecond=0)
+    in_window = now - timedelta(days=2)
+    out_of_window = now - timedelta(days=4)
+
+    class Response:
+        def __init__(self, *, url="", payload=None, text=""):
+            self.url = url
+            self._payload = payload
+            self.text = text
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class Session:
+        def post(self, url, **kwargs):
+            return Response(url="https://report.tradingeasy.cn/")
+
+        def get(self, url, **kwargs):
+            if url.endswith("/api/reports-preview"):
+                return Response(payload={
+                    "cn": [
+                        {"date": in_window.strftime("%Y-%m-%d %H:%M:%S"), "filename": "inside.html"},
+                        {"date": out_of_window.strftime("%Y-%m-%d %H:%M:%S"), "filename": "outside.html"},
+                    ],
+                    "us": [],
+                })
+            return Response(text="<h3>线索1：统一时间窗</h3><p>仅窗口内报告。</p>")
+
+    monkeypatch.setenv("TRADINGEASY_USERNAME", "user")
+    monkeypatch.setenv("TRADINGEASY_PASSWORD", "secret")
+    monkeypatch.setattr(module, "no_proxy_session", lambda: Session())
+
+    items = module.TradingEasyCollector().collect(now - timedelta(days=3), now)
+
+    assert len(items) == 1
+    assert "inside.html" in items[0]["url"]
+
+
 def test_scoring_prompt_keeps_source_trust_and_cross_confirmation():
     from legacy.analyzer.claude_analyzer import ClaudeAnalyzer
 

@@ -119,12 +119,14 @@ def build_enriched_factor_map(
         return {}, {}, _enrichment_summary({}, [])
 
     factor_db = SessionLocal()
+    started_at = time.monotonic()
     try:
         local_map = build_factor_map(
             factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
             allow_remote=False, force=True, persist=False,
         )
         cached_remote = _remote_factor_cache_map(factor_db, unique_codes, target_date)
+        local_finished_at = time.monotonic()
         # 本地阶段不 add/mutate/flush；结束只读事务后才允许远程网络请求。
         factor_db.rollback()
 
@@ -134,12 +136,22 @@ def build_enriched_factor_map(
             local_factor_map=local_map,
             cached_remote=cached_remote,
         )
+        remote_finished_at = time.monotonic()
         enriched_map = build_factor_map(
             factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
             allow_remote=False, force=True, remote_enrichment=remote_enrichment, persist=True,
         )
         # 第二段只把已经取得的普通 dict 合并回因子表，保持事务很短。
         factor_db.commit()
+        finished_at = time.monotonic()
+        logger.info(
+            "[factor] 阶段耗时: local=%.2fs remote=%.2fs persist=%.2fs total=%.2fs codes=%s",
+            local_finished_at - started_at,
+            remote_finished_at - local_finished_at,
+            finished_at - remote_finished_at,
+            finished_at - started_at,
+            len(unique_codes),
+        )
         return local_map, enriched_map, _enrichment_summary(enriched_map, unique_codes)
     except Exception:
         factor_db.rollback()

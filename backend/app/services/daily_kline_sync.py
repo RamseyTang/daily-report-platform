@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import tempfile
 import threading
 import time
 from datetime import date, datetime
@@ -27,7 +28,8 @@ _state_lock = threading.Lock()
 _stop_event = threading.Event()
 _thread: threading.Thread | None = None
 _FACTOR_WARMUP_STATE_FILE = os.path.join(settings.DATA_DIR, "daily_factor_warmup.json")
-_state: dict[str, Any] = {
+_KLINE_SYNC_STATE_FILE = os.path.join(settings.DATA_DIR, "daily_kline_sync.json")
+_STATE_DEFAULTS: dict[str, Any] = {
     "running": False,
     "status": "stopped",
     "target_date": "",
@@ -37,6 +39,7 @@ _state: dict[str, Any] = {
     "total": 0,
     "covered": 0,
     "missing": 0,
+    "coverage_known": False,
     "progress": 0.0,
     "last_checked_at": "",
     "last_attempt_at": "",
@@ -45,11 +48,57 @@ _state: dict[str, Any] = {
     "result": {},
     "factor_warmup": {},
 }
+_state: dict[str, Any] = dict(_STATE_DEFAULTS)
+
+
+def _load_sync_state() -> dict[str, Any]:
+    try:
+        with open(_KLINE_SYNC_STATE_FILE, encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    if value.get("running"):
+        value.update({
+            "running": False,
+            "status": "failed",
+            "last_error": "后端服务重启，上次日K同步已中断，将按重试周期继续。",
+        })
+    return value
+
+
+def _atomic_write_json(path: str, value: dict[str, Any]) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f"{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, default=str)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _save_sync_state(value: dict[str, Any]) -> None:
+    try:
+        _atomic_write_json(_KLINE_SYNC_STATE_FILE, value)
+    except OSError as exc:
+        logger.warning("[daily-kline-sync] 核心状态无法持久化: %s", exc)
+
+
+_state.update(_load_sync_state())
 
 
 def _set_state(**updates) -> None:
     with _state_lock:
         _state.update(updates)
+        snapshot = dict(_state)
+    _save_sync_state(snapshot)
 
 
 def get_daily_kline_sync_status() -> dict[str, Any]:
@@ -71,11 +120,7 @@ def _load_factor_warmup_state() -> dict[str, Any]:
 
 def _save_factor_warmup_state(value: dict[str, Any]) -> None:
     try:
-        os.makedirs(os.path.dirname(_FACTOR_WARMUP_STATE_FILE), exist_ok=True)
-        tmp_path = f"{_FACTOR_WARMUP_STATE_FILE}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, default=str)
-        os.replace(tmp_path, _FACTOR_WARMUP_STATE_FILE)
+        _atomic_write_json(_FACTOR_WARMUP_STATE_FILE, value)
     except OSError as exc:
         logger.warning("[daily-kline-sync] 因子预热状态无法持久化: %s", exc)
 
@@ -250,7 +295,8 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
             "latest_snapshot_date": latest_snapshot_date,
             "total": 0,
             "covered": 0,
-            "missing": 0,
+            "missing": None,
+            "coverage_known": False,
             "stale": True,
         }
 
@@ -284,6 +330,7 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
             .scalar()
             or 0
         )
+        coverage_known = True
     else:
         covered = (
             db.query(func.count(func.distinct(StockKline.code)))
@@ -291,15 +338,17 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
             .scalar()
             or 0
         )
-        total = int(covered)
+        total = None
+        coverage_known = False
 
     return {
         "target_date": target,
         "latest_kline_date": latest_kline_date,
         "latest_snapshot_date": latest_snapshot_date,
-        "total": int(total),
+        "total": int(total) if total is not None else None,
         "covered": int(covered),
-        "missing": max(0, int(total) - int(covered)),
+        "missing": max(0, int(total) - int(covered)) if total is not None else None,
+        "coverage_known": coverage_known,
         "stale": latest_kline_date is None or latest_kline_date < target,
     }
 
@@ -349,11 +398,22 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
             StockSnapshot.price > 0,
         ).all()
     } if snapshot_date else {}
+    active_datasets = {
+        row[0]: (row[1], row[2])
+        for row in db.query(
+            StockKline.code,
+            StockKline.adjustment_basis,
+            StockKline.source_dataset_version,
+        ).distinct().all()
+    }
+    target_dataset = ("unadjusted", "cn_daily_unadjusted_tushare_daily_v1")
     existing = {
         row.code: row
         for row in db.query(StockKline).filter(
             StockKline.date == target,
-        ).all()
+            StockKline.adjustment_basis == target_dataset[0],
+            StockKline.source_dataset_version == target_dataset[1],
+        ).execution_options(include_inactive_klines=True).all()
     }
     stored = 0
     for record in records:
@@ -362,11 +422,29 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
         close = float(record.get("close") or 0)
         if not code or close <= 0:
             continue
+        active_dataset = active_datasets.get(code)
+        if active_dataset and active_dataset != target_dataset:
+            continue
         item = existing.get(code)
         if item is not None:
-            continue
-        item = StockKline(code=code, date=target, year=target.year)
-        db.add(item)
+            if item.is_active:
+                continue
+            if active_dataset == target_dataset:
+                db.query(StockKline).filter(
+                    StockKline.code == code,
+                    StockKline.adjustment_basis == target_dataset[0],
+                    StockKline.source_dataset_version == target_dataset[1],
+                ).update({StockKline.is_active: True}, synchronize_session=False)
+        else:
+            item = StockKline(
+                code=code,
+                date=target,
+                year=target.year,
+                adjustment_basis=target_dataset[0],
+                source_dataset_version=target_dataset[1],
+                is_active=active_dataset == target_dataset,
+            )
+            db.add(item)
         item.name = snapshot.name if snapshot else ""
         item.open = float(record.get("open") or close)
         item.high = float(record.get("high") or close)
@@ -375,6 +453,7 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
         item.volume = int(float(record.get("vol") or 0))
         item.change_pct = float(record.get("pct_chg") or 0)
         item.source = "tushare_daily"
+        item.is_active = active_dataset == target_dataset
         stored += 1
     db.commit()
     return {"received": len(records), "stored": stored}
@@ -385,6 +464,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
     try:
         target = _expected_target_date()
         before = _coverage(db, target)
+        before_known = bool(before.get("coverage_known", True))
         checked_at = local_now_iso()
         base = {
             "target_date": str(target) if target else "",
@@ -393,13 +473,19 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             "total": before["total"],
             "covered": before["covered"],
             "missing": before["missing"],
+            "coverage_known": before_known,
             "stale": before["stale"],
             "last_checked_at": checked_at,
         }
         if not force and not _after_run_time(run_after, target):
             _set_state(status="waiting_close", running=False, **base)
             return get_daily_kline_sync_status()
-        if not before["stale"] and before["covered"] > 0 and before["missing"] == 0:
+        if (
+            before_known
+            and not before["stale"]
+            and before["covered"] > 0
+            and before["missing"] == 0
+        ):
             previous_success = get_daily_kline_sync_status().get("last_success_at", "")
             factor_warmup = _warm_factors_after_kline_sync(db, target)
             _set_state(
@@ -416,7 +502,10 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
         _set_state(
             status="running",
             running=True,
-            progress=round(before["covered"] / max(before["total"], 1) * 100, 1),
+            progress=(
+                round(before["covered"] / max(before["total"], 1) * 100, 1)
+                if before_known else 0.0
+            ),
             last_attempt_at=checked_at,
             last_error="",
             **base,
@@ -447,6 +536,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
                 required_date=target,
                 include_st=True,
                 require_traded=True,
+                allow_short_history=True,
             )
             result["tushare_daily"] = bulk_result
             error = ""
@@ -456,11 +546,20 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             logger.warning("[daily-kline-sync] %s", error)
 
         after = _coverage(db, target)
+        after_known = bool(after.get("coverage_known", True))
         finished = local_now_iso()
-        completed = not after["stale"] and after["covered"] > 0 and after["missing"] == 0
+        completed = bool(
+            after_known
+            and not after["stale"]
+            and after["covered"] > 0
+            and after["missing"] == 0
+        )
         if not completed and not error and after["covered"] == 0:
             error = f"目标交易日 {target} 未获取到日K"
-        status = "completed" if completed else ("failed" if error else "partial")
+        status = (
+            "completed" if completed else "failed" if error
+            else "coverage_unknown" if not after_known else "partial"
+        )
         previous_success = get_daily_kline_sync_status().get("last_success_at", "")
         factor_warmup = _warm_factors_after_kline_sync(db, target) if completed else _load_factor_warmup_state()
         _set_state(
@@ -472,8 +571,12 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             total=after["total"],
             covered=after["covered"],
             missing=after["missing"],
+            coverage_known=after_known,
             stale=after["stale"],
-            progress=round(after["covered"] / max(after["total"], 1) * 100, 1),
+            progress=(
+                round(after["covered"] / max(after["total"], 1) * 100, 1)
+                if after_known else 0.0
+            ),
             last_success_at=finished if status == "completed" else previous_success,
             last_error=error,
             result=result,
@@ -482,6 +585,41 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
         return get_daily_kline_sync_status()
     finally:
         db.close()
+
+
+def _run_daily_kline_sync_guarded(*, run_after: str, workers: int) -> dict[str, Any]:
+    try:
+        return run_daily_kline_sync_once(run_after=run_after, workers=workers)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        logger.exception("[daily-kline-sync] 顶层异常，线程将继续重试: %s", error)
+        _set_state(
+            running=False,
+            status="failed",
+            last_checked_at=local_now_iso(),
+            last_error=error,
+        )
+        return get_daily_kline_sync_status()
+
+
+def _retry_ready_for_target(state: dict[str, Any], target: date, retry_interval_sec: int) -> bool:
+    """A new market date must never inherit the previous date's retry throttle."""
+    if str(state.get("target_date") or "") != str(target):
+        return True
+    status = str(state.get("status") or "")
+    if status == "completed":
+        warmup_status = str((state.get("factor_warmup") or {}).get("status") or "")
+        if warmup_status in {"completed", "already_completed", "disabled", "skipped_no_candidates"}:
+            return False
+    elif status not in {"failed", "partial", "coverage_unknown"}:
+        return True
+    last_attempt = state.get("last_attempt_at") or ""
+    if not last_attempt:
+        return True
+    try:
+        return (local_now() - datetime.fromisoformat(last_attempt)).total_seconds() >= retry_interval_sec
+    except (TypeError, ValueError):
+        return True
 
 
 def start_daily_kline_sync(
@@ -503,15 +641,8 @@ def start_daily_kline_sync(
     def loop() -> None:
         while not _stop_event.is_set():
             state = get_daily_kline_sync_status()
-            last_attempt = state.get("last_attempt_at") or ""
-            retry_ready = True
-            if last_attempt:
-                try:
-                    retry_ready = (local_now() - datetime.fromisoformat(last_attempt)).total_seconds() >= retry_interval_sec
-                except ValueError:
-                    pass
-            if retry_ready:
-                run_daily_kline_sync_once(run_after=run_after, workers=workers)
+            if _retry_ready_for_target(state, _expected_target_date(), retry_interval_sec):
+                _run_daily_kline_sync_guarded(run_after=run_after, workers=workers)
             _stop_event.wait(check_interval_sec)
         _set_state(running=False, status="stopped")
 

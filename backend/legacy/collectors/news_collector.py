@@ -330,7 +330,19 @@ def _parse_news_timestamp(value) -> float:
 
 def _is_in_collection_window(value, window_start: datetime, window_end: datetime) -> bool:
     ts = _parse_news_timestamp(value)
-    return ts == 0 or window_start.timestamp() <= ts <= window_end.timestamp()
+    return bool(ts and window_start.timestamp() <= ts <= window_end.timestamp())
+
+
+def _annotate_news_time(item: Dict) -> float:
+    """Keep unknown publish time visible, but never pass it as fresh news."""
+    raw = item.get("pub_time", "")
+    ts = _parse_news_timestamp(raw)
+    if ts:
+        item["time_quality"] = str(item.get("time_quality") or "source_provided")
+    else:
+        item["pub_time"] = str(raw or "").strip()
+        item["time_quality"] = "unparseable" if item["pub_time"] else "missing"
+    return ts
 
 
 class NewsCollector:
@@ -402,6 +414,7 @@ class NewsCollector:
             cached_count = 0
             fresh_count = 0
             used_cached_fallback = False
+            cache_updated = False
             try:
                 logger.info(f"  [{name}] 开始采集")
                 # 缓存是增量采集的种子，不是“当天永不再拉”的终止条件。
@@ -428,13 +441,13 @@ class NewsCollector:
                         )
                         unique[key] = item
                     items = list(unique.values())
-                    if fresh:
-                        _save_cache(name, items)
+                    cache_updated = bool(fresh)
 
                 for item in items:
                     item.setdefault("source",   name)
-                    item.setdefault("pub_time", _today_str() + " 00:00:00")
+                    item.setdefault("pub_time", "")
                     item.setdefault("url",      "")
+                    _annotate_news_time(item)
                     evidence = _source_evidence_metadata(item.get("source", ""))
                     if not item.get("source_type"):
                         item["source_type"] = evidence["source_type"]
@@ -456,6 +469,8 @@ class NewsCollector:
                         )
                     except (TypeError, ValueError):
                         item["source_count"] = max(1, len(item["merged_sources"]))
+                if cache_updated:
+                    _save_cache(name, items)
                 elapsed = time.time() - started_at
                 timestamped = [
                     (_parse_news_timestamp(item.get("pub_time", "")), item)
@@ -489,6 +504,7 @@ class NewsCollector:
                     "count": in_window_count,
                     "fetched_count": fresh_count,
                     "fresh_count": in_window_count,
+                    "unparseable_count": len(items) - len(parseable),
                     "total_available_count": len(items),
                     "cached_count": cached_count,
                     "baseline_count": round(baseline, 1),
@@ -555,9 +571,7 @@ class NewsCollector:
         for item in unique:
             ts = _parse_news_timestamp(item.get("pub_time", ""))
             if ts == 0:
-                # 时间字段无法解析 → 视为可疑数据，记录但保留（避免误丢）
                 unparseable_count += 1
-                fresh.append(item)
             elif _is_in_collection_window(item.get("pub_time", ""), self.window_start, self.window_end):
                 fresh.append(item)
             else:
@@ -567,7 +581,7 @@ class NewsCollector:
             f"  [汇总] 原始:{len(all_news)} → 低价值过滤:{prefilter_drop} "
             f"→ 跨渠道去重后:{len(unique)}(合并重复:{duplicate_count}) → 时效过滤后:{len(fresh)} "
             f"（窗口{self.window_start:%Y-%m-%d %H:%M}~{self.window_end:%Y-%m-%d %H:%M}外:"
-            f"{stale_count} | 时间无法解析保留:{unparseable_count}）"
+            f"{stale_count} | 时间无法解析排除:{unparseable_count}）"
         )
         warning_statuses = {
             "empty", "failed", "degraded_cache", "low", "stale", "unparseable", "incomplete",
@@ -604,7 +618,7 @@ class NewsCollector:
                 t //= 1000
             return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
-            return _today_str() + " 00:00:00"
+            return ""
 
     # ────────────────────────────────────────────────────────────
     # 渠道1：东方财富快讯
@@ -641,7 +655,7 @@ class NewsCollector:
                 news.append({
                     "title":    title,
                     "content":  g(row, "新闻内容", "content", "摘要", default=title),
-                    "pub_time": g(row, "发布时间", "pub_time", "time", default=_today_str()),
+                    "pub_time": g(row, "发布时间", "pub_time", "time", default=""),
                     "source":   "东方财富",
                     "url":      g(row, "新闻链接", "url", "link"),
                 })
@@ -688,7 +702,7 @@ class NewsCollector:
             news.append({
                 "title":    title,
                 "content":  content or title,
-                "pub_time": g(row, *time_keys, default=_today_str()),
+                "pub_time": g(row, *time_keys, default=""),
                 "source":   source,
                 "url":      g(row, *url_keys),
             })
@@ -754,7 +768,7 @@ class NewsCollector:
                         news.append({
                             "title":    title,
                             "content":  g(row, "内容", "content", "摘要", default=title),
-                            "pub_time": g(row, "发布时间", "time", "pub_time", default=_today_str()),
+                            "pub_time": g(row, "发布时间", "time", "pub_time", default=""),
                             "source":   "同花顺",
                             "url":      g(row, "链接", "url"),
                         })
@@ -799,7 +813,7 @@ class NewsCollector:
                     news.append({
                         "title":    title,
                         "content":  (item.get("digest") or item.get("content") or title).strip(),
-                        "pub_time": str(ctime_raw)[:19] if ctime_raw else _today_str(),
+                        "pub_time": str(ctime_raw)[:19] if ctime_raw else "",
                         "source":   "同花顺",
                         "url":      item.get("url", ""),
                     })
@@ -880,7 +894,7 @@ class NewsCollector:
             try:
                 pub_time = datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
-                pub_time = _today_str() + " 00:00:00"
+                pub_time = ""
             news.append({
                 "title":    display,
                 "content":  content or display,
@@ -1085,8 +1099,7 @@ class NewsCollector:
                     continue
                 code  = str(item.get("SECCODE", item.get("secCode", "")))
                 name  = str(item.get("SECNAME", item.get("secName", "")))
-                ptime = str(item.get("PUBLISHTIME",
-                                     item.get("publishTime", _today_str())))[:19]
+                ptime = str(item.get("PUBLISHTIME", item.get("publishTime", "")))[:19]
                 news.append({
                     "title":    f"【深交所公告】{name}({code}): {title}",
                     "content":  title,
@@ -1146,7 +1159,7 @@ class NewsCollector:
                 continue
             code = g(row, code_col) if code_col else ""
             name = g(row, name_col) if name_col else ""
-            date = g(row, date_col, default=_today_str()) if date_col else _today_str()
+            date = g(row, date_col, default="") if date_col else ""
             if len(date) == 8 and date.isdigit():
                 date = f"{date[:4]}-{date[4:6]}-{date[6:]} 00:00:00"
             elif len(date) == 10:
@@ -1207,7 +1220,7 @@ class NewsCollector:
                     org    = item.get("orgSName") or item.get("orgName") or ""
                     ptime_raw = (item.get("publishDate") or "")[:19]
                     # publishDate 形如 "2026-05-03 00:00:00.000"
-                    ptime = ptime_raw if ptime_raw else (_today_str() + " 00:00:00")
+                    ptime = ptime_raw
                     news.append({
                         "title":    f"【研报】{org}对{stock}评级{rating}: {title}",
                         "content":  f"{stock} {title} 评级:{rating} 机构:{org}",
@@ -1227,7 +1240,7 @@ class NewsCollector:
     def _collect_tradingeasy_reports(self) -> List[Dict]:
         from collectors.tradingeasy_collector import TradingEasyCollector
 
-        return TradingEasyCollector().collect()
+        return TradingEasyCollector().collect(self.window_start, self.window_end)
 
     # ────────────────────────────────────────────────────────────
     # 渠道12：Alpha Vantage 全球财经新闻 + 情感分析（需 API Key）
@@ -1267,7 +1280,7 @@ class NewsCollector:
                 try:
                     pub_time = datetime.strptime(raw_time[:15], "%Y%m%dT%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
                 except Exception:
-                    pub_time = _today_str() + " 00:00:00"
+                    pub_time = ""
                 sentiment = item.get("overall_sentiment_label", "")
                 source    = item.get("source", "AlphaVantage")
                 # 把情感标签附加到标题，方便 AI 快速判断信号方向
@@ -1348,7 +1361,7 @@ class NewsCollector:
                 news.append({
                     "title":    title,
                     "content":  g(row, "content", "内容", default=title)[:500],
-                    "pub_time": g(row, "pub_time", "datetime", default=_today_str()),
+                    "pub_time": g(row, "pub_time", "datetime", default=""),
                     "source":   "Tushare/" + g(row, "src", default="sina"),
                     "url":      g(row, "url"),
                 })

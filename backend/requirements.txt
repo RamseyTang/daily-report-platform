@@ -3,12 +3,12 @@ fastapi>=0.110.0
 uvicorn[standard]>=0.27.0
 pydantic-settings>=2.0.0
 sqlalchemy>=2.0.0
-alembic>=1.13.0
 
 # Legacy dependencies
 openai>=1.30.0
 akshare==1.18.64
 adata>=2.9.5
+tushare>=1.4.0
 requests>=2.31.0
 feedparser>=6.0.0
 pandas>=2.0.0

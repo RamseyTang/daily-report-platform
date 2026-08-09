@@ -397,4 +397,78 @@ def get_scoring_config_dict(db: Session) -> dict:
     result = {}
     for k, v in configs.items():
         result[k] = v.get("value")
+    # 历史库可能还没有这两个配置行；主流程仍要使用数据库配置的默认值。
+    result.update(get_current_scoring_thresholds(db))
     return result
+
+
+def _coerce_scoring_threshold(value) -> Optional[float]:
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return None
+    return threshold if threshold >= 0 else None
+
+
+def get_current_scoring_thresholds(db: Session) -> dict:
+    """读取当前数据库评分阈值，并兼容缺失的历史配置行。"""
+    thresholds = {}
+    for key in ("high_value_threshold", "mid_value_threshold"):
+        full_key = f"scoring.{key}"
+        value = _coerce_scoring_threshold(get_config(db, full_key))
+        if value is None:
+            value = float(DEFAULT_CONFIGS[full_key]["value"])
+        thresholds[key] = value
+    return thresholds
+
+
+def get_effective_scoring_thresholds(db: Session, run_id: Optional[int] = None) -> dict:
+    """返回 run 实际使用的新闻阈值；没有持久化快照时明确回退当前配置。"""
+    current = get_current_scoring_thresholds(db)
+    if not run_id:
+        return {**current, "source": "current_config_fallback"}
+
+    from app.models.analysis import AnalysisRun
+
+    run = db.get(AnalysisRun, run_id)
+    if run:
+        high = _coerce_scoring_threshold(run.high_value_threshold)
+        mid = _coerce_scoring_threshold(run.mid_value_threshold)
+        if high is not None and mid is not None:
+            return {
+                "high_value_threshold": high,
+                "mid_value_threshold": mid,
+                "source": "run_snapshot",
+            }
+
+    # 手动评分任务的 input_json 是与 run 绑定、会持久化的评分配置快照。
+    from app.models.manual_ai import ManualAITask
+
+    tasks = (
+        db.query(ManualAITask)
+          .filter(
+              ManualAITask.run_id == run_id,
+              ManualAITask.task_type == "pipeline_scoring",
+          )
+          .order_by(ManualAITask.id.desc())
+          .all()
+    )
+    for task in tasks:
+        try:
+            payload = json.loads(task.input_json or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        scoring_config = payload.get("scoring_config") if isinstance(payload, dict) else None
+        snapshot = scoring_config.get("thresholds") if isinstance(scoring_config, dict) else None
+        if not isinstance(snapshot, dict):
+            continue
+        high = _coerce_scoring_threshold(snapshot.get("high_value_threshold"))
+        mid = _coerce_scoring_threshold(snapshot.get("mid_value_threshold"))
+        if high is not None and mid is not None:
+            return {
+                "high_value_threshold": high,
+                "mid_value_threshold": mid,
+                "source": "run_snapshot",
+            }
+
+    return {**current, "source": "current_config_fallback"}

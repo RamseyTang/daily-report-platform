@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from app.services.pattern_scan_service import _backtest_one_stock
+from app.services.pattern_scan_service import _backtest_one_stock, _summarize_backtest
 
 
 def test_ma_retest_backtest_enters_next_open_and_takes_profit():
@@ -48,3 +48,37 @@ def test_ma_retest_backtest_enters_next_open_and_takes_profit():
     assert trades[0]["entry_date"] == rows[28]["date"]
     assert trades[0]["exit_reason"] == "take_profit"
     assert trades[0]["pnl_pct"] == 5.0
+
+
+def test_backtest_summary_is_explicitly_signal_theoretical():
+    summary = _summarize_backtest([
+        {"pnl_pct": 10.0, "exit_date": "2026-01-02", "hold_days": 2},
+        {"pnl_pct": -5.0, "exit_date": "2026-01-03", "hold_days": 2},
+    ])
+
+    assert summary["signal_compounded_return_pct"] == 4.5
+    assert summary["signal_sequence_max_drawdown_pct"] == -5.0
+    assert "total_return_pct" not in summary
+    assert "max_drawdown_pct" not in summary
+
+
+def test_backtest_result_marks_latest_pool_survivorship_bias(app_module, db, monkeypatch):
+    from app.services import pattern_scan_service
+
+    monkeypatch.setattr(
+        pattern_scan_service,
+        "_load_snapshot_stocks",
+        lambda db, **kwargs: (date(2026, 7, 31), [{"code": "000001", "name": "测试"}]),
+    )
+    monkeypatch.setattr(
+        pattern_scan_service,
+        "_history_from_local_range",
+        lambda *args: ([], "000001: K线缺口", {}),
+    )
+
+    result = pattern_scan_service.backtest_ma_retest(db, periods=[20], years=1)
+
+    assert result["statistics_basis"] == "independent_signal_theoretical"
+    assert result["portfolio_accounting"] is False
+    assert result["survivorship_bias"] is True
+    assert "幸存者偏差" in result["survivorship_bias_warning"]

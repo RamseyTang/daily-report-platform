@@ -63,6 +63,108 @@ def test_v35_upgrades_v34_live_account_idempotently(app_module, tmp_path, monkey
     assert "strategy_profile" in columns
 
 
+def test_v39_versions_legacy_klines_without_destroying_rows(app_module, tmp_path, monkeypatch):
+    from app import database
+
+    migration_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v38.db'}")
+    with migration_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE stock_klines ("
+            "id INTEGER PRIMARY KEY, code TEXT NOT NULL, name TEXT, date DATE NOT NULL, "
+            "year INTEGER NOT NULL, open FLOAT, high FLOAT, low FLOAT, close FLOAT, "
+            "volume BIGINT, change_pct FLOAT, source TEXT, created_at DATETIME, updated_at DATETIME, "
+            "UNIQUE(date, code))"
+        ))
+        conn.execute(text(
+            "INSERT INTO stock_klines(id, code, date, year, close, source) "
+            "VALUES(7, '000001', '2026-07-31', 2026, 10.5, 'legacy_stock_universe')"
+        ))
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO _schema_version(key, value) VALUES('current', 38)"
+        ))
+
+    monkeypatch.setattr(database, "engine", migration_engine)
+    database._migrate_runtime_columns()
+    database._migrate_runtime_columns()
+
+    inspector = inspect(migration_engine)
+    columns = {column["name"] for column in inspector.get_columns("stock_klines")}
+    with migration_engine.begin() as conn:
+        legacy = conn.execute(text(
+            "SELECT id, close, adjustment_basis, source_dataset_version, is_active "
+            "FROM stock_klines WHERE id = 7"
+        )).one()
+        conn.execute(text(
+            "INSERT INTO stock_klines(code, date, year, close, adjustment_basis, "
+            "source_dataset_version, is_active) VALUES "
+            "('000001', '2026-07-31', 2026, 11.0, 'qfq', 'cn_daily_qfq_v1', 1)"
+        ))
+    with pytest.raises(IntegrityError):
+        with migration_engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO stock_klines(code, date, year, close, adjustment_basis, "
+                "source_dataset_version, is_active) VALUES "
+                "('000001', '2026-07-31', 2026, 12.0, 'qfq', 'cn_daily_qfq_v1', 1)"
+            ))
+
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+    assert {"adjustment_basis", "source_dataset_version", "is_active"} <= columns
+    assert tuple(legacy) == (7, 10.5, "legacy_unknown", "legacy_v1", 0)
+
+
+def test_v40_adds_run_scoring_threshold_snapshot_columns(app_module, tmp_path, monkeypatch):
+    from app import database
+
+    migration_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v39.db'}")
+    with migration_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE analysis_runs (id INTEGER PRIMARY KEY, run_date DATE NOT NULL)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO _schema_version(key, value) VALUES('current', 39)"
+        ))
+
+    monkeypatch.setattr(database, "engine", migration_engine)
+    database._migrate_runtime_columns()
+    database._migrate_runtime_columns()
+
+    columns = {column["name"] for column in inspect(migration_engine).get_columns("analysis_runs")}
+    assert {"high_value_threshold", "mid_value_threshold"} <= columns
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+
+def test_v41_adds_active_kline_lookup_index(app_module, tmp_path, monkeypatch):
+    from app import database
+
+    migration_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v40.db'}")
+    with migration_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE stock_klines ("
+            "id INTEGER PRIMARY KEY, code TEXT NOT NULL, date DATE NOT NULL, "
+            "is_active BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO _schema_version(key, value) VALUES('current', 40)"
+        ))
+
+    monkeypatch.setattr(database, "engine", migration_engine)
+    database._migrate_runtime_columns()
+    database._migrate_runtime_columns()
+
+    indexes = {index["name"] for index in inspect(migration_engine).get_indexes("stock_klines")}
+    assert "ix_stock_klines_active_code_date" in indexes
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+
 def test_migrate_is_idempotent(app_module):
     """重复跑 _migrate_runtime_columns 不应改变版本号或破坏 schema"""
     from app.database import _migrate_runtime_columns, _get_schema_version, SCHEMA_HEAD
@@ -665,4 +767,35 @@ def test_v36_adds_structured_live_t_accounting_columns(
         "fees", "slippage", "strategy_bucket", "t_matched_quantity", "t_cycle_id",
     } <= trade_columns
     assert "ix_live_trades_t_cycle_id" in indexes
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+
+def test_v42_deactivates_unverified_short_kline_dataset(app_module, tmp_path, monkeypatch):
+    import app.database as database
+
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v42.db'}")
+    with isolated_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 41)"))
+        conn.execute(text(
+            "CREATE TABLE stock_klines (id INTEGER PRIMARY KEY, code TEXT NOT NULL, "
+            "date DATE NOT NULL, is_active BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+        conn.execute(text(
+            "INSERT INTO stock_klines(id, code, date, is_active) VALUES "
+            "(1, 'NEW001', '2026-08-06', 1), (2, 'NEW001', '2026-08-07', 1)"
+        ))
+
+    monkeypatch.setattr(database, "engine", isolated_engine)
+    database._migrate_runtime_columns()
+
+    with isolated_engine.connect() as conn:
+        columns = {row[1] for row in conn.execute(text("PRAGMA table_info(stock_klines)"))}
+        active = conn.execute(text(
+            "SELECT SUM(CASE WHEN is_active THEN 1 ELSE 0 END) FROM stock_klines"
+        )).scalar_one()
+    assert {"short_history_verified", "verified_listing_date", "verification_source"} <= columns
+    assert active == 0
     assert database._get_schema_version() == database.SCHEMA_HEAD

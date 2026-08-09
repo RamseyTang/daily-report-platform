@@ -18,7 +18,12 @@ from app.database import SessionLocal, get_db
 from app.models.snapshot import StockSnapshot
 from app.schemas.common import ApiResponse
 from app.services.daily_kline_sync import get_daily_kline_sync_status
-from app.services.pattern_scan_service import backtest_ma_retest, ensure_local_klines_for_scan, scan_ma_retest
+from app.services.pattern_scan_service import (
+    _summarize_backtest,
+    backtest_ma_retest,
+    ensure_local_klines_for_scan,
+    scan_ma_retest,
+)
 from app.utils.auth import require_admin
 
 
@@ -144,7 +149,12 @@ def _build_partial_result(job: dict, status: str | None = None) -> dict:
     errors = list(job.get("partial_errors") or [])
     kline_result = job.get("kline_result") if isinstance(job.get("kline_result"), dict) else {}
 
-    if not params.get("include_all_matches", False):
+    is_backtest = job.get("kind") == "backtest"
+    if is_backtest:
+        items.sort(key=lambda x: (x.get("exit_date") or "", float(x.get("pnl_pct") or 0)), reverse=True)
+        limit = max(1, min(int(params.get("trade_limit") or 500), 5000))
+        items = items[:limit]
+    elif not params.get("include_all_matches", False):
         best_by_code = {}
         for item in items:
             old = best_by_code.get(item.get("code"))
@@ -152,20 +162,22 @@ def _build_partial_result(job: dict, status: str | None = None) -> dict:
                 best_by_code[item.get("code")] = item
         items = list(best_by_code.values())
 
-    items.sort(key=lambda x: (float(x.get("score") or 0), float(x.get("volume") or 0)), reverse=True)
-    limit = int(params.get("limit") or 200)
-    if limit > 0:
-        items = items[:min(limit, 1000)]
+    if not is_backtest:
+        items.sort(key=lambda x: (float(x.get("score") or 0), float(x.get("volume") or 0)), reverse=True)
+        limit = int(params.get("limit") or 200)
+        if limit > 0:
+            items = items[:min(limit, 1000)]
 
     scanned = int(job.get("scanned") or len(job.get("completed_codes") or []))
     total = int(job.get("total_stocks") or scanned)
     elapsed = round(time.time() - float(job.get("started_ts") or time.time()), 2)
-    label = "扫描中"
+    word = "回测" if is_backtest else "扫描"
+    label = f"{word}中"
     if status == "failed":
-        label = "扫描失败，已保留断点"
+        label = f"{word}失败，已保留断点"
     elif status == "completed":
-        label = "扫描完成"
-    return {
+        label = f"{word}完成"
+    result = {
         "items": items,
         "total": len(items),
         "scanned": scanned,
@@ -185,6 +197,19 @@ def _build_partial_result(job: dict, status: str | None = None) -> dict:
         "kline_warning": kline_result.get("kline_warning", ""),
         "message": f"{label}：已扫描 {scanned}/{total} 只，当前命中 {len(items)} 条",
     }
+    if is_backtest:
+        result.update({
+            "summary": _summarize_backtest(list(job.get("partial_items") or [])),
+            "statistics_basis": "independent_signal_theoretical",
+            "portfolio_accounting": False,
+            "survivorship_bias": True,
+            "universe_basis": "latest_snapshot_survivors",
+            "survivorship_bias_warning": (
+                "回测使用最新快照股票池，未纳入历史退市或已退出当前股票池的证券，"
+                "存在显著幸存者偏差；结果仅用于信号研究。"
+            ),
+        })
+    return result
 
 
 def _mark_stale_running_jobs(max_idle_seconds: int = JOB_MAX_IDLE_SECONDS):
@@ -235,18 +260,22 @@ def _set_job(job_id: str, **updates):
         job = _ma_retest_jobs.get(job_id)
         if not job:
             return
+        persist = updates.pop("_persist", True)
         if job.get("status") in {"completed", "failed"} and not updates.pop("_force", False):
             return
         job.update(updates)
         job["updated_ts"] = time.time()
         job["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _persist_jobs_locked()
+        if persist:
+            _persist_jobs_locked()
 
 
-def _find_resume_source(params: dict) -> dict | None:
+def _find_resume_source(params: dict, kind: str = "scan") -> dict | None:
     candidates = []
     for job in _ma_retest_jobs.values():
         if job.get("status") != "failed":
+            continue
+        if str(job.get("kind") or "scan") != kind:
             continue
         if job.get("params") != params:
             continue
@@ -310,7 +339,56 @@ def _update_partial_job(
             "updated_ts": time.time(),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         })
-        if done % 25 == 0 or matches or err or done >= total:
+        if done % 25 == 0 or done >= total:
+            _persist_jobs_locked()
+
+
+def _update_backtest_job(
+    job_id: str,
+    stock: dict,
+    trades: list[dict],
+    err: str,
+    done: int,
+    total: int,
+):
+    code = str(stock.get("code") or "")
+    label = f"{stock.get('name', '')}({code})" if code else ""
+    pct = round(done / total * 100, 1) if total else 0
+    with _jobs_lock:
+        job = _ma_retest_jobs.get(job_id)
+        if not job or job.get("status") != "running":
+            return
+        completed_codes = list(job.get("completed_codes") or [])
+        if code and code not in completed_codes:
+            completed_codes.append(code)
+        partial_items = list(job.get("partial_items") or [])
+        partial_items.extend(trades or [])
+        partial_errors = list(job.get("partial_errors") or [])
+        if err:
+            partial_errors.append(err)
+        job.update({
+            "completed_codes": completed_codes,
+            "partial_items": partial_items,
+            "partial_errors": partial_errors,
+            "scanned": done,
+            "total_stocks": total,
+            "progress": round(50 + pct / 2, 1),
+            "stage_progress": pct,
+            "current_stage": "backtest",
+            "stage_label": "独立信号理论回测",
+            "current": label,
+            "result": _build_partial_result({
+                **job,
+                "completed_codes": completed_codes,
+                "partial_items": partial_items,
+                "partial_errors": partial_errors,
+                "scanned": done,
+                "total_stocks": total,
+            }, "running"),
+            "updated_ts": time.time(),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        })
+        if done % 25 == 0 or done >= total:
             _persist_jobs_locked()
 
 
@@ -351,7 +429,7 @@ def _update_kline_job(
             "updated_ts": time.time(),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         })
-        if done % 25 == 0 or err or done >= total:
+        if done % 25 == 0 or done >= total:
             _persist_jobs_locked()
 
 
@@ -372,6 +450,7 @@ def _run_ma_retest_job(job_id: str, params: dict):
             current_stage="scan",
             stage_label="本地形态扫描",
             current=label,
+            _persist=False,
         )
 
     def stock_done(stock: dict, matches: list[dict], err: str, done: int, total: int):
@@ -393,6 +472,7 @@ def _run_ma_retest_job(job_id: str, params: dict):
             current_stage=stage,
             stage_label="K线本地入库",
             current=label,
+            _persist=False,
         )
 
     def kline_done(stock: dict, inserted: int, updated: int, err: str, done: int, total: int):
@@ -468,9 +548,13 @@ def _run_ma_retest_backtest_job(job_id: str, params: dict):
             progress=round(50 + pct / 2, 1),
             stage_progress=pct,
             current_stage="backtest",
-            stage_label="策略回测",
+            stage_label="独立信号理论回测",
             current=label,
+            _persist=False,
         )
+
+    def stock_done(stock: dict, trades: list[dict], err: str, done: int, total: int):
+        _update_backtest_job(job_id, stock, trades, err, done, total)
 
     def kline_progress(done: int, total: int, stock: dict, stage: str):
         pct = round(done / total * 100, 1) if total else 0
@@ -486,6 +570,7 @@ def _run_ma_retest_backtest_job(job_id: str, params: dict):
             current_stage=stage,
             stage_label="K线本地入库",
             current=label,
+            _persist=False,
         )
 
     def kline_done(stock: dict, inserted: int, updated: int, err: str, done: int, total: int):
@@ -501,6 +586,9 @@ def _run_ma_retest_backtest_job(job_id: str, params: dict):
             with _jobs_lock:
                 job = _ma_retest_jobs.get(job_id) or {}
                 kline_done_codes = list(job.get("kline_done_codes") or [])
+                skip_codes = list(job.get("completed_codes") or [])
+                initial_items = list(job.get("partial_items") or [])
+                initial_errors = list(job.get("partial_errors") or [])
             kline_result = ensure_local_klines_for_scan(
                 db,
                 progress_cb=kline_progress,
@@ -514,11 +602,19 @@ def _run_ma_retest_backtest_job(job_id: str, params: dict):
                 kline_result=kline_result,
                 latest_snapshot_date=kline_result.get("latest_snapshot_date", ""),
                 current_stage="backtest",
-                stage_label="策略回测",
+                stage_label="独立信号理论回测",
                 current="K线入库完成，开始回测",
                 progress=max(50, float((_ma_retest_jobs.get(job_id) or {}).get("progress") or 0)),
             )
-            result = backtest_ma_retest(db, progress_cb=progress, **params)
+            result = backtest_ma_retest(
+                db,
+                progress_cb=progress,
+                stock_done_cb=stock_done,
+                skip_codes=skip_codes,
+                initial_items=initial_items,
+                initial_errors=initial_errors,
+                **params,
+            )
         _set_job(
             job_id,
             status="completed",
@@ -531,6 +627,10 @@ def _run_ma_retest_backtest_job(job_id: str, params: dict):
             finished_at=datetime.now().isoformat(timespec="seconds"),
         )
     except Exception as e:
+        with _jobs_lock:
+            job = _ma_retest_jobs.get(job_id)
+            if job:
+                job["result"] = _build_partial_result(job, "failed")
         _set_job(
             job_id,
             status="failed",
@@ -557,7 +657,7 @@ def start_ma_retest_job(body: MARetestScanRequest):
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     params = body.model_dump()
-    resume_source = _find_resume_source(params)
+    resume_source = _find_resume_source(params, "scan")
     kline_done_codes = list(resume_source.get("kline_done_codes") or []) if resume_source else []
     completed_codes = list(resume_source.get("completed_codes") or []) if resume_source else []
     partial_items = list(resume_source.get("partial_items") or []) if resume_source else []
@@ -635,29 +735,63 @@ def start_ma_retest_backtest_job(body: MARetestBacktestRequest):
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     params = body.model_dump()
+    resume_source = _find_resume_source(params, "backtest")
+    kline_done_codes = list(resume_source.get("kline_done_codes") or []) if resume_source else []
+    completed_codes = list(resume_source.get("completed_codes") or []) if resume_source else []
+    partial_items = list(resume_source.get("partial_items") or []) if resume_source else []
+    partial_errors = list(resume_source.get("partial_errors") or []) if resume_source else []
+    kline_errors = list(resume_source.get("kline_errors") or []) if resume_source else []
+    total_stocks = int(resume_source.get("total_stocks") or resume_source.get("kline_total") or 0) if resume_source else 0
+    if completed_codes and total_stocks:
+        progress = round(50 + len(completed_codes) / total_stocks * 50, 1)
+        current_stage = "backtest"
+        stage_label = "独立信号理论回测"
+        current = "从回测断点续跑"
+        stage_progress = round(len(completed_codes) / total_stocks * 100, 1)
+    elif kline_done_codes and total_stocks:
+        progress = round(len(kline_done_codes) / total_stocks * 50, 1)
+        current_stage = "kline_fetch"
+        stage_label = "K线本地入库"
+        current = "从K线入库断点续跑"
+        stage_progress = round(len(kline_done_codes) / total_stocks * 100, 1)
+    else:
+        progress = 0
+        current_stage = "kline_fetch"
+        stage_label = "K线本地入库"
+        current = "准备入库K线"
+        stage_progress = 0
     with _jobs_lock:
         _ma_retest_jobs[job_id] = {
             "job_id": job_id,
             "kind": "backtest",
             "status": "running",
-            "progress": 0,
-            "stage_progress": 0,
-            "current_stage": "kline_fetch",
-            "stage_label": "K线本地入库",
-            "scanned": 0,
-            "total_stocks": 0,
-            "current": "准备入库K线",
+            "progress": progress,
+            "stage_progress": stage_progress,
+            "current_stage": current_stage,
+            "stage_label": stage_label,
+            "scanned": len(completed_codes) or len(kline_done_codes),
+            "total_stocks": total_stocks,
+            "current": current,
             "params": params,
             "result": None,
             "error": "",
-            "kline_done_codes": [],
-            "kline_errors": [],
+            "resumed": bool(resume_source),
+            "resumed_from": resume_source.get("job_id") if resume_source else "",
+            "kline_done_codes": kline_done_codes,
+            "kline_errors": kline_errors,
+            "kline_scanned": len(kline_done_codes),
+            "kline_total": total_stocks,
+            "completed_codes": completed_codes,
+            "partial_items": partial_items,
+            "partial_errors": partial_errors,
             "started_ts": now,
             "updated_ts": now,
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "finished_at": "",
         }
+        if resume_source:
+            _ma_retest_jobs[job_id]["result"] = _build_partial_result(_ma_retest_jobs[job_id], "running")
         _persist_jobs_locked()
     thread = threading.Thread(target=_run_ma_retest_backtest_job, args=(job_id, params), daemon=True)
     thread.start()

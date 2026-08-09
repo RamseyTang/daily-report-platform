@@ -122,8 +122,8 @@
         <div class="control-block">
           <label>买入方式</label>
           <el-select v-model="form.entry_timing" style="width: 150px">
-            <el-option label="次日开盘" value="next_open" />
-            <el-option label="信号收盘" value="signal_close" />
+            <el-option label="次日开盘（理论）" value="next_open" />
+            <el-option label="信号收盘（理论）" value="signal_close" />
           </el-select>
         </div>
         <div class="control-block">
@@ -151,8 +151,8 @@
           <el-input-number v-model="form.trade_limit" :min="1" :max="5000" :step="100" />
         </div>
         <div class="control-block action-block">
-          <label>策略回测</label>
-          <el-button type="warning" :loading="loading" @click="backtest">近 {{ form.years }} 年全市场回测</el-button>
+          <label>信号研究</label>
+          <el-button type="warning" :loading="loading" @click="backtest">近 {{ form.years }} 年独立信号回测</el-button>
         </div>
       </div>
 
@@ -178,18 +178,28 @@
     </section>
 
     <section class="result-card">
+      <el-alert
+        v-if="backtestMeta.survivorship_bias_warning"
+        :title="backtestMeta.survivorship_bias_warning"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="backtest-warning"
+      />
       <div class="result-head">
         <div>
-          <h3>回测结果</h3>
+          <h3>独立信号理论统计（非账户回测）</h3>
           <p v-if="backtestMeta.message">{{ backtestMeta.message }}；区间 {{ backtestMeta.start_date || '-' }} ~ {{ backtestMeta.latest_snapshot_date || '-' }}</p>
-          <p v-else>配置形态和买卖策略后，点击“回测”查看近年盈亏。</p>
+          <p v-else>各信号独立计算，不模拟现金、仓位、并发持仓、T+1、涨跌停或停牌成交。</p>
         </div>
         <div class="meta-tags">
           <el-tag type="success">交易 {{ backtestSummary.total_trades || 0 }}</el-tag>
           <el-tag type="info">胜率 {{ fmt(backtestSummary.win_rate_pct) }}%</el-tag>
           <el-tag :type="Number(backtestSummary.avg_return_pct || 0) >= 0 ? 'success' : 'danger'">均值 {{ signed(backtestSummary.avg_return_pct) }}%</el-tag>
-          <el-tag :type="Number(backtestSummary.total_return_pct || 0) >= 0 ? 'success' : 'danger'">复利 {{ signed(backtestSummary.total_return_pct) }}%</el-tag>
-          <el-tag type="warning">回撤 {{ signed(backtestSummary.max_drawdown_pct) }}%</el-tag>
+          <el-tag :type="Number(backtestSummary.signal_compounded_return_pct || 0) >= 0 ? 'success' : 'danger'">
+            信号顺序复乘 {{ signed(backtestSummary.signal_compounded_return_pct) }}%
+          </el-tag>
+          <el-tag type="warning">信号序列回撤 {{ signed(backtestSummary.signal_sequence_max_drawdown_pct) }}%</el-tag>
         </div>
       </div>
 
@@ -442,7 +452,9 @@ const pollJob = async (jobId: string, notify = true) => {
       if (!notify) {
         return true
       }
-      if (rows.value.length) {
+      if (job.value.kind === 'backtest') {
+        ElMessage.success(`独立信号回测完成，共 ${backtestMeta.value.total || 0} 笔理论交易`)
+      } else if (rows.value.length) {
         ElMessage.success(`命中 ${rows.value.length} 条形态`)
       } else {
         ElMessage.info('本次没有命中形态')
@@ -598,6 +610,10 @@ onBeforeUnmount(() => {
 .status-copy {
   margin: 6px 0 0;
   color: #64748b;
+}
+
+.backtest-warning {
+  margin: 18px 22px 0;
 }
 
 .hero-card {

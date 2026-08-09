@@ -4,8 +4,8 @@ Updated: 2026-08-09
 
 ## Current Baseline
 
-- Stabilized committed baseline: `abb4ae9`; the August reliability closure is pending thematic commits.
-- The July reliability work and August review closure are being organized into auditable Git commits; do not discard unrelated runtime data or ignored recovery backups.
+- Stabilized committed baseline: `bce6774`; the August reliability closure is organized into the market-data, trigger-accounting, and diagnostics commits immediately preceding it.
+- The July reliability work and August review closure are committed in auditable themes; runtime data and ignored recovery backups remain outside Git.
 - Backend full regression passes after the 2026-08-09 K-line, trigger-audit, and diagnostics changes.
 - Frontend production build passes; the remaining Sass legacy API and bundle-size messages are non-blocking warnings.
 - The run#88 cross-process progress mismatch is closed. Pipeline status now reconciles against the newest persisted run/task state, uses a host-level single-flight lock, and requires explicit resume when a database `pending/running` row has no live worker lock.

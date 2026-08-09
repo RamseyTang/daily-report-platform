@@ -82,8 +82,8 @@
           </el-breadcrumb>
         </div>
         <div class="header-actions">
-          <el-tag :type="tradingStatus.is_trading_day ? 'success' : 'info'" size="small">
-            {{ tradingStatus.is_trading_day ? '交易日' : '非交易日' }}
+          <el-tag :type="tradingStatusType" size="small">
+            {{ tradingStatusLabel }}
           </el-tag>
           <el-tooltip
             :content="tokenStatus.isSet ? `已配置令牌 ${tokenStatus.preview}（点击修改）` : '未配置管理员令牌，点击设置'"
@@ -126,12 +126,23 @@ const route = useRoute()
 const isCollapsed = ref(false)
 const isMobile = ref(false)
 const mobileMenuVisible = ref(false)
-const tradingStatus = ref<any>({ is_trading_day: false })
+const tradingStatus = ref<any>({ is_trading_day: null })
 const pipelineRunning = ref(false)
 const tokenStatus = ref(getAdminTokenStatus())
 
 const currentRoute = computed(() => route.path)
 const currentTitle = computed(() => (route.meta?.title as string) || '')
+const tradingStatusLabel = computed(() => {
+  if (tradingStatus.value?.error) return '交易日异常'
+  if (tradingStatus.value?.is_trading_day === true) return '交易日'
+  if (tradingStatus.value?.is_trading_day === false) return '非交易日'
+  return '交易日未知'
+})
+const tradingStatusType = computed(() => {
+  if (tradingStatus.value?.error) return 'danger'
+  if (tradingStatus.value?.is_trading_day === true) return 'success'
+  return tradingStatus.value?.is_trading_day === false ? 'info' : 'warning'
+})
 
 const updateViewport = () => {
   isMobile.value = window.innerWidth <= 768
@@ -189,7 +200,9 @@ onMounted(async () => {
   try {
     const res: any = await getTradingStatus()
     tradingStatus.value = res
-  } catch {}
+  } catch {
+    tradingStatus.value = { is_trading_day: null, error: '日历服务不可用' }
+  }
   // 检查 pipeline 状态
   try {
     const res: any = await getPipelineStatus()

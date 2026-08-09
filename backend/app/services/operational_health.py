@@ -8,10 +8,12 @@ import threading
 from typing import Any
 
 from app.config import settings
-from app.utils.time_utils import local_now_iso
+from app.utils.time_utils import local_now
 
 _LOCK = threading.Lock()
-HEALTH_FILE = os.path.join(settings.LEGACY_DIR, "data", "operational_health.json")
+HEALTH_FILE = os.getenv("OPERATIONAL_HEALTH_FILE") or os.path.join(
+    settings.LEGACY_DIR, "data", "operational_health.json"
+)
 
 
 def load_operational_health() -> dict[str, Any]:
@@ -35,7 +37,7 @@ def record_operational_health(section: str, value: Any, *, run_id: int | None = 
             except Exception:
                 current = {}
             current[section] = {
-                "recorded_at": local_now_iso(),
+                "recorded_at": local_now().isoformat(timespec="microseconds"),
                 "run_id": run_id,
                 "value": value,
             }

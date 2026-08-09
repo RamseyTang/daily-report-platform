@@ -61,7 +61,16 @@ cd /Users/ramsey/Downloads/daily_reportplatform
 ```bash
 curl -s http://127.0.0.1:8000/api/health
 curl -s http://127.0.0.1:8000/api/pipeline/status
+curl -s -H "X-Admin-Token: $ADMIN_TOKEN" \
+  http://127.0.0.1:8000/api/diagnostics
 ```
+
+工作日流程必须在收盘复盘前、全部 task 完成后各检查一次 `/api/diagnostics`。
+重点核对新闻源、行情快照、日 K、宏观、行业资金流、候选资金流/财务因子、
+分钟监控和 tracker 触发执行审计是否属于本次 `run_id` 与实际行情日期。
+任何新增 `warning/error`、来源名称/信任等级变化、覆盖率明显下降或返回结构异常，
+都必须在当日结论中显式报告并立即定位；不能用中性值补缺，也不能静默切换来源
+后继续给出与正常数据同等置信度的建议。
 
 受保护接口需要 `X-Admin-Token`。终端执行时推荐临时导出：
 
@@ -220,6 +229,11 @@ Codex 操作：
 
 触发方式优先使用前端“收盘复盘”。创建 task 后，Codex 读取 task input，用 Serenity 口径按 thesis 复盘。
 
+工作日创建复盘 task 前必须先读取 `/api/diagnostics`，确认本轮新闻源、行情、
+日 K、宏观、资金流和财务因子健康记录与 `run_id/review_date` 一致。若接口契约、
+来源或覆盖发生变化，先区分临时上游失败、接口改版、权限/限流和本地解析回归；
+影响客观事实的数据异常未澄清前，不生成看似完整的复盘结论。
+
 输出结构建议固定为：
 
 ```json
@@ -313,7 +327,8 @@ curl -s -X POST -H "X-Admin-Token: $ADMIN_TOKEN" \
 9. 对 `live_advice` 输出 JSON，提交并应用，等待系统完成日报推送。
 10. 如用户要求收盘复盘，则处理 `phase_c`。
 11. 如用户要求个股分析，则处理 `stock_analysis`。
-12. 最后汇报：run id、完成到哪一步、生成了哪些 task、是否推送钉钉、是否有 warnings。
+12. 工作日复盘前再次检查 `/api/diagnostics`，异常先定位并在复盘中降低或阻断对应结论。
+13. 最后汇报：run id、完成到哪一步、生成了哪些 task、是否推送钉钉，以及消息源、数据源、分钟监控和触发执行审计的本轮状态。
 
 ## 11. 代码改动后的 Ponytail 复核
 

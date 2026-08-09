@@ -6,11 +6,15 @@ import logging
 import json
 import asyncio
 import queue
+import re
 from datetime import datetime
 from typing import Optional
 
 # 全局 SSE 消息队列 (用于向前端推送日志)
 log_queue: queue.Queue = queue.Queue(maxsize=10000)
+_PERSISTED_INFO_RE = re.compile(
+    r"^\s*(?:\[(?:A|B|C)\d+/\d+\]|\[manual-ai\]|\[续跑\]|流程(?:启动|完成)|等待手动 AI)"
+)
 
 # 当前活跃的 run_id
 _current_run_id: Optional[int] = None
@@ -23,6 +27,13 @@ def set_current_run_id(run_id: Optional[int]):
 
 def get_current_run_id() -> Optional[int]:
     return _current_run_id
+
+
+def _should_persist_record(record: logging.LogRecord) -> bool:
+    """Keep durable diagnostics without committing every informational detail."""
+    if record.levelno >= logging.WARNING:
+        return True
+    return record.levelno >= logging.INFO and bool(_PERSISTED_INFO_RE.search(record.getMessage()))
 
 
 class DBLogHandler(logging.Handler):
@@ -54,7 +65,7 @@ class DBLogHandler(logging.Handler):
                     pass
 
             # 写入数据库
-            if self.session_factory and get_current_run_id():
+            if self.session_factory and get_current_run_id() and _should_persist_record(record):
                 try:
                     from app.models.task_log import TaskLog
                     db = self.session_factory()

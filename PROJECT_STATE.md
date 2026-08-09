@@ -1,12 +1,12 @@
 # Project State
 
-Updated: 2026-08-01
+Updated: 2026-08-09
 
 ## Current Baseline
 
-- Stabilized baseline commit: `1b0c8cb`.
+- Stabilized committed baseline: `abb4ae9`; the August reliability closure is pending thematic commits.
 - The July reliability work and August review closure are being organized into auditable Git commits; do not discard unrelated runtime data or ignored recovery backups.
-- Backend full regression collects and passes 615 tests.
+- Backend full regression passes after the 2026-08-09 K-line, trigger-audit, and diagnostics changes.
 - Frontend production build passes; the remaining Sass legacy API and bundle-size messages are non-blocking warnings.
 - The run#88 cross-process progress mismatch is closed. Pipeline status now reconciles against the newest persisted run/task state, uses a host-level single-flight lock, and requires explicit resume when a database `pending/running` row has no live worker lock.
 
@@ -57,6 +57,41 @@ Updated: 2026-08-01
 - Never delete losing tracker trades or rejected signals to improve metrics, backdate prices, rewrite trigger/position status without an audit trail, count untriggered recommendations as tracker profit, replace missing data with neutral values, or change frontend wording/display to manufacture success. Historical corrections must retain reason, before/after values, source, and correction time.
 
 ## Active Review Gate
+
+The 2026-08-09 market-data integrity and trigger-audit closure has completed implementation, real-data validation, full regression, frontend build, and live startup verification.
+
+- Schema v41 adds the active K-line lookup index `(is_active, code, date DESC)`. Schema v42 persists independently verified short-history evidence (`short_history_verified`, `verified_listing_date`, and `verification_source`) and deactivates legacy short datasets that lack it. The production query plan uses the active lookup index, and application SQLite connections use WAL auto-checkpoint plus a bounded journal-size limit.
+- Tencent and Sina fallback histories calculate `change_pct` from the prior close; each dataset's first row remains `NULL`. The idempotent backfill corrected 2,109,164 rows across 4,995 datasets after creating `backend/data/archive/pre_kline_change_pct_20260809_173125.db`.
+- CNInfo uses one canonical full-market stock request, removes B shares from the A-share universe, preserves BSE legacy-code identities, and classifies Shanghai, Shenzhen, and Beijing explicitly. BSE quotes use the `bj` prefix.
+- BSE history prefers unadjusted Tushare daily bars under the same dataset version used by the close-time incremental updater and merges current/legacy BSE aliases only within one provider. A short dataset can activate or remain active only when Tushare `stock_basic` or `new_share` metadata verifies its listing date and that evidence is persisted; K-line history alone is not accepted as independent listing proof.
+- The prior 54 short active datasets were deliberately deactivated by v42 because their one-off audit was not durable machine evidence. The listing metadata loader is cache-first and atomic, but the shared Tushare endpoint quota remained unavailable during final validation; affected codes stay excluded and visible instead of being guessed as new listings.
+- The latest real snapshot contains 5,399 of 5,409 expected codes: Shanghai 99.87%, Shenzhen 99.89%, Beijing 98.80%, with zero unexpected codes counted toward coverage. Coverage is calculated from the expected-code intersection and must pass per market.
+- Daily K-line coverage is 5,275/5,370 (98.2%) under the stricter v42 rule. The remaining 95 codes have insufficient history without independently available listing metadata and remain a visible `partial` warning; the system skips them instead of fabricating bars or treating observed rows as their own coverage denominator. An unavailable trusted denominator produces `coverage_unknown`, never `completed`, and follows the same one-hour retry throttle as other incomplete states.
+- CNInfo stock-list admission requires a full-market size and exchange mix, uses explicit code priority instead of response order, and never replaces a healthy cache with a partial response. Stock-list refresh is process-single-flight and atomically written, preventing concurrent K-line workers from reading or producing truncated JSON. Historical fallback is limited to a healthy pool no more than seven calendar days old and remains a diagnostics warning; a disk-write failure preserves the healthy remote result in memory and exposes the cache degradation.
+- Trigger execution events now retain microseconds. Legacy second-only evidence in the same second is `evidence_insufficient`, not a proven miss. Trigger audit schema v2 forces stale records to replay; live startup reconciled the latest audit to `ok`.
+- Full backend regression passes 691 tests and the frontend production build passes. Real snapshot validation reports 5,399/5,409 expected codes with zero unexpected codes counted toward coverage. Live diagnostics report database/WAL/pipeline/live prices/trigger monitor/trigger audit/DingTalk health explicitly; source, factor, K-line, candidate, and account-concentration degradations remain visible rather than neutral-filled.
+
+The 2026-08-02 snapshot-persistence and daily-review health closure has completed implementation and full regression.
+
+- Full-market snapshot persistence now uses chunked SQLite conditional upserts in one transaction instead of issuing one query per stock. It preserves row identity, rejects older quotes, prevents an intraday quote from downgrading a final close, and repairs trustworthy updates over legacy rows whose quote time is missing. A 5,100-row temporary SQLite calibration completed insert/update passes in 4.63/5.17 seconds; the previous production symptom was roughly eleven minutes.
+- Trigger/execution replay has one shared run-and-record entry and reads one immutable tracker-state snapshot for candidates, buy evidence, and sell evidence. Every real pipeline completion path records the audit after `completed_at`, with the exact `run_id` and market snapshot date; `manual_waiting` remains excluded. Completed/schema markers distinguish a valid evidence-warning from an audit runtime failure. Startup retries missing, failed, structurally incomplete, stale, future-dated, or pre-completion latest-run audits in a single-flight background thread, so API readiness is not delayed and diagnostics GET remains read-only.
+- Operational-health timestamps retain microseconds, while historical second-precision records remain readable. The current `run#99` audit is bound to market date 2026-07-31 with no triggered-but-not-executed tracker buy or sell; evidence-insufficient rows remain a visible warning.
+- Workday Phase C now carries run-scoped source health for news, industry funds, macro, candidate money-flow/finance factors, and daily K-line coverage. Source arrays are validated as structured rows, so malformed non-empty payloads cannot masquerade as healthy data. Old-run, missing, partial, stale, malformed, or low-trust evidence is visible in automatic prompts, manual task input, persisted retrospect metrics, diagnostics, and the manual-analysis runbook; missing evidence is never filled with a neutral value.
+- Backend full regression collects and passes 657 tests, including a cross-midnight test run. Focused snapshot, trigger-audit, Phase C, startup-reconciliation, and diagnostics checks pass; the 2026-08-02 real `run#99` reconciliation is current, schema-complete, and reports no proven missed tracker execution. Compilation and diff whitespace checks pass, and the final independent re-audit reports no P0/P1/P2 finding.
+
+The 2026-08-01 full-system reliability audit closure has completed implementation, real-database migration rehearsal, full regression, frontend build, and remediation of every independent-audit finding.
+
+- Startup is fail-fast and paired: backend dependency/startup failures stop the launcher, stale PID files are validated, frontend/backend terminate together, production startup no longer enables reload, and the first large schema upgrade has a visible 30-minute readiness window instead of a false 30-second failure.
+- Pipeline reruns preserve completed historical runs, snapshots, recommendations, outcomes, and reports. Only unfinished work is superseded, deleted runs cancel their manual tasks, and task submit/apply paths reject missing or terminal runs.
+- Recommendation and execution prices require a trusted timestamped market snapshot. Provider, memory, and file caches without a trustworthy `quote_at` are rejected; full-market pipeline snapshots require at least 90% trusted timestamps; stale holdings cannot overwrite fresher prices; trade-hour actions use one fresh-quote path and one shared position-cap rule.
+- Schema v38 adds a durable per-webhook live-notification outbox. Each target is retried independently and committed independently with a stable event ID under explicit at-least-once delivery semantics; notification configuration or delivery failure cannot roll back a completed trade. Diagnostics expose pending, failed, and delivered target state.
+- Schema v39 rebuilds K-line storage around explicit adjustment basis, provider-specific dataset version, and active-dataset state. Legacy rows remain preserved but inactive until a validated full adjusted series replaces them. Short fallback responses, mixed/unknown sources, duplicate dates, incomplete coverage, and invalid OHLC cannot become the active backtest dataset.
+- Pattern backtests resume from durable checkpoints, preserve completed work, and are labeled as independent theoretical signal statistics with survivorship-bias and execution-limit caveats rather than account-realized returns.
+- Schema v40 freezes scoring thresholds on each analysis run. Dashboard classification, manual tasks, live advice, and downstream review use the run snapshot instead of mutable current configuration.
+- External news with missing/unparseable timestamps is excluded from a bounded analysis window and remains visible in diagnostics. TradingEasy follows the caller's last-analysis cutoff instead of imposing a second inconsistent window.
+- Runtime logs persist only warnings/errors plus a small milestone allowlist. SQLite maintenance creates an online backup before write-heavy backfills and applies retention only after backup verification.
+- The production database was backed up to `backend/data/archive/pre_schema_v39_v40_20260801_181809.db`, upgraded to schema v40, and passed `PRAGMA quick_check` plus `foreign_key_check`. Its 2,323,173 legacy K-line rows are intentionally inactive pending validated source-specific refresh.
+- Backend full regression passes 629 tests. Frontend production build, Python compilation, shell syntax, dependency-locality, and diff whitespace checks pass. The independent audit's four primary findings and three follow-up boundary findings are fixed; its requested third verification pass could not run because the auditor exhausted its tool quota, so final acceptance relies on the complete regression plus live startup/diagnostics verification. The only backend warning is the unchanged third-party `py_mini_racer` Python 3.14 deprecation; frontend warnings remain the existing Sass legacy API and bundle-size notices.
 
 The 2026-08-01 monthly-plan closure has completed implementation, real-data calibration, full regression, and frontend build.
 

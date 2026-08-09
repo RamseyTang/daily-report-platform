@@ -2,6 +2,14 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 
+def test_operational_health_uses_test_isolated_file(app_module):
+    import os
+    from app.services import operational_health
+
+    assert operational_health.HEALTH_FILE == os.environ["OPERATIONAL_HEALTH_FILE"]
+    assert "daily_report_test_" in operational_health.HEALTH_FILE
+
+
 def test_candidate_factor_health_distinguishes_partial_from_ok():
     from app.services.data_health import classify_candidate_data_health
 
@@ -208,10 +216,12 @@ def test_diagnostics_requires_admin_and_exposes_checks(client, auth_headers):
     assert data["status"] in {"ok", "warning", "error"}
     ids = {row["id"] for row in data["checks"]}
     assert {
-        "database", "snapshot", "live_prices", "news_sources", "market_sources",
+        "database", "database_wal", "snapshot", "live_prices", "news_sources", "market_sources",
         "macro", "factors", "kline_sync", "trigger_monitor",
         "trigger_execution_audit", "factor_warmup",
     } <= ids
+    wal_check = next(row for row in data["checks"] if row["id"] == "database_wal")
+    assert wal_check["details"]["diagnostic_is_read_only"] is True
     candidate_check = next(row for row in data["checks"] if row["id"] == "trigger_candidates")
     assert "terminal_history" in candidate_check["details"]
 
@@ -267,6 +277,185 @@ def test_diagnostics_maps_fully_degraded_factors_to_warning(
     assert check["status"] == "warning"
 
 
+def test_diagnostics_snapshot_and_audit_require_current_reliable_evidence(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.analysis import AnalysisRun
+    from app.models.snapshot import StockSnapshot
+
+    run = AnalysisRun(
+        run_date=date(2026, 8, 1), market_snapshot_date=date(2026, 8, 1),
+        status="completed", started_at=datetime(2026, 8, 1, 9),
+        completed_at=datetime(2026, 8, 1, 16),
+    )
+    db.add(run)
+    db.add(StockSnapshot(
+        date=date(2026, 8, 1), code="000001", name="测试", price=10,
+        is_final=True,
+    ))
+    db.commit()
+    monkeypatch.setattr(
+        diagnostics, "_snapshot_expected_from_facts",
+        lambda: (None, {"expected_source": "unavailable"}),
+    )
+    monkeypatch.setattr(diagnostics, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id - 1,
+            "recorded_at": "2026-08-01T15:00:00",
+            "value": {"audit_date": "2026-07-31", "status": "ok", "counts": {}},
+        },
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    checks = {row["id"]: row for row in response.json()["data"]["checks"]}
+
+    assert checks["snapshot"]["status"] in {"warning", "error"}
+    assert checks["snapshot"]["expected"] is None
+    assert checks["snapshot"]["details"]["coverage_pct"] is None
+    assert checks["trigger_execution_audit"]["status"] == "warning"
+    assert checks["trigger_execution_audit"]["details"]["freshness_issues"]
+
+
+def test_diagnostics_marks_historical_persisted_stock_pool_as_degraded(
+    client, db, auth_headers, monkeypatch, request,
+):
+    from app.api import diagnostics
+    from app.models.live_trading import LiveHolding
+    from app.models.snapshot import StockSnapshot
+
+    codes = {"609997"}
+    codes.update(
+        row.code for row in db.query(LiveHolding).filter(LiveHolding.quantity > 0).all()
+    )
+    for code in codes:
+        db.add(StockSnapshot(
+            date=date(2099, 8, 9), code=code, name="测试", price=10,
+            source="test", is_final=True,
+        ))
+    db.commit()
+    def cleanup_snapshots():
+        db.query(StockSnapshot).filter(
+            StockSnapshot.date == date(2099, 8, 9),
+            StockSnapshot.code.in_(codes),
+        ).delete(synchronize_session=False)
+        db.commit()
+
+    request.addfinalizer(cleanup_snapshots)
+    monkeypatch.setattr(diagnostics.position_repo, "list_open", lambda: [])
+
+    monkeypatch.setattr(
+        diagnostics, "_snapshot_expected_from_facts",
+        lambda: (len(codes), {
+            "expected_source": "persisted_stock_pool",
+            "stock_pool_file": "stocks_20260805.json",
+            "stock_pool_age_days": 4,
+            "stock_list_health": {"status": "unknown"},
+        }),
+    )
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "snapshot")
+    assert check["status"] == "warning"
+    assert "降级缓存" in check["message"]
+
+    monkeypatch.setattr(
+        diagnostics, "_snapshot_expected_from_facts",
+        lambda: (len(codes), {
+            "expected_source": "persisted_stock_pool",
+            "stock_pool_file": "stocks_20260809.json",
+            "stock_pool_age_days": 0,
+            "stock_list_health": {"status": "unknown"},
+        }),
+    )
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "snapshot")
+    assert check["status"] == "ok"
+
+
+def test_diagnostics_counts_missed_sell_execution_from_scoped_audit(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.analysis import AnalysisRun
+
+    run = AnalysisRun(
+        run_date=date(2026, 8, 2), market_snapshot_date=date(2026, 8, 2),
+        status="completed", started_at=datetime(2026, 8, 2, 9),
+        completed_at=datetime(2026, 8, 2, 16),
+    )
+    db.add(run)
+    db.commit()
+    monkeypatch.setattr(diagnostics, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id,
+            "recorded_at": "2026-08-02T16:00:00.123456",
+            "value": {
+                "audit_date": "2026-08-02", "status": "error",
+                "message": "检测到 tracker 待卖条件满足但未执行",
+                    "audit_completed": True, "audit_schema_version": 2,
+                "counts": {"triggered_but_not_executed": 0},
+                "scopes": {"tracker_buy": {}, "tracker_sell": {}},
+                "counts_by_scope": {
+                    "tracker_buy": {"triggered_but_not_executed": 0},
+                    "tracker_sell": {"triggered_but_not_executed": 1},
+                },
+            },
+        },
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(
+        row for row in response.json()["data"]["checks"]
+        if row["id"] == "trigger_execution_audit"
+    )
+
+    assert check["status"] == "error"
+    assert check["observed"] == 1
+    assert "待卖" in check["message"]
+    assert check["details"]["missed_execution_by_scope"]["tracker_sell"] == 1
+    db.delete(run)
+    db.commit()
+
+
+def test_diagnostics_distinguishes_audit_failure_from_evidence_warning(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.analysis import AnalysisRun
+
+    run = AnalysisRun(
+        run_date=date(2026, 8, 3), market_snapshot_date=date(2026, 8, 3),
+        status="completed", started_at=datetime(2026, 8, 3, 9),
+        completed_at=datetime(2026, 8, 3, 16),
+    )
+    db.add(run)
+    db.commit()
+    monkeypatch.setattr(diagnostics, "load_operational_health", lambda: {
+        "trigger_execution_audit": {
+            "run_id": run.id,
+            "recorded_at": "2026-08-03T16:00:00.123456",
+            "value": {
+                "audit_date": "2026-08-03", "status": "warning",
+                "message": "审计运行失败：分钟样本查询异常",
+                "audit_completed": False, "audit_schema_version": 1,
+            },
+        },
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(
+        row for row in response.json()["data"]["checks"]
+        if row["id"] == "trigger_execution_audit"
+    )
+
+    assert check["status"] == "warning"
+    assert "审计运行失败" in check["message"]
+    assert check["details"]["audit_completed"] is False
+    assert any("未成功完成" in issue for issue in check["details"]["freshness_issues"])
+    db.delete(run)
+    db.commit()
+
+
 def test_diagnostics_candidate_active_excludes_executed_and_expired():
     from app.services.trigger_monitor import is_live_candidate_active
 
@@ -296,10 +485,16 @@ def test_trigger_monitor_age_accepts_database_datetime():
 
 
 def test_operational_health_survives_stage_cache_cleanup(tmp_path, monkeypatch):
+    from app.api.diagnostics import _as_local_datetime
     from app.services import operational_health
 
     path = tmp_path / "health.json"
     monkeypatch.setattr(operational_health, "HEALTH_FILE", str(path))
+    monkeypatch.setattr(
+        operational_health,
+        "local_now",
+        lambda: datetime(2026, 8, 2, 15, 31, 22, 123456),
+    )
     operational_health.record_operational_health(
         "news_sources",
         {"summary": {"healthy": 8}},
@@ -309,7 +504,9 @@ def test_operational_health_survives_stage_cache_cleanup(tmp_path, monkeypatch):
     saved = operational_health.load_operational_health()["news_sources"]
     assert saved["run_id"] == 84
     assert saved["value"]["summary"]["healthy"] == 8
-    assert saved["recorded_at"]
+    assert saved["recorded_at"] == "2026-08-02T15:31:22.123456"
+    # Historical second-precision records remain readable after the new format.
+    assert _as_local_datetime("2026-08-02T15:31:22") == datetime(2026, 8, 2, 15, 31, 22)
 
 
 def test_diagnostics_counts_persisted_blocked_candidates(
@@ -362,3 +559,29 @@ def test_diagnostics_exposes_corrupt_tracker_state(client, auth_headers, monkeyp
     assert data["status"] == "error"
     assert file_check["status"] == "error"
     assert candidate_check["status"] == "error"
+
+
+def test_diagnostics_exposes_failed_trigger_notification_outbox(client, auth_headers, db):
+    from app.models.live_trading import LiveNotificationOutbox
+
+    db.query(LiveNotificationOutbox).delete()
+    db.add(LiveNotificationOutbox(
+        event_key="diagnostic-event",
+        target_key="target",
+        target_index=1,
+        title="测试",
+        content="测试",
+        status="failed",
+        attempts=5,
+        last_error="timeout",
+    ))
+    db.commit()
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    assert response.status_code == 200
+    check = next(
+        row for row in response.json()["data"]["checks"]
+        if row["id"] == "trigger_notification_outbox"
+    )
+    assert check["status"] == "error"
+    assert check["observed"]["exhausted"] == 1

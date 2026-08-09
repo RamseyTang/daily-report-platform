@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import desc, func, text
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import engine, get_db
 from app.models.analysis import AnalysisRun
 from app.config import settings
-from app.models.live_trading import LiveAccount, LiveHolding, LiveTriggerCandidate
+from app.models.live_trading import (
+    LiveAccount,
+    LiveHolding,
+    LiveNotificationOutbox,
+    LiveTriggerCandidate,
+)
 from app.models.recommendation_outcome import RecommendationOutcome
 from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
@@ -24,6 +31,7 @@ from app.services.market_data import snapshot_price_info_map
 from app.services.operational_health import load_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
 from app.services.pipeline.state import get_pipeline_state
+from app.services.trigger_execution_audit import TRIGGER_AUDIT_SCHEMA_VERSION
 from app.services.trigger_monitor import get_monitor_status, is_live_candidate_active
 from app.utils.auth import require_admin
 from app.utils.time_utils import local_now
@@ -70,6 +78,79 @@ def _latest_stage_cache(db: Session) -> tuple[AnalysisRun | None, dict[str, Any]
     return run, StageCache(_stage_cache_path(run.id)).data
 
 
+def _as_local_datetime(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        from app.utils.time_utils import APP_TZ
+
+        return parsed.astimezone(APP_TZ).replace(tzinfo=None)
+    return parsed
+
+
+def _snapshot_expected_from_facts() -> tuple[int | None, dict[str, Any]]:
+    """Use collector health or a persisted stock pool, never prior snapshots, as coverage truth."""
+    try:
+        from app.utils.legacy_bridge import init_legacy_path
+
+        init_legacy_path()
+        from collectors.cninfo_collector import CninfoCollector
+        from collectors.stock_universe import (
+            StockUniverse,
+            get_snapshot_coverage_health,
+            get_stock_list_health,
+        )
+
+        source_health = get_snapshot_coverage_health()
+        stock_list_health = get_stock_list_health()
+        expected = int(source_health.get("expected_count") or 0)
+        if expected > 0:
+            return expected, {
+                "expected_source": "stock_universe_source_health",
+                "source_health": source_health,
+                "stock_list_health": stock_list_health,
+            }
+
+        pool_files = sorted(
+            Path(settings.LEGACY_DIR, "data").glob("stocks_*.json"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for pool_file in pool_files:
+            try:
+                match = re.fullmatch(r"stocks_(\d{8})\.json", pool_file.name)
+                if not match:
+                    continue
+                pool_date = datetime.strptime(match.group(1), "%Y%m%d").date()
+                age_days = (local_now().date() - pool_date).days
+                if age_days < 0 or age_days > 7:
+                    continue
+                with pool_file.open(encoding="utf-8") as handle:
+                    stocks = json.load(handle)
+                if not CninfoCollector.is_complete_stock_list(stocks):
+                    continue
+                expected = len(StockUniverse._expected_snapshot_codes(stocks))
+                if expected > 0:
+                    return expected, {
+                        "expected_source": "persisted_stock_pool",
+                        "stock_pool_file": pool_file.name,
+                        "stock_pool_age_days": age_days,
+                        "source_health": source_health,
+                        "stock_list_health": stock_list_health,
+                    }
+            except (OSError, ValueError, TypeError):
+                continue
+        return None, {
+            "expected_source": "unavailable",
+            "source_health": source_health,
+            "stock_list_health": stock_list_health,
+        }
+    except Exception as exc:
+        return None, {"expected_source": "unavailable", "expected_error": str(exc)[:500]}
+
+
 @router.get("")
 def diagnostics(db: Session = Depends(get_db)):
     checks: list[dict[str, Any]] = []
@@ -80,6 +161,21 @@ def diagnostics(db: Session = Depends(get_db)):
         checks.append(_item("database", "基础设施", "数据库", "ok", "数据库连接正常"))
     except Exception as exc:
         checks.append(_item("database", "基础设施", "数据库", "error", "数据库连接失败", last_error=str(exc)))
+
+    if engine.url.get_backend_name() == "sqlite" and engine.url.database:
+        db_path = Path(engine.url.database).resolve()
+        wal_path = Path(f"{db_path}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+        warning_bytes = 256 * 1024 * 1024
+        error_bytes = 1024 * 1024 * 1024
+        wal_status = "error" if wal_bytes >= error_bytes else "warning" if wal_bytes >= warning_bytes else "ok"
+        checks.append(_item(
+            "database_wal", "基础设施", "SQLite WAL 大小", wal_status,
+            "WAL 过大，可能存在长期事务阻塞 checkpoint" if wal_status != "ok" else "WAL 大小正常",
+            observed={"bytes": wal_bytes, "mb": round(wal_bytes / 1024 / 1024, 2)},
+            expected={"warning_below_mb": 256, "error_below_mb": 1024},
+            details={"diagnostic_is_read_only": True},
+        ))
 
     run, cache = _latest_stage_cache(db)
     persisted_health = load_operational_health()
@@ -111,18 +207,19 @@ def diagnostics(db: Session = Depends(get_db)):
             StockSnapshot.price.isnot(None),
             StockSnapshot.price > 0,
         ).all()
-    recent_counts = (
-        db.query(StockSnapshot.date, func.count(func.distinct(StockSnapshot.code)))
-        .filter(StockSnapshot.is_final.is_(True), StockSnapshot.price > 0)
-        .group_by(StockSnapshot.date)
-        .order_by(desc(StockSnapshot.date))
-        .limit(10)
-        .all()
-    )
-    expected_count = max((int(count) for _, count in recent_counts), default=0)
+    expected_count, expected_details = _snapshot_expected_from_facts()
     actual_count = len({row.code for row in latest_rows})
-    coverage = actual_count / expected_count if expected_count else 0
-    snapshot_status = "ok" if actual_count and (not expected_count or coverage >= 0.98) else "warning" if actual_count else "error"
+    coverage = actual_count / expected_count if expected_count else None
+    snapshot_status = "ok" if actual_count and expected_count and coverage is not None and coverage >= 0.98 else "warning" if actual_count else "error"
+    stock_list_health = expected_details.get("stock_list_health") or {}
+    historical_pool_fallback = bool(
+        expected_details.get("expected_source") == "persisted_stock_pool"
+        and int(expected_details.get("stock_pool_age_days") or 0) > 0
+    )
+    if snapshot_status == "ok" and (
+        stock_list_health.get("status") == "warning" or historical_pool_fallback
+    ):
+        snapshot_status = "warning"
     critical_codes = {h.code for h in db.query(LiveHolding).filter(LiveHolding.quantity > 0).all()}
     try:
         critical_codes.update(str(row.get("code") or "") for row in position_repo.list_open())
@@ -132,17 +229,22 @@ def diagnostics(db: Session = Depends(get_db)):
     missing_critical = sorted(code for code in critical_codes if code and code not in available_codes)
     if missing_critical:
         snapshot_status = "error"
+    elif not expected_count:
+        snapshot_status = "warning"
     checks.append(_item(
         "snapshot", "行情", "收盘行情快照", snapshot_status,
-        "关键持仓行情完整" if not missing_critical and actual_count else "存在关键持仓缺价" if missing_critical else "没有可用收盘快照",
+        "股票池使用近期降级缓存，关键持仓行情完整" if (stock_list_health.get("status") == "warning" or historical_pool_fallback) and not missing_critical else
+        "关键持仓行情完整" if not missing_critical and actual_count and expected_count else
+        "快照覆盖预期未知，不能确认全量行情完整" if actual_count and not missing_critical else
+        "存在关键持仓缺价" if missing_critical else "没有可用收盘快照",
         observed=actual_count,
-        expected=expected_count or "最近有效全量",
+        expected=expected_count,
         details={
             "date": str(latest_date or ""),
-            "coverage_pct": round(coverage * 100, 2) if expected_count else None,
+            "coverage_pct": round(coverage * 100, 2) if coverage is not None else None,
             "sources": sorted({row.source for row in latest_rows if row.source}),
             "missing_critical_codes": missing_critical,
-            "recent_counts": [{"date": str(day), "count": count} for day, count in recent_counts],
+            **expected_details,
         },
     ))
 
@@ -290,10 +392,16 @@ def diagnostics(db: Session = Depends(get_db)):
     ))
 
     kline = get_daily_kline_sync_status()
-    kline_status = "error" if kline.get("last_error") else "warning" if kline.get("stale") or kline.get("missing") else "ok"
+    kline_status = (
+        "error" if kline.get("last_error") else "warning"
+        if not kline.get("coverage_known", True) or kline.get("stale") or kline.get("missing") else "ok"
+    )
     checks.append(_item(
         "kline_sync", "行情", "日 K 增量同步", kline_status,
-        "日 K 同步正常" if kline_status == "ok" else "日 K 同步有缺口或报错",
+        "日 K 同步正常" if kline_status == "ok" else (
+            "日 K 同步缺少可信覆盖率分母" if not kline.get("coverage_known", True)
+            else "日 K 同步有缺口或报错"
+        ),
         observed=kline.get("covered"), expected=kline.get("total"), details=kline,
         last_error=kline.get("last_error", ""),
     ))
@@ -370,10 +478,59 @@ def diagnostics(db: Session = Depends(get_db)):
     trigger_audit_record = persisted_health.get("trigger_execution_audit") or {}
     trigger_audit = trigger_audit_record.get("value") or {}
     trigger_audit_status = trigger_audit.get("status", "unknown") if trigger_audit_record else "unknown"
-    missed_execution = int((trigger_audit.get("counts") or {}).get("triggered_but_not_executed") or 0)
+    expected_audit_date = str((run.market_snapshot_date or run.run_date) if run else "")
+    recorded_at = _as_local_datetime(trigger_audit_record.get("recorded_at"))
+    audit_scopes = trigger_audit.get("scopes") or {}
+    audit_scope_counts = trigger_audit.get("counts_by_scope") or {}
+    audit_completed = bool(
+        trigger_audit_record
+        and trigger_audit.get("audit_completed") is True
+        and trigger_audit.get("audit_schema_version") == TRIGGER_AUDIT_SCHEMA_VERSION
+        and isinstance(audit_scopes, dict)
+        and {"tracker_buy", "tracker_sell"}.issubset(audit_scopes)
+        and isinstance(audit_scope_counts, dict)
+        and {"tracker_buy", "tracker_sell"}.issubset(audit_scope_counts)
+    )
+    audit_freshness_issues: list[str] = []
+    if trigger_audit_record:
+        if not audit_completed:
+            audit_freshness_issues.append("审计未成功完成、结构不完整或版本已过期")
+        if not run:
+            audit_freshness_issues.append("没有最近流程，无法验证审计归属")
+        elif trigger_audit_record.get("run_id") != run.id:
+            audit_freshness_issues.append("审计 run_id 不属于最近流程")
+        if expected_audit_date and str(trigger_audit.get("audit_date") or "") != expected_audit_date:
+            audit_freshness_issues.append("审计日期与最近流程的行情日期不一致")
+        if not recorded_at:
+            audit_freshness_issues.append("审计记录缺少可解析 recorded_at")
+        elif recorded_at > now:
+            audit_freshness_issues.append("审计记录时间晚于当前时间")
+        elif run and not run.completed_at:
+            audit_freshness_issues.append("最近流程尚未完成，审计记录不能视为当前结论")
+        elif run and recorded_at < run.completed_at:
+            audit_freshness_issues.append("审计记录早于最近流程完成时间")
+    if audit_freshness_issues:
+        trigger_audit_status = "warning"
+    scope_counts = trigger_audit.get("counts_by_scope") or {}
+    if isinstance(scope_counts, dict) and scope_counts:
+        missed_by_scope = {
+            str(scope): int((counts or {}).get("triggered_but_not_executed") or 0)
+            for scope, counts in scope_counts.items()
+            if isinstance(counts, dict)
+        }
+        missed_execution = sum(missed_by_scope.values())
+    else:
+        missed_execution = int(
+            (trigger_audit.get("counts") or {}).get("triggered_but_not_executed") or 0
+        )
+        missed_by_scope = {"tracker_buy": missed_execution}
+    audit_message = str(trigger_audit.get("message") or "")
     checks.append(_item(
         "trigger_execution_audit", "交易", "tracker 触发执行一致性", trigger_audit_status,
-        "检测到触发但未执行，需排查修复" if missed_execution else
+        (audit_message or "审计运行失败，尚不能确认触发执行一致性") if trigger_audit_record and not audit_completed else
+        "审计记录已过期或归属不明，不能确认触发执行一致性" if audit_freshness_issues else
+        (audit_message or "检测到触发但未执行，需排查修复") if missed_execution else
+        audit_message if trigger_audit_status == "error" and audit_message else
         "部分候选证据不足，未按漏执行处理" if trigger_audit_status == "warning" else
         "tracker 触发与执行一致" if trigger_audit_status == "ok" else "尚未完成收盘触发执行审计",
         observed=missed_execution,
@@ -382,6 +539,12 @@ def diagnostics(db: Session = Depends(get_db)):
             **trigger_audit,
             "recorded_at": trigger_audit_record.get("recorded_at", ""),
             "run_id": trigger_audit_record.get("run_id"),
+            "expected_run_id": run.id if run else None,
+            "expected_audit_date": expected_audit_date or None,
+            "freshness_issues": audit_freshness_issues,
+            "audit_completed": audit_completed,
+            "expected_audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
+            "missed_execution_by_scope": missed_by_scope,
         },
     ))
 
@@ -468,6 +631,27 @@ def diagnostics(db: Session = Depends(get_db)):
             "orphaned_live_outcomes": 0,
         },
         details={"terminal_history": terminal_counts},
+    ))
+
+    retryable_notifications = db.query(func.count(LiveNotificationOutbox.id)).filter(
+        LiveNotificationOutbox.status.in_(("pending", "failed")),
+        LiveNotificationOutbox.attempts < 5,
+    ).scalar() or 0
+    exhausted_notifications = db.query(func.count(LiveNotificationOutbox.id)).filter(
+        LiveNotificationOutbox.status == "failed",
+        LiveNotificationOutbox.attempts >= 5,
+    ).scalar() or 0
+    notification_status = "error" if exhausted_notifications else "warning" if retryable_notifications else "ok"
+    checks.append(_item(
+        "trigger_notification_outbox", "通知", "分钟触发通知补偿", notification_status,
+        f"{exhausted_notifications} 条通知重试耗尽，需人工处理" if exhausted_notifications else
+        f"{retryable_notifications} 条通知等待自动重试" if retryable_notifications else
+        "分钟触发通知无待补偿记录",
+        observed={
+            "retryable": retryable_notifications,
+            "exhausted": exhausted_notifications,
+        },
+        expected={"retryable": 0, "exhausted": 0},
     ))
 
     live_account = db.query(LiveAccount).filter(LiveAccount.id == 1).first()

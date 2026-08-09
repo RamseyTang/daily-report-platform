@@ -3,6 +3,8 @@ A股每日资讯投资报告平台 - FastAPI 入口
 """
 
 import os
+import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -15,6 +17,44 @@ from app.api.router import api_router
 from app.utils.log_handler import setup_logging
 from app.utils.legacy_bridge import init_legacy_path
 from app.services.config_service import init_default_configs
+
+logger = logging.getLogger(__name__)
+_trigger_audit_reconcile_lock = threading.Lock()
+_trigger_audit_reconcile_thread: threading.Thread | None = None
+
+
+def start_trigger_execution_audit_reconciliation() -> bool:
+    """Schedule startup audit reconciliation without delaying API readiness."""
+    global _trigger_audit_reconcile_thread
+
+    with _trigger_audit_reconcile_lock:
+        if _trigger_audit_reconcile_thread and _trigger_audit_reconcile_thread.is_alive():
+            return False
+
+        def reconcile_in_background() -> None:
+            global _trigger_audit_reconcile_thread
+            db = None
+            try:
+                db = SessionLocal()
+                from app.services.trigger_execution_audit import reconcile_latest_completed_trigger_audit
+                reconcile_latest_completed_trigger_audit(db)
+            except Exception as exc:
+                # The reconciler records its own warning; this only covers
+                # session construction/import failures before it can run.
+                logger.warning("[trigger-audit] 启动后台对账失败（不影响启动）: %s", exc)
+            finally:
+                if db is not None:
+                    db.close()
+                with _trigger_audit_reconcile_lock:
+                    _trigger_audit_reconcile_thread = None
+
+        _trigger_audit_reconcile_thread = threading.Thread(
+            target=reconcile_in_background,
+            name="trigger-audit-reconcile",
+            daemon=True,
+        )
+        _trigger_audit_reconcile_thread.start()
+        return True
 
 
 @asynccontextmanager
@@ -42,6 +82,7 @@ async def lifespan(app: FastAPI):
                 r.error_msg = (r.error_msg or "") + "[进程异常退出，启动时自动标记为 failed]"
                 r.completed_at = r.completed_at or datetime.now()
             db.commit()
+        start_trigger_execution_audit_reconciliation()
         if settings.TRIGGER_MONITOR_ENABLED:
             from app.services.trigger_monitor import start_trigger_monitor
             start_trigger_monitor(settings.TRIGGER_MONITOR_INTERVAL_SEC)

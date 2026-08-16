@@ -114,6 +114,63 @@ def test_news_collector_marks_enabled_empty_source_unhealthy(tmp_path, monkeypat
     assert collector.last_health["summary"]["has_warnings"] is True
 
 
+def test_news_collector_keeps_tradingeasy_reachable_empty_reason(tmp_path, monkeypatch):
+    from legacy.collectors import news_collector
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import config
+
+    monkeypatch.setattr(news_collector, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(news_collector, "_SOURCE_HEALTH_FILE", str(tmp_path / "health.json"))
+    for key in list(config.NEWS_SOURCES):
+        monkeypatch.setitem(config.NEWS_SOURCES, key, False)
+    monkeypatch.setitem(config.NEWS_SOURCES, "tradingeasy_report", True)
+    collector = news_collector.NewsCollector()
+
+    def reachable_empty():
+        collector._tradingeasy_health = {
+            "status": "reachable_no_new", "reason": "no_report_in_collection_window",
+        }
+        return []
+
+    monkeypatch.setattr(collector, "_collect_tradingeasy_reports", reachable_empty)
+
+    assert collector.collect() == []
+    row = next(x for x in collector.last_health["channels"] if x["name"] == "TradingEasy研报")
+    assert row["status"] == "reachable_no_new"
+    assert row["reason"] == "no_report_in_collection_window"
+    assert collector.last_health["summary"]["has_warnings"] is False
+
+
+def test_news_collector_marks_misconfigured_source_as_warning(tmp_path, monkeypatch):
+    from legacy.collectors import news_collector
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import config
+
+    monkeypatch.setattr(news_collector, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(news_collector, "_SOURCE_HEALTH_FILE", str(tmp_path / "health.json"))
+    for key in list(config.NEWS_SOURCES):
+        monkeypatch.setitem(config.NEWS_SOURCES, key, False)
+    monkeypatch.setitem(config.NEWS_SOURCES, "tradingeasy_report", True)
+    collector = news_collector.NewsCollector()
+
+    def misconfigured():
+        collector._tradingeasy_health = {
+            "status": "misconfigured", "reason": "credentials_not_configured",
+        }
+        return []
+
+    monkeypatch.setattr(collector, "_collect_tradingeasy_reports", misconfigured)
+
+    assert collector.collect() == []
+    assert collector.last_health["summary"] == {
+        "enabled": 1, "healthy": 0, "warning": 1, "has_warnings": True,
+    }
+
+
 def test_news_with_unknown_publish_time_is_visible_but_not_fresh(tmp_path, monkeypatch):
     from legacy.collectors import news_collector
     from app.utils.legacy_bridge import init_legacy_path
@@ -549,6 +606,75 @@ def test_daily_kline_sync_without_snapshot_denominator_never_completes_or_warms(
     assert warmed == []
 
 
+def test_daily_kline_coverage_requires_snapshot_from_the_target_date(app_module, db):
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services.daily_kline_sync import _coverage
+
+    target = date(2100, 1, 2)
+    previous = date(2100, 1, 1)
+    code = "999998"
+    db.query(StockKline).filter(StockKline.code == code).delete(synchronize_session=False)
+    db.query(StockSnapshot).filter(StockSnapshot.code == code).delete(synchronize_session=False)
+    db.add(StockSnapshot(
+        date=previous, code=code, name="前日快照", price=10, volume=100, is_final=True,
+    ))
+    db.add(StockKline(
+        code=code, name="目标日K线", date=target, year=target.year, close=10,
+        is_active=True,
+    ))
+    db.commit()
+
+    assert db.query(StockKline).filter(StockKline.code == code, StockKline.date == target).count() == 1
+
+    coverage = _coverage(db, target)
+
+    assert coverage["target_date"] == target
+    assert coverage["coverage_known"] is False
+    assert coverage["total"] is None
+    assert coverage["covered"] == 1
+
+
+def test_daily_kline_coverage_ignores_inactive_datasets(app_module, db):
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services.daily_kline_sync import _coverage
+
+    target = date(2100, 1, 2)
+    inactive_only = "999996"
+    active = "999997"
+    db.add_all([
+        StockSnapshot(
+            date=target, code=inactive_only, name="失效数据集", price=10, volume=100,
+            is_final=True,
+        ),
+        StockSnapshot(
+            date=target, code=active, name="活跃数据集", price=10, volume=100,
+            is_final=True,
+        ),
+        StockKline(
+            code=inactive_only, name="失效数据集", date=target + timedelta(days=1),
+            year=target.year, close=10, is_active=False,
+        ),
+        StockKline(
+            code=inactive_only, name="失效数据集", date=target,
+            year=target.year, close=10, is_active=False,
+        ),
+        StockKline(
+            code=active, name="活跃数据集", date=target,
+            year=target.year, close=10, is_active=True,
+        ),
+    ])
+    db.commit()
+
+    coverage = _coverage(db, target)
+
+    assert coverage["latest_kline_date"] == target
+    assert coverage["covered"] == 1
+    assert coverage["missing"] == 1
+    assert coverage["stale"] is False
+
+
 def test_stock_list_cache_is_singleflight_and_atomically_readable(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from app.utils.legacy_bridge import init_legacy_path
@@ -804,7 +930,9 @@ def test_daily_kline_sync_universe_includes_traded_st_only(app_module, db):
     from app.models.snapshot import StockSnapshot
     from app.services.pattern_scan_service import _load_snapshot_stocks
 
-    target = date(2098, 12, 31)
+    # Keep this later than the synthetic dates used by other full-suite tests;
+    # _load_snapshot_stocks intentionally selects the globally latest snapshot.
+    target = date(2198, 12, 31)
     rows = [
         StockSnapshot(date=target, code="000001", name="普通股票", price=10, volume=100, is_final=True),
         StockSnapshot(date=target, code="000002", name="ST 测试", price=5, volume=100, is_final=True),
@@ -995,6 +1123,11 @@ def test_low_value_prefilter_filters_routine_announcements():
     assert _is_low_value({"title": "某公司2025年年度股东大会法律意见书"})
     assert _is_low_value({"title": "某公司2024年年度权益分派实施公告"})
     assert _is_low_value({"title": "某公司关于募集资金年度存放与使用情况的专项报告"})
+    assert _is_low_value({"title": "某公司H股公告：翌日披露报表"})
+    assert not _is_low_value({"title": "早间提示：央行宣布降准"})
+    assert not _is_low_value({"title": "盘前必读：重大产业政策发布"})
+    assert not _is_low_value({"title": "公司债券回售实施结果公告"})
+    assert not _is_low_value({"title": "债券兑付公告：本期兑付金额20亿元"})
     assert not _is_low_value({"title": "某公司签订重大算力合同"})
 
 
@@ -1555,7 +1688,7 @@ def test_adata_snapshot_rejects_partial_coverage(monkeypatch):
     assert universe._snapshot_from_adata() == {}
 
 
-def test_market_snapshot_rejects_partial_source_and_tries_next(tmp_path, monkeypatch):
+def test_market_snapshot_uses_tencent_without_futile_sina_attempt(tmp_path, monkeypatch):
     from legacy.collectors import stock_universe
     from legacy.collectors.stock_universe import StockUniverse
 
@@ -1563,10 +1696,6 @@ def test_market_snapshot_rejects_partial_source_and_tries_next(tmp_path, monkeyp
     universe = StockUniverse()
     stocks = [{"code": f"{i:06d}", "name": f"股票{i}"} for i in range(5000)]
     calls = []
-
-    def partial():
-        calls.append("partial")
-        return {f"{i:06d}": {"name": f"股票{i}", "price": 10.0} for i in range(3000)}
 
     def full_enough():
         calls.append("full")
@@ -1577,7 +1706,10 @@ def test_market_snapshot_rejects_partial_source_and_tries_next(tmp_path, monkeyp
         } for i in range(4600)}
 
     monkeypatch.setattr(universe, "get_all_stocks", lambda use_cache=True: stocks)
-    monkeypatch.setattr(universe, "_snapshot_from_sina", partial)
+    monkeypatch.setattr(
+        universe, "_snapshot_from_sina",
+        lambda: (_ for _ in ()).throw(AssertionError("执行级快照不应调用新浪")),
+    )
     monkeypatch.setattr(universe, "_snapshot_from_tencent", full_enough)
     monkeypatch.setattr(universe, "_snapshot_from_adata", lambda: (_ for _ in ()).throw(AssertionError("不应继续调用")))
     monkeypatch.setattr(universe, "_snapshot_from_em_all", lambda: {})
@@ -1585,7 +1717,7 @@ def test_market_snapshot_rejects_partial_source_and_tries_next(tmp_path, monkeyp
 
     snapshot = universe.get_market_snapshot(use_cache=False)
 
-    assert calls == ["partial", "full"]
+    assert calls == ["full"]
     assert len(snapshot) == 4600
 
 
@@ -1622,19 +1754,82 @@ def test_snapshot_coverage_uses_expected_intersection_and_each_market(monkeypatc
     assert universe._snapshot_has_enough_coverage(complete, expected, "complete") is True
 
 
-def test_market_snapshot_skips_full_sina_without_upstream_time(tmp_path, monkeypatch):
+def test_snapshot_coverage_does_not_hide_nontradable_expected_codes(monkeypatch):
+    from legacy.collectors import stock_universe
+    from legacy.collectors.stock_universe import StockUniverse, get_snapshot_coverage_health
+
+    monkeypatch.setattr(stock_universe, "_MIN_SNAPSHOT_ABSOLUTE", 1)
+    monkeypatch.setattr(stock_universe, "_MIN_SNAPSHOT_HIGH_COVERAGE_ACCEPT", 9999)
+    monkeypatch.setattr(stock_universe, "_MIN_SNAPSHOT_COVERAGE_RATIO", 0.97)
+    universe = StockUniverse()
+    expected = {f"600{i:03d}" for i in range(100)}
+    snapshot = {
+        code: {
+            "price": 10,
+            "volume": 1000,
+            "tradability_status": "tradable",
+            "quote_at": "2026-08-07T15:01:00",
+            "time_quality": "upstream",
+        }
+        for code in expected
+    }
+    for code in ("600098", "600099"):
+        snapshot[code]["volume"] = 0
+        snapshot[code]["tradability_status"] = "suspended_or_inactive"
+    snapshot["600097"]["volume"] = 0
+    snapshot["600097"]["tradability_status"] = "invalid_or_delisted"
+
+    assert universe._snapshot_has_enough_coverage(snapshot, expected, "suspended") is True
+    health = get_snapshot_coverage_health()
+    assert health["actual_count"] == 97
+    assert health["expected_count"] == 100
+    assert health["coverage_ratio"] == 0.97
+    assert health["excluded_nontrading"] == 3
+    assert health["excluded_from_expected"] == 0
+
+
+def test_expected_snapshot_codes_add_independent_named_active_master(tmp_path, monkeypatch):
     from legacy.collectors import stock_universe
     from legacy.collectors.stock_universe import StockUniverse
+
+    monkeypatch.setattr(stock_universe, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(stock_universe, "_MIN_SNAPSHOT_ABSOLUTE", 1)
+    stocks = [
+        {"code": f"{600000 + index:06d}", "name": f"上市公司{index:04d}"}
+        for index in range(1000)
+    ]
+    master = {
+        f"{600000 + index:06d}": {
+            "name": f"上市公司{index:04d}",
+            "listing_source": "tushare_stock_basic",
+        }
+        for index in range(1001)
+    }
+    master["601001"] = {
+        "name": "*ST排除项", "listing_source": "tushare_stock_basic",
+    }
+    (tmp_path / "stock_basic_20260815.json").write_text(
+        json.dumps(master, ensure_ascii=False), encoding="utf-8",
+    )
+
+    universe = StockUniverse()
+    expected = universe._current_expected_snapshot_codes(stocks)
+
+    assert "601000" in expected
+    assert "601001" not in expected
+    assert universe._expected_master_health["status"] == "ok"
+    assert universe._expected_master_health["scoped_active_count"] == 1001
+
+
+def test_market_snapshot_skips_full_sina_without_upstream_time(tmp_path, monkeypatch):
+    from legacy.collectors import stock_universe
+    from legacy.collectors.stock_universe import StockUniverse, get_snapshot_coverage_health
 
     monkeypatch.setattr(stock_universe, "DATA_DIR", str(tmp_path))
     universe = StockUniverse()
     stocks = [{"code": f"{i:06d}", "name": f"股票{i}"} for i in range(5000)]
     quote_at = datetime.now().isoformat(timespec="seconds")
     calls = []
-
-    def sina_without_time():
-        calls.append("sina")
-        return {f"{i:06d}": {"name": f"股票{i}", "price": 10.0} for i in range(5000)}
 
     def tencent_with_time():
         calls.append("tencent")
@@ -1644,14 +1839,23 @@ def test_market_snapshot_skips_full_sina_without_upstream_time(tmp_path, monkeyp
         } for i in range(4600)}
 
     monkeypatch.setattr(universe, "get_all_stocks", lambda use_cache=True: stocks)
-    monkeypatch.setattr(universe, "_snapshot_from_sina", sina_without_time)
+    monkeypatch.setattr(
+        universe, "_snapshot_from_sina",
+        lambda: (_ for _ in ()).throw(AssertionError("执行级快照不应调用新浪")),
+    )
     monkeypatch.setattr(universe, "_snapshot_from_tencent", tencent_with_time)
 
     snapshot = universe.get_market_snapshot(use_cache=False)
 
-    assert calls == ["sina", "tencent"]
+    assert calls == ["tencent"]
     assert len(snapshot) == 4600
     assert all(row["time_quality"] == "upstream" for row in snapshot.values())
+    attempts = get_snapshot_coverage_health()["source_attempts"]
+    assert attempts[0]["source"] == "新浪财经"
+    assert attempts[0]["status"] == "skipped"
+    assert attempts[0]["reason"] == "display_only_no_upstream_timestamp"
+    assert attempts[1]["source"] == "腾讯证券"
+    assert attempts[1]["selected"] is True
 
 
 def test_akshare_collector_fallback_does_not_emit_fake_market_values():
@@ -2509,21 +2713,34 @@ def test_factor_ranking_uses_uniform_local_map_on_partial_remote(app_module):
     from app.services.factor_service import ranking_factor_map
 
     local = {
-        "000001": {"composite_score": 51, "flags_json": "[]"},
+        "000001": {
+            "composite_score": 51, "money_flow_score": 49,
+            "quality_score": 48, "data_confidence": 55, "flags_json": "[]",
+        },
         "000002": {"composite_score": 52, "flags_json": "[]"},
     }
     enriched = {
-        "000001": {"composite_score": 90, "flags_json": "[]"},
+        "000001": {
+            "composite_score": 90, "money_flow_score": 99,
+            "quality_score": 98, "data_confidence": 100, "flags_json": "[]",
+        },
         "000002": {"composite_score": 40, "flags_json": '["finance_missing"]'},
     }
 
     ranking, meta = ranking_factor_map(local, enriched, ["000001", "000002"])
 
     assert ranking is local
+    assert ranking["000001"]["composite_score"] == 51
+    assert ranking["000001"]["money_flow_score"] == 49
+    assert ranking["000001"]["quality_score"] == 48
+    assert ranking["000001"]["data_confidence"] == 55
+    assert "ranking_remote_evidence" not in ranking["000001"]
+    assert ranking["000002"]["composite_score"] == 52
     assert meta == {
         "ranking_mode": "local_uniform_fallback",
         "remote_complete_count": 1,
         "remote_expected_count": 2,
+        "remote_tiebreak_max_points": 0.0,
     }
 
 
@@ -3048,6 +3265,28 @@ def test_candidate_ranking_prioritizes_direct_news_and_forced_codes(app_module):
     assert details[0]["code"] == "000003"
     assert details[1]["code"] == "000002"
     assert details[1]["mkt_cap_yi"] < details[2]["mkt_cap_yi"]
+
+
+def test_nontradable_snapshot_rows_are_visible_but_not_new_candidates(app_module):
+    from legacy.collectors.stock_universe import StockUniverse
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    from tracker.stock_recommender import StockRecommender
+
+    snapshot = StockUniverse._annotate_tradability({
+        "000001": {"name": "正常股票", "price": 10, "volume": 1000, "mkt_cap": 100},
+        "000002": {"name": "暂停交易", "price": 8, "volume": 0, "turnover": 0, "mkt_cap": 100},
+        "000003": {"name": "无效测试", "price": 6, "volume": 0, "turnover": 0, "mkt_cap": 100},
+    })
+
+    assert snapshot["000002"]["tradability_status"] == "suspended_or_inactive"
+    assert snapshot["000003"]["tradability_status"] == "invalid_or_delisted"
+    normal = StockRecommender().select_candidate_details(snapshot, [])
+    forced = StockRecommender().select_candidate_details(snapshot, [], forced_codes=["000002"])
+
+    assert {item["code"] for item in normal} == {"000001"}
+    assert {item["code"] for item in forced} == {"000001"}
 
 
 def test_candidate_pool_preserves_size_diversity_and_global_rank_order(app_module):

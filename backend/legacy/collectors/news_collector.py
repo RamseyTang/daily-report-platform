@@ -281,6 +281,8 @@ _LOW_VALUE_KEYWORDS = (
     # —— 限制性股票/股权激励的形式公告 ——
     "限制性股票激励计划首次授予登记完成",
     "股权激励计划自查报告",
+    # —— H 股纯流程披露 ——
+    "H股公告：翌日披露报表",  "翌日披露报表",
     # —— 涉诉/仲裁的"小额进展"公告 ——
     "诉讼事项进展",
 )
@@ -356,6 +358,7 @@ class NewsCollector:
         self.window_end = now
         self.last_health: Dict[str, Any] = {"channels": [], "summary": {}}
         self._cninfo_health: Dict[str, Any] = {}
+        self._tradingeasy_health: Dict[str, Any] = {}
 
     # ────────────────────────────────────────────────────────────
     # 公开入口
@@ -373,6 +376,7 @@ class NewsCollector:
         self.window_start = window_start or (self.window_end - timedelta(hours=72))
         self.window_start = max(self.window_start, self.window_end - timedelta(days=7))
         self._cninfo_health = {}
+        self._tradingeasy_health = {}
         all_news: List[Dict[str, Any]] = []
         health_rows: List[Dict[str, Any]] = []
         baselines = _source_health_baselines()
@@ -408,7 +412,12 @@ class NewsCollector:
         for name, func, flag in collectors:
             if flag is not None and not NEWS_SOURCES.get(flag, True):
                 logger.info(f"  [{name}] 已在配置中禁用，跳过")
-                health_rows.append({"name": name, "status": "disabled", "count": 0})
+                health_rows.append({
+                    "name": name,
+                    "status": "disabled",
+                    "reason": "disabled_by_config",
+                    "count": 0,
+                })
                 continue
             started_at = time.time()
             cached_count = 0
@@ -498,9 +507,22 @@ class NewsCollector:
                     status = "incomplete"
                 if status == "ok" and baseline >= 5 and in_window_count < baseline * 0.2:
                     status = "low"
+                channel_health = self._tradingeasy_health if name == "TradingEasy研报" else {}
+                if channel_health:
+                    status = str(channel_health.get("status") or status)
+                reason = str(channel_health.get("reason") or {
+                    "empty": "no_items_returned",
+                    "degraded_cache": "fresh_collection_failed_using_cache",
+                    "unparseable": "items_missing_parseable_publish_time",
+                    "stale": "no_item_in_collection_window",
+                    "low": "count_below_historical_baseline",
+                    "incomplete": "source_pagination_incomplete",
+                    "ok": "collected",
+                }.get(status, "collected"))
                 health_rows.append({
                     "name": name,
                     "status": status,
+                    "reason": reason,
                     "count": in_window_count,
                     "fetched_count": fresh_count,
                     "fresh_count": in_window_count,
@@ -514,6 +536,7 @@ class NewsCollector:
                     ),
                     "latest_age_seconds": max(0, int(self.window_end.timestamp() - latest_ts)) if latest_ts else None,
                     "elapsed_seconds": round(elapsed, 2),
+                    **({"collector_health": channel_health} if channel_health else {}),
                     **({"pagination": cninfo_meta} if cninfo_meta else {}),
                 })
                 log_fn = logger.warning if elapsed >= SLOW_CHANNEL_WARN_SECONDS else logger.info
@@ -524,6 +547,7 @@ class NewsCollector:
                 health_rows.append({
                     "name": name,
                     "status": "failed",
+                    "reason": "collection_exception",
                     "count": 0,
                     "fresh_count": fresh_count,
                     "cached_count": cached_count,
@@ -585,12 +609,13 @@ class NewsCollector:
         )
         warning_statuses = {
             "empty", "failed", "degraded_cache", "low", "stale", "unparseable", "incomplete",
+            "auth_failed", "parser_failed", "network_error", "misconfigured",
         }
         self.last_health = {
             "channels": health_rows,
             "summary": {
                 "enabled": sum(1 for row in health_rows if row.get("status") != "disabled"),
-                "healthy": sum(1 for row in health_rows if row.get("status") == "ok"),
+                "healthy": sum(1 for row in health_rows if row.get("status") in {"ok", "reachable_no_new"}),
                 "warning": sum(1 for row in health_rows if row.get("status") in warning_statuses),
                 "has_warnings": any(row.get("status") in warning_statuses for row in health_rows),
             },
@@ -1240,7 +1265,10 @@ class NewsCollector:
     def _collect_tradingeasy_reports(self) -> List[Dict]:
         from collectors.tradingeasy_collector import TradingEasyCollector
 
-        return TradingEasyCollector().collect(self.window_start, self.window_end)
+        collector = TradingEasyCollector()
+        items = collector.collect(self.window_start, self.window_end)
+        self._tradingeasy_health = dict(collector.last_health)
+        return items
 
     # ────────────────────────────────────────────────────────────
     # 渠道12：Alpha Vantage 全球财经新闻 + 情感分析（需 API Key）

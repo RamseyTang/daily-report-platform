@@ -804,6 +804,10 @@ class StockRecommender:
             is_forced = code in forced
             if not is_forced and ("ST" in upper_name or "退" in name):
                 continue
+            # Forced codes are existing-position/watchlist context, not a
+            # permission to turn a suspended row into a new buy candidate.
+            if str(info.get("tradability_status") or "tradable") != "tradable":
+                continue
 
             mkt_cap = _safe_num(info.get("mkt_cap"))
             mkt_cap_yi = mkt_cap / 1e8 if mkt_cap > 1e6 else mkt_cap

@@ -110,14 +110,43 @@ def parse_report_sections(html: str) -> List[Dict[str, str]]:
 class TradingEasyCollector:
     BASE_URL = "https://report.tradingeasy.cn/"
 
-    def __init__(self):
+    def __init__(self, *, enabled: bool | None = None):
         self.username = os.getenv("TRADINGEASY_USERNAME", "").strip()
         self.password = os.getenv("TRADINGEASY_PASSWORD", "")
+        self.enabled = self._configured_enabled() if enabled is None else bool(enabled)
         self.timeout = max(5, _env_int("TRADINGEASY_TIMEOUT_SECONDS", 30))
         self.max_reports = max(1, _env_int("TRADINGEASY_MAX_REPORTS", 3))
         self.max_sections = max(1, _env_int("TRADINGEASY_MAX_SECTIONS_PER_REPORT", 8))
         self.max_content_chars = max(300, _env_int("TRADINGEASY_MAX_CONTENT_CHARS", 1800))
         self.max_age_hours = max(1, _env_int("TRADINGEASY_MAX_AGE_HOURS", 24))
+        self.last_health: Dict[str, object] = {"status": "unknown", "reason": "not_collected"}
+
+    @staticmethod
+    def _configured_enabled() -> bool:
+        """Read the explicit legacy source switch without treating missing credentials as a switch."""
+        try:
+            from config import NEWS_SOURCES
+            return bool(NEWS_SOURCES.get("tradingeasy_report", True))
+        except (ImportError, AttributeError):
+            return True
+
+    def _set_health(self, status: str, reason: str, **details) -> None:
+        """Expose collection semantics without retaining credentials or response bodies."""
+        self.last_health = {"status": status, "reason": reason, **details}
+
+    @staticmethod
+    def _response_is_auth_failure(response) -> bool:
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        return status_code in {401, 403} or "/login" in str(getattr(response, "url", "") or "")
+
+    @staticmethod
+    def _failure_status(exc: Exception) -> tuple[str, str]:
+        response = getattr(exc, "response", None)
+        if response is not None and TradingEasyCollector._response_is_auth_failure(response):
+            return "auth_failed", "authentication_rejected"
+        if isinstance(exc, (TypeError, ValueError, KeyError, AttributeError)):
+            return "parser_failed", f"{type(exc).__name__}"
+        return "network_error", type(exc).__name__
 
     def collect(
         self,
@@ -129,38 +158,76 @@ class TradingEasyCollector:
         Direct callers retain the historical max_age_hours window when no bounds are
         provided, while NewsCollector supplies its shared collection window.
         """
+        if not self.enabled:
+            self._set_health("disabled", "disabled_by_config")
+            return []
         if not self.username or not self.password:
             logger.info("  [TradingEasy研报] 未配置账号凭据，跳过")
+            self._set_health("misconfigured", "credentials_not_configured")
             return []
 
         window_end = window_end or datetime.now()
         window_start = window_start or (window_end - timedelta(hours=self.max_age_hours))
         if window_start > window_end:
             logger.warning("  [TradingEasy研报] 时间窗无效，跳过")
+            self._set_health("disabled", "invalid_collection_window")
+            return []
+        try:
+            session = no_proxy_session()
+            login = session.post(
+                urljoin(self.BASE_URL, "login"),
+                data={"username": self.username, "password": self.password},
+                timeout=self.timeout,
+                allow_redirects=True,
+            )
+            if self._response_is_auth_failure(login):
+                logger.warning("  [TradingEasy研报] 登录失败，请检查本机环境变量中的账号凭据")
+                self._set_health("auth_failed", "authentication_rejected")
+                return []
+            login.raise_for_status()
+
+            preview = session.get(
+                urljoin(self.BASE_URL, "api/reports-preview"),
+                timeout=self.timeout,
+            )
+            if self._response_is_auth_failure(preview):
+                self._set_health("auth_failed", "authentication_rejected")
+                return []
+            preview.raise_for_status()
+            payload = preview.json()
+            if not isinstance(payload, dict):
+                self._set_health("parser_failed", "preview_payload_not_object")
+                return []
+            preview_stats = self._preview_payload_stats(payload)
+            reports = self._recent_reports(payload, window_start, window_end)
+            if not reports and preview_stats["structure_failed"]:
+                self._set_health(
+                    "parser_failed", "preview_structure_or_dates_unrecognized",
+                    **preview_stats,
+                )
+                return []
+
+            items: List[Dict] = []
+            for report in reports[: self.max_reports]:
+                items.extend(self._collect_report(session, report))
+        except Exception as exc:
+            status, reason = self._failure_status(exc)
+            self._set_health(status, reason)
+            logger.warning("  [TradingEasy研报] 采集失败: %s", reason)
             return []
 
-        session = no_proxy_session()
-        login = session.post(
-            urljoin(self.BASE_URL, "login"),
-            data={"username": self.username, "password": self.password},
-            timeout=self.timeout,
-            allow_redirects=True,
-        )
-        login.raise_for_status()
-        if "/login" in login.url:
-            logger.warning("  [TradingEasy研报] 登录失败，请检查本机环境变量中的账号凭据")
-            return []
-
-        preview = session.get(
-            urljoin(self.BASE_URL, "api/reports-preview"),
-            timeout=self.timeout,
-        )
-        preview.raise_for_status()
-        reports = self._recent_reports(preview.json(), window_start, window_end)
-
-        items: List[Dict] = []
-        for report in reports[: self.max_reports]:
-            items.extend(self._collect_report(session, report))
+        if not reports:
+            self._set_health(
+                "reachable_no_new", "no_report_in_collection_window",
+                report_count=0, **preview_stats,
+            )
+        elif not items:
+            self._set_health(
+                "parser_failed", "reports_present_but_no_sections_parsed",
+                report_count=len(reports), item_count=0,
+            )
+        else:
+            self._set_health("ok", "collected", report_count=len(reports), item_count=len(items))
         return items
 
     def _recent_reports(
@@ -174,6 +241,40 @@ class TradingEasyCollector:
                     reports.append({**raw, "_market": market, "_datetime": report_dt})
         reports.sort(key=lambda item: item["_datetime"], reverse=True)
         return reports
+
+    @classmethod
+    def _preview_payload_stats(cls, payload: dict) -> Dict[str, object]:
+        expected_keys_present = all(key in payload for key in ("cn", "us"))
+        invalid_container_keys = [
+            key for key in ("cn", "us")
+            if key in payload and not isinstance(payload.get(key), list)
+        ]
+        raw_rows = []
+        for key in ("cn", "us"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                raw_rows.extend(row for row in value if isinstance(row, dict))
+        parseable_dates = sum(
+            1 for row in raw_rows if cls._parse_report_date(row.get("date")) is not None
+        )
+        unknown_nonempty_keys = [
+            str(key) for key, value in payload.items()
+            if key not in {"cn", "us"} and value not in (None, "", [], {})
+        ]
+        structure_failed = bool(
+            not expected_keys_present
+            or invalid_container_keys
+            or unknown_nonempty_keys
+            or (raw_rows and parseable_dates == 0)
+        )
+        return {
+            "structure_failed": structure_failed,
+            "raw_report_count": len(raw_rows),
+            "parseable_date_count": parseable_dates,
+            "invalid_date_count": len(raw_rows) - parseable_dates,
+            "invalid_container_keys": invalid_container_keys,
+            "unknown_nonempty_keys": unknown_nonempty_keys,
+        }
 
     def _collect_report(self, session, report: Dict) -> List[Dict]:
         filename = os.path.basename(str(report.get("filename") or ""))

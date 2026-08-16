@@ -86,7 +86,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 42   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 43   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -1547,6 +1547,33 @@ def _migrate_runtime_columns():
                 ))
         _set_schema_version(42)
         log.info("[schema] 升级到 v42（短历史活动集上市凭证）")
+
+    if v < 43:
+        if inspect(engine).has_table("stock_klines"):
+            with engine.begin() as conn:
+                # date is the leading column of the unique dataset index;
+                # is_active is the leading column of active_code_date.
+                dialect = conn.dialect.name
+                existing_indexes = {
+                    str(item.get("name") or "")
+                    for item in inspect(conn).get_indexes("stock_klines")
+                }
+                for index_name in ("ix_stock_klines_date", "ix_stock_klines_is_active"):
+                    if index_name not in existing_indexes:
+                        continue
+                    if dialect in {"mysql", "mariadb"}:
+                        conn.execute(text(f"DROP INDEX `{index_name}` ON stock_klines"))
+                    elif dialect == "mssql":
+                        conn.execute(text(f"DROP INDEX [{index_name}] ON stock_klines"))
+                    elif dialect in {"sqlite", "postgresql"}:
+                        conn.execute(text(f"DROP INDEX IF EXISTS {index_name}"))
+                    else:
+                        log.warning(
+                            "[schema] dialect=%s 未验证 DROP INDEX 语法，保留冗余索引 %s",
+                            dialect, index_name,
+                        )
+        _set_schema_version(43)
+        log.info("[schema] 升级到 v43（移除日K冗余单列索引）")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

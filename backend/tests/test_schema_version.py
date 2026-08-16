@@ -165,6 +165,40 @@ def test_v41_adds_active_kline_lookup_index(app_module, tmp_path, monkeypatch):
     assert database._get_schema_version() == database.SCHEMA_HEAD
 
 
+def test_v43_drops_only_redundant_kline_single_column_indexes(app_module, tmp_path, monkeypatch):
+    from app import database
+
+    migration_engine = create_engine(f"sqlite:///{tmp_path / 'schema-v42.db'}")
+    with migration_engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE stock_klines ("
+            "id INTEGER PRIMARY KEY, code TEXT NOT NULL, date DATE NOT NULL, "
+            "adjustment_basis TEXT NOT NULL, source_dataset_version TEXT NOT NULL, "
+            "is_active BOOLEAN NOT NULL DEFAULT 0, "
+            "UNIQUE(date, code, adjustment_basis, source_dataset_version))"
+        ))
+        conn.execute(text("CREATE INDEX ix_stock_klines_date ON stock_klines(date)"))
+        conn.execute(text("CREATE INDEX ix_stock_klines_is_active ON stock_klines(is_active)"))
+        conn.execute(text(
+            "CREATE INDEX ix_stock_klines_active_code_date "
+            "ON stock_klines(is_active, code, date DESC)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE _schema_version (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+        ))
+        conn.execute(text("INSERT INTO _schema_version(key, value) VALUES('current', 42)"))
+
+    monkeypatch.setattr(database, "engine", migration_engine)
+    database._migrate_runtime_columns()
+    database._migrate_runtime_columns()
+
+    indexes = {index["name"] for index in inspect(migration_engine).get_indexes("stock_klines")}
+    assert "ix_stock_klines_date" not in indexes
+    assert "ix_stock_klines_is_active" not in indexes
+    assert "ix_stock_klines_active_code_date" in indexes
+    assert database._get_schema_version() == database.SCHEMA_HEAD
+
+
 def test_migrate_is_idempotent(app_module):
     """重复跑 _migrate_runtime_columns 不应改变版本号或破坏 schema"""
     from app.database import _migrate_runtime_columns, _get_schema_version, SCHEMA_HEAD

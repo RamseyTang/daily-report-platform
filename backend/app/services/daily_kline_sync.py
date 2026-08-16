@@ -109,6 +109,63 @@ def get_daily_kline_sync_status() -> dict[str, Any]:
     return result
 
 
+def get_daily_kline_sync_status_for_date(db, target_date: date) -> dict[str, Any]:
+    """Return sync health for one market date without leaking a newer run's state.
+
+    The persisted state file only represents the most recently scheduled target.
+    Phase C can run after midnight for the previous close, so a next-day
+    ``waiting_close`` or error must not overwrite the historical coverage fact.
+    """
+    current = get_daily_kline_sync_status()
+    target_text = target_date.isoformat()
+    if str(current.get("target_date") or "")[:10] == target_text:
+        return {**current, "derived": False, "source": "state_file"}
+
+    try:
+        coverage = _coverage(db, target_date)
+        coverage_known = bool(coverage.get("coverage_known"))
+        covered = int(coverage.get("covered") or 0)
+        total = coverage.get("total")
+        progress = (
+            round(covered / max(int(total), 1) * 100, 1)
+            if coverage_known and total is not None else 0.0
+        )
+        return {
+            "running": False,
+            "status": "historical_derived",
+            "target_date": target_text,
+            "latest_kline_date": str(coverage.get("latest_kline_date") or ""),
+            "latest_snapshot_date": str(coverage.get("latest_snapshot_date") or ""),
+            "stale": bool(coverage.get("stale")),
+            "total": total,
+            "covered": covered,
+            "missing": coverage.get("missing"),
+            "coverage_known": coverage_known,
+            "progress": progress,
+            "last_error": "",
+            "derived": True,
+            "source": "db_coverage",
+        }
+    except Exception as exc:
+        logger.warning("[daily-kline-sync] 历史日K覆盖查询失败: %s", exc)
+        return {
+            "running": False,
+            "status": "historical_derived",
+            "target_date": target_text,
+            "latest_kline_date": "",
+            "latest_snapshot_date": "",
+            "stale": True,
+            "total": None,
+            "covered": 0,
+            "missing": None,
+            "coverage_known": False,
+            "progress": 0.0,
+            "last_error": f"历史日K覆盖查询失败: {type(exc).__name__}: {exc}",
+            "derived": True,
+            "source": "db_coverage",
+        }
+
+
 def _load_factor_warmup_state() -> dict[str, Any]:
     try:
         with open(_FACTOR_WARMUP_STATE_FILE, encoding="utf-8") as handle:
@@ -286,7 +343,11 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
         .filter(StockSnapshot.is_final.is_(True))
         .scalar()
     )
-    latest_kline_date = db.query(func.max(StockKline.date)).scalar()
+    latest_kline_date = (
+        db.query(func.max(StockKline.date))
+        .filter(StockKline.is_active.is_(True))
+        .scalar()
+    )
     target = target_date or latest_snapshot_date or latest_kline_date
     if not target:
         return {
@@ -300,20 +361,17 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
             "stale": True,
         }
 
-    reference_snapshot_date = (
-        db.query(func.max(StockSnapshot.date))
-        .filter(
-            StockSnapshot.is_final.is_(True),
-            StockSnapshot.date <= target,
-        )
-        .scalar()
-    )
     universe_codes: list[str] = []
-    if reference_snapshot_date:
+    # Coverage is only meaningful when the denominator describes the same
+    # trading day. A prior snapshot cannot certify a later K-line sync.
+    if db.query(StockSnapshot.id).filter(
+        StockSnapshot.date == target,
+        StockSnapshot.is_final.is_(True),
+    ).first():
         universe_codes = [
             str(row[0])
             for row in db.query(StockSnapshot.code).filter(
-                StockSnapshot.date == reference_snapshot_date,
+                StockSnapshot.date == target,
                 StockSnapshot.is_final.is_(True),
                 StockSnapshot.price.isnot(None),
                 StockSnapshot.price > 0,
@@ -326,7 +384,11 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
         total = len(universe_codes)
         covered = (
             db.query(func.count(func.distinct(StockKline.code)))
-            .filter(StockKline.date == target, StockKline.code.in_(universe_codes))
+            .filter(
+                StockKline.date == target,
+                StockKline.is_active.is_(True),
+                StockKline.code.in_(universe_codes),
+            )
             .scalar()
             or 0
         )
@@ -334,7 +396,7 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
     else:
         covered = (
             db.query(func.count(func.distinct(StockKline.code)))
-            .filter(StockKline.date == target)
+            .filter(StockKline.date == target, StockKline.is_active.is_(True))
             .scalar()
             or 0
         )

@@ -468,23 +468,34 @@ def ranking_factor_map(
     enriched_factor_map: Dict[str, dict],
     candidate_codes: Iterable[str],
 ) -> tuple[Dict[str, dict], dict]:
-    """只要远程资金流/财务未全覆盖，排序就整批回退本地因子。"""
+    """Rank a candidate pool on one factor basis, never partial remote coverage."""
     codes = _unique_codes(candidate_codes)
-    complete = sum(
-        1 for code in codes
-        if enriched_factor_map.get(code)
-        and not (_factor_flags(enriched_factor_map[code]) & {
+    incomplete_flags = {
             "history_short", "technical_close_only", "technical_close_tail", "technical_stale",
             "money_flow_missing", "finance_missing", "finance_date_missing",
-        })
-    )
+    }
+    complete_codes = {
+        code for code in codes
+        if enriched_factor_map.get(code)
+        and not (_factor_flags(enriched_factor_map[code]) & incomplete_flags)
+    }
+    complete = len(complete_codes)
     full_coverage = bool(codes) and complete == len(codes)
+    if full_coverage:
+        ranking_map = enriched_factor_map
+        ranking_mode = "remote_enriched"
+    else:
+        # Remote rows remain available in the enriched map for the prompt and
+        # diagnostics, but cannot move only the stocks they happened to cover.
+        ranking_map = local_factor_map
+        ranking_mode = "local_uniform_fallback"
     meta = {
-        "ranking_mode": "remote_enriched" if full_coverage else "local_uniform_fallback",
+        "ranking_mode": ranking_mode,
         "remote_complete_count": complete,
         "remote_expected_count": len(codes),
+        "remote_tiebreak_max_points": 0.0,
     }
-    return (enriched_factor_map if full_coverage else local_factor_map), meta
+    return ranking_map, meta
 
 
 def _unique_codes(codes: Iterable[str]) -> List[str]:

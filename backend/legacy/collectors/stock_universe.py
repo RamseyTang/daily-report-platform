@@ -3,8 +3,8 @@ stock_universe.py
 全量A股行情数据采集器
 行情快照数据源优先级（任一成功即返回，不再继续）：
   1. 本地缓存（2小时内有效）
-  2. 新浪财经 HTTP 直连（主力，完全绕过东方财富，系统代理下也稳定）
-  3. 腾讯证券 HTTP 直连（兜底）
+  2. 腾讯证券 HTTP 直连（提供可审计上游时间）
+  3. 新浪财经（仅展示兜底；无上游时间，不进入执行级全量快照）
   4. AData 实时行情（可选兜底，当前网络下可能返回空）
   5. AkShare stock_zh_a_spot_em（东方财富全量，用 no_proxy_call 包一层，仍可能被境外代理阻断）
   6. AkShare 沪/深/北 分市采集（最后兜底）
@@ -14,6 +14,7 @@ no_proxy_session() / no_proxy_call()，规避 macOS 系统代理 + Clash/V2Ray �
 """
 
 import json
+import glob
 import logging
 import os
 import re
@@ -60,6 +61,7 @@ _SNAPSHOT_HEALTH_LOCK = threading.Lock()
 _LAST_SNAPSHOT_HEALTH = {
     "status": "unknown", "source": "", "actual_count": 0,
     "expected_count": 0, "coverage_ratio": 0.0, "accepted_by": "not_checked",
+    "source_attempts": [], "excluded_nontrading": 0,
 }
 
 
@@ -307,6 +309,43 @@ class StockUniverse:
             logger.warning("  [行情快照] 排除 %s 条缺少可信上游时间的报价", rejected)
         return trusted
 
+    @staticmethod
+    def _tradability_status(item: Dict) -> str:
+        """Classify a quote without deleting raw evidence from the snapshot."""
+        name = str(item.get("name") or "").strip()
+        upper_name = name.upper()
+        if (
+            re.search(r"(^|\*)PT", upper_name)
+            or any(marker in name for marker in ("退市", "已退", "已合并", "无效", "终止上市"))
+        ):
+            return "invalid_or_delisted"
+        if float(item.get("price") or 0) <= 0:
+            return "invalid_quote"
+        if (
+            ("volume" in item or "turnover" in item)
+            and float(item.get("volume") or 0) <= 0
+            and float(item.get("turnover") or 0) <= 0
+        ):
+            return "suspended_or_inactive"
+        quote_at = StockUniverse._parse_quote_timestamp(item.get("quote_at"))
+        now = datetime.now(_MARKET_TZ).replace(tzinfo=None)
+        if (
+            item.get("is_final") is False
+            and quote_at
+            and quote_at.date() == now.date()
+            and (now.hour, now.minute) >= (15, 10)
+            and (quote_at.hour, quote_at.minute) < (15, 0)
+        ):
+            return "stale_nonfinal"
+        return "tradable"
+
+    @classmethod
+    def _annotate_tradability(cls, snapshot: Dict[str, Dict]) -> Dict[str, Dict]:
+        for item in (snapshot or {}).values():
+            if isinstance(item, dict):
+                item["tradability_status"] = cls._tradability_status(item)
+        return snapshot
+
     def _load_industry_map(self) -> Dict[str, str]:
         """Load one market-wide industry map; never issue per-stock requests here."""
         key = _today_num()
@@ -386,8 +425,40 @@ class StockUniverse:
                         str(code): dict(item)
                         for code, item in raw.items() if isinstance(item, dict)
                     }
+                    if len(data) < 1000 or not any(
+                        item.get("listing_source") == "tushare_stock_basic"
+                        for item in data.values()
+                    ):
+                        data = {}
                 except (OSError, ValueError, TypeError) as exc:
                     logger.debug("  [股票主数据] 缓存读取失败: %s", exc)
+            if not data:
+                try:
+                    import config as legacy_config
+                    token = str(getattr(legacy_config, "TUSHARE_TOKEN", "") or "").strip()
+                    if token:
+                        import tushare as ts
+                        ts.set_token(token)
+                        df = no_proxy_call(
+                            ts.pro_api().stock_basic,
+                            exchange="",
+                            list_status="L",
+                            fields="ts_code,name,industry,list_date",
+                            timeout=20,
+                        )
+                        if df is not None and not df.empty:
+                            for _, row in df.iterrows():
+                                code = str(row.get("ts_code") or "").split(".")[0].zfill(6)
+                                listing_date = str(row.get("list_date") or "").strip()
+                                if code and listing_date and listing_date.lower() != "nan":
+                                    data[code] = {
+                                        "name": str(row.get("name") or "").strip(),
+                                        "industry": str(row.get("industry") or "").strip(),
+                                        "list_date": listing_date,
+                                        "listing_source": "tushare_stock_basic",
+                                    }
+                except Exception as exc:
+                    logger.warning("  [股票主数据] Tushare stock_basic 失败: %s", exc)
             if not data:
                 try:
                     import config as legacy_config
@@ -407,7 +478,7 @@ class StockUniverse:
                             for _, row in df.iterrows():
                                 code = str(row.get("ts_code") or "").split(".")[0].zfill(6)
                                 listing_date = str(row.get("issue_date") or "").strip()
-                                if code and listing_date:
+                                if code and listing_date and listing_date.lower() != "nan":
                                     data[code] = {
                                         "industry": "",
                                         "list_date": listing_date,
@@ -415,32 +486,6 @@ class StockUniverse:
                                     }
                 except Exception as exc:
                     logger.warning("  [股票主数据] Tushare new_share 失败: %s", exc)
-            if not data:
-                try:
-                    import config as legacy_config
-                    token = str(getattr(legacy_config, "TUSHARE_TOKEN", "") or "").strip()
-                    if token:
-                        import tushare as ts
-                        ts.set_token(token)
-                        df = no_proxy_call(
-                            ts.pro_api().stock_basic,
-                            exchange="",
-                            list_status="L",
-                            fields="ts_code,industry,list_date",
-                            timeout=20,
-                        )
-                        if df is not None and not df.empty:
-                            data = {}
-                            for _, row in df.iterrows():
-                                code = str(row.get("ts_code") or "").split(".")[0].zfill(6)
-                                if code:
-                                    data[code] = {
-                                        "industry": str(row.get("industry") or "").strip(),
-                                        "list_date": str(row.get("list_date") or "").strip(),
-                                        "listing_source": "tushare_stock_basic",
-                                    }
-                except Exception as exc:
-                    logger.warning("  [股票主数据] Tushare stock_basic 失败: %s", exc)
             if data:
                 try:
                     tmp = cache_file + ".tmp"
@@ -632,7 +677,9 @@ class StockUniverse:
                     trusted = self._trusted_timestamped_snapshot(mem["data"])
                     if len(trusted) == len(mem["data"]):
                         logger.info(f"  [行情快照] 内存命中，{len(trusted)} 只")
-                        return self._enrich_snapshot_industry(trusted)
+                        return self._enrich_snapshot_industry(
+                            self._annotate_tradability(trusted)
+                        )
                     logger.warning("  [行情快照] 内存缓存含时间不可验证报价，继续重新拉取")
 
             # 2. 文件缓存（2 小时）
@@ -644,11 +691,15 @@ class StockUniverse:
                         data = json.load(f)
                     logger.info(f"  [行情快照] 文件命中，{len(data)} 只 ({int(age)}s 前采集)")
                     try:
-                        expected = self._expected_snapshot_codes(self.get_all_stocks(use_cache=True))
+                        expected = self._current_expected_snapshot_codes(
+                            self.get_all_stocks(use_cache=True)
+                        )
                     except Exception:
                         expected = set()
                     annotated = self._annotate_snapshot(data, file_mtime, "snapshot_file_cache")
-                    trusted = self._trusted_timestamped_snapshot(annotated)
+                    trusted = self._annotate_tradability(
+                        self._trusted_timestamped_snapshot(annotated)
+                    )
                     if not self._snapshot_has_enough_coverage(
                         trusted, expected, "snapshot_file_cache",
                     ):
@@ -668,15 +719,18 @@ class StockUniverse:
 
         snapshot: Dict[str, Dict] = {}
         try:
-            expected_codes = self._expected_snapshot_codes(self.get_all_stocks(use_cache=True))
+            expected_codes = self._current_expected_snapshot_codes(
+                self.get_all_stocks(use_cache=True)
+            )
         except Exception as e:
             logger.debug(f"  [行情快照] 股票列表数量获取失败，覆盖率仅按绝对数量判断: {e}")
             expected_codes = set()
 
-        # 新浪/腾讯 HTTP 直连是主路径；AData/AkShare 这类三方库导入在部分
+        # 腾讯是默认执行级主源。新浪全量接口没有可审计的上游 quote_at，
+        # 保留解析器供展示/诊断，但不再每次白跑后被可信时间过滤器全量丢弃。
+        # AData/AkShare 这类三方库导入在部分
         # macOS/Python 环境会卡在动态库加载阶段，默认不进入主流程关键路径。
         sources = [
-            ("新浪财经",       self._snapshot_from_sina),
             ("腾讯证券",       self._snapshot_from_tencent),
         ]
         if _env_bool("SNAPSHOT_ADATA_ENABLED", False):
@@ -688,23 +742,51 @@ class StockUniverse:
             ])
 
         selected_source = ""
+        source_attempts = [{
+            "source": "新浪财经", "status": "skipped", "received": 0,
+            "trusted": 0, "elapsed_seconds": 0.0,
+            "reason": "display_only_no_upstream_timestamp", "selected": False,
+        }]
         for label, func in sources:
             logger.info(f"  [行情快照] 尝试数据源: {label}...")
+            started_at = time.time()
             try:
                 candidate = func()
             except Exception as e:
                 logger.warning(f"  [行情快照-{label}] 异常: {e}")
+                source_attempts.append({
+                    "source": label, "status": "error", "received": 0,
+                    "trusted": 0, "elapsed_seconds": round(time.time() - started_at, 3),
+                    "reason": f"{type(e).__name__}: {str(e)[:120]}", "selected": False,
+                })
                 continue
-            trusted = self._trusted_timestamped_snapshot(candidate)
-            if self._snapshot_has_enough_coverage(trusted, expected_codes, label):
+            annotated = self._annotate_snapshot(candidate, time.time(), label)
+            trusted = self._annotate_tradability(
+                self._trusted_timestamped_snapshot(annotated)
+            )
+            accepted = self._snapshot_has_enough_coverage(trusted, expected_codes, label)
+            source_attempts.append({
+                "source": label,
+                "status": "selected" if accepted else "rejected",
+                "received": len(candidate or {}), "trusted": len(trusted),
+                "elapsed_seconds": round(time.time() - started_at, 3),
+                "reason": "" if accepted else str(get_snapshot_coverage_health().get("accepted_by") or "rejected"),
+                "selected": accepted,
+            })
+            if accepted:
                 snapshot = trusted
                 selected_source = label
                 break
 
+        health = get_snapshot_coverage_health()
+        _set_snapshot_coverage_health(**{**health, "source_attempts": source_attempts})
+
         if snapshot:
             now_ts = time.time()
             snapshot = self._enrich_snapshot_industry(
-                self._annotate_snapshot(snapshot, now_ts, selected_source or "market_snapshot")
+                self._annotate_tradability(
+                    self._annotate_snapshot(snapshot, now_ts, selected_source or "market_snapshot")
+                )
             )
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(snapshot, f, ensure_ascii=False)
@@ -918,9 +1000,77 @@ class StockUniverse:
                 and StockUniverse._is_supported_a_share_code(code)
                 and "ST" not in name
                 and "退" not in name
+                and not re.search(r"(^|\*)PT", name)
+                and not any(marker in name for marker in ("已合并", "无效", "终止上市"))
             ):
                 codes.add(code)
         return codes
+
+    def _current_expected_snapshot_codes(self, stocks: List[Dict]) -> set[str]:
+        """Keep the collection universe as the stable coverage denominator.
+
+        Cached active lists are useful enrichment, but absence from a partial
+        cache is not independent proof that a listed code is inactive.
+        """
+        expected = self._expected_snapshot_codes(stocks)
+        master_codes: set[str] = set()
+        master_stats = {
+            "status": "unavailable",
+            "source": "cached_tushare_stock_basic",
+            "active_count": 0,
+            "named_count": 0,
+        }
+        required_master_count = max(1000, _MIN_SNAPSHOT_ABSOLUTE)
+        candidates: list[Dict[str, Dict[str, str]]] = []
+        with _STOCK_BASIC_MEM_LOCK:
+            memory_value = _STOCK_BASIC_MEM.get("data") or {}
+            if isinstance(memory_value, dict) and any(
+                isinstance(item, dict) and str(item.get("name") or "").strip()
+                for item in memory_value.values()
+            ):
+                candidates.append(memory_value)
+        for path in reversed(sorted(glob.glob(os.path.join(DATA_DIR, "stock_basic_*.json")))):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    value = json.load(handle) or {}
+            except (OSError, ValueError, TypeError):
+                continue
+            if isinstance(value, dict):
+                candidates.append(value)
+        for metadata in candidates:
+            active_rows = {
+                str(code): item
+                for code, item in metadata.items()
+                if isinstance(item, dict)
+                and item.get("listing_source") == "tushare_stock_basic"
+                and self._is_supported_a_share_code(str(code))
+            }
+            named_rows = {
+                code: item for code, item in active_rows.items()
+                if str(item.get("name") or "").strip()
+            }
+            master_stats.update(
+                active_count=max(master_stats["active_count"], len(active_rows)),
+                named_count=max(master_stats["named_count"], len(named_rows)),
+            )
+            if len(named_rows) < required_master_count:
+                # A complete legacy cache without names proves older files use
+                # the same unscoped schema; do not reread every historical day.
+                if len(active_rows) >= required_master_count:
+                    break
+                continue
+            master_codes = {
+                code for code, item in named_rows.items()
+                if code in self._expected_snapshot_codes([{
+                    "code": code,
+                    "name": str(item.get("name") or ""),
+                }])
+            }
+            if len(master_codes) >= required_master_count:
+                master_stats.update(status="ok", scoped_active_count=len(master_codes))
+                break
+        self._expected_master_health = master_stats
+        return expected | master_codes
 
     @staticmethod
     def _snapshot_min_expected(expected_count: int) -> int:
@@ -947,15 +1097,36 @@ class StockUniverse:
         else:
             expected_set = {str(code) for code in (expected_codes or set())}
             expected_count = len(expected_set)
+        all_snapshot_codes = {str(code) for code in snapshot}
+        excluded_by_status: Dict[str, int] = {}
+        nontrading_codes = set()
+        for code, item in (snapshot or {}).items():
+            status = str((item or {}).get("tradability_status") or "tradable")
+            if status == "tradable":
+                continue
+            nontrading_codes.add(str(code))
+            excluded_by_status[status] = excluded_by_status.get(status, 0) + 1
+        # No quote payload may shrink the expected denominator. A row that the
+        # source calls suspended, invalid, or delisted stays a visible miss
+        # until independent listed-company master data confirms the universe.
+        health_extra = {
+            "excluded_nontrading": len(nontrading_codes),
+            "excluded_nontrading_by_status": excluded_by_status,
+            "excluded_from_expected": 0,
+            "independent_listed_master": getattr(
+                self, "_expected_master_health", {"status": "not_checked"},
+            ),
+        }
         if not expected_is_count and not expected_set:
             _set_snapshot_coverage_health(
                 status="error", source=label, actual_count=0,
                 expected_count=0, coverage_ratio=None,
                 accepted_by="expected_unavailable",
+                **health_extra,
             )
             logger.warning("  [行情快照-%s] 股票池分母不可用，拒绝标记全量快照", label)
             return False
-        snapshot_codes = {str(code) for code in snapshot}
+        snapshot_codes = all_snapshot_codes - nontrading_codes
         actual_codes = snapshot_codes & expected_set if expected_set else snapshot_codes
         unexpected_count = len(snapshot_codes - expected_set) if expected_set else 0
 
@@ -983,6 +1154,7 @@ class StockUniverse:
                 status="error", source=label, actual_count=0,
                 expected_count=int(expected_count or 0), coverage_ratio=0.0,
                 accepted_by="empty",
+                **health_extra,
             )
             logger.warning(f"  [行情快照-{label}] 返回空数据，继续后续兜底")
             return False
@@ -1008,6 +1180,7 @@ class StockUniverse:
                     expected_count=expected_count, coverage_ratio=round(ratio, 4),
                     accepted_by="high_coverage_tolerance", minimum_required=min_expected,
                     market_coverage=market_coverage, unexpected_count=unexpected_count,
+                    **health_extra,
                 )
                 return True
             expected_text = f"/预期{expected_count}" if expected_count else ""
@@ -1020,13 +1193,21 @@ class StockUniverse:
                 expected_count=expected_count, coverage_ratio=round(ratio, 4),
                 accepted_by="rejected", minimum_required=min_expected,
                 market_coverage=market_coverage, unexpected_count=unexpected_count,
+                **health_extra,
             )
             return False
+        master_unavailable = (
+            not expected_is_count
+            and health_extra["independent_listed_master"].get("status") == "unavailable"
+        )
         _set_snapshot_coverage_health(
-            status="ok", source=label, actual_count=actual_count,
+            status="warning" if master_unavailable else "ok", source=label, actual_count=actual_count,
             expected_count=expected_count, coverage_ratio=round(ratio, 4) if expected_count else None,
-            accepted_by="threshold", minimum_required=min_expected,
+            accepted_by=(
+                "threshold_master_unverified" if master_unavailable else "threshold"
+            ), minimum_required=min_expected,
             market_coverage=market_coverage, unexpected_count=unexpected_count,
+            **health_extra,
         )
         return True
 

@@ -40,7 +40,11 @@ from app.utils.time_utils import local_now
 
 logger = logging.getLogger(__name__)
 
-TRIGGER_AUDIT_SCHEMA_VERSION = 2
+TRIGGER_AUDIT_SCHEMA_VERSION = 3
+MARKET_CLOSE = time(15, 0)
+MORNING_OPEN = time(9, 30)
+MORNING_CLOSE = time(11, 30)
+AFTERNOON_OPEN = time(13, 0)
 
 
 def _as_date(value: Any) -> date | None:
@@ -133,6 +137,52 @@ def _candidate_window(item: dict[str, Any], audit_date: date) -> tuple[datetime,
     return start, end, ""
 
 
+def _not_eligible_today(item: dict[str, Any], audit_date: date) -> bool:
+    """Candidates created after the close start monitoring next trading day."""
+    added_at = _as_datetime(item.get("added_at"))
+    return bool(
+        added_at
+        and added_at.date() == audit_date
+        and added_at.time() >= MARKET_CLOSE
+    )
+
+
+def _is_trading_session(value: datetime) -> bool:
+    return (
+        MORNING_OPEN <= value.time() <= MORNING_CLOSE
+        or AFTERNOON_OPEN <= value.time() <= MARKET_CLOSE
+    )
+
+
+def _execution_times(event: dict[str, Any]) -> tuple[datetime | None, datetime | None, str]:
+    """Return (market_time, committed_at, source) without trusting write time as a quote.
+
+    New outbox events preserve the time of the quote that satisfied the rule and
+    the later durable commit separately.  Older events only have a commit time;
+    callers must treat those as legacy evidence rather than silently claiming an
+    intraday trigger happened at that time.
+    """
+    quote_at = _as_datetime(event.get("quote_at"))
+    if quote_at:
+        return quote_at, _as_datetime(event.get("committed_at") or event.get("executed_at") or event.get("created_at")), "quote_at"
+    signal_at = _as_datetime(event.get("signal_at"))
+    if signal_at:
+        return signal_at, _as_datetime(event.get("committed_at") or event.get("executed_at") or event.get("created_at")), "signal_at"
+    return None, _as_datetime(event.get("committed_at") or event.get("executed_at") or event.get("created_at")), "legacy_commit"
+
+
+def _recovered_candidate_from_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Read an archived candidate only when the outbox kept the complete row."""
+    result = event.get("result") if isinstance(event.get("result"), dict) else {}
+    candidate = result.get("item") if isinstance(result.get("item"), dict) else None
+    if not isinstance(candidate, dict):
+        return None
+    item_id = str(event.get("item_id") or "")
+    if not item_id or str(candidate.get("id") or "") != item_id:
+        return None
+    return candidate
+
+
 def _buy_execution_evidence(
     db: Session, audit_date: date, state: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
@@ -150,6 +200,10 @@ def _buy_execution_evidence(
         when: datetime | date | None,
         source: str,
         precision: str = "date",
+        *,
+        committed_at: datetime | None = None,
+        market_time_source: str = "",
+        legacy_time_only: bool = False,
     ) -> None:
         key = str(item_id or "")
         normalized_code = str(code or "")
@@ -157,18 +211,28 @@ def _buy_execution_evidence(
             mapping.setdefault(key, []).append({
                 "time": when, "code": normalized_code, "source": source,
                 "precision": precision,
+                "committed_at": committed_at,
+                "market_time_source": market_time_source,
+                "legacy_time_only": legacy_time_only,
             })
 
     for event in state.get("execution_outbox", []):
         if str(event.get("kind") or "") != "watchlist":
             continue
-        raw_executed_at = event.get("executed_at") or event.get("created_at")
-        executed_at = _as_datetime(raw_executed_at)
+        market_time, committed_at, market_time_source = _execution_times(event)
+        raw_market_time = event.get("quote_at") or event.get("signal_at")
+        # The durable outbox is authoritative only when it contains the
+        # observation that caused the execution.  A legacy commit timestamp is
+        # retained for compatibility but cannot prove intraday eligibility.
+        executed_at = market_time or committed_at
         # The durable outbox is the authoritative same-day tracker evidence.
         if executed_at:
             add(
                 event.get("item_id"), event.get("code"), executed_at,
-                "execution_outbox", _timestamp_precision(raw_executed_at),
+                "execution_outbox", _timestamp_precision(raw_market_time or committed_at),
+                committed_at=committed_at,
+                market_time_source=market_time_source,
+                legacy_time_only=market_time is None,
             )
 
     for bucket in ("open", "closed"):
@@ -218,15 +282,19 @@ def _buy_execution_after_trigger(
     trigger_time: datetime,
     cutoff: datetime,
     audit_date: date,
-) -> tuple[bool, bool]:
-    """Return (executed, ambiguous_second_precision) for matching evidence."""
+) -> tuple[bool, bool, bool]:
+    """Return (executed, ambiguous_second_precision, evidence_insufficient)."""
     code = str(item.get("code") or "")
     ambiguous = False
+    insufficient = False
     for evidence in executions:
         value = evidence["time"]
         if isinstance(value, datetime):
             if evidence.get("code") == code and trigger_time <= value <= cutoff:
-                return True, False
+                if evidence.get("legacy_time_only") and not _is_trading_session(value):
+                    insufficient = True
+                    continue
+                return True, False, False
             if (
                 evidence.get("code") == code
                 and evidence.get("precision") == "second"
@@ -236,17 +304,45 @@ def _buy_execution_after_trigger(
                 ambiguous = True
         elif value < audit_date:
             # Historic date-only evidence remains readable for migrated data.
-            return True, False
-    return False, ambiguous
+            return True, False, False
+    return False, ambiguous, insufficient
 
 
 def _empty_counts() -> dict[str, int]:
     return {
         "triggered_and_executed": 0,
+        "executed_outside_eligible_window": 0,
         "condition_not_met": 0,
+        "not_eligible_today": 0,
         "triggered_but_not_executed": 0,
         "evidence_insufficient": 0,
     }
+
+
+def _same_day_exact_execution(
+    events: list[dict[str, Any]], audit_date: date,
+) -> dict[str, Any] | None:
+    for event in events or []:
+        executed_at = event.get("time")
+        if isinstance(executed_at, datetime) and executed_at.date() == audit_date:
+            return event
+    return None
+
+
+def _outside_trading_session_execution(
+    events: list[dict[str, Any]], audit_date: date,
+) -> dict[str, Any] | None:
+    for event in events or []:
+        executed_at = event.get("time")
+        if event.get("legacy_time_only"):
+            # A post-close commit may have been caused by a valid 14:59 quote.
+            # Only the preserved market observation can prove a window breach.
+            continue
+        if not isinstance(executed_at, datetime) or executed_at.date() != audit_date:
+            continue
+        if not _is_trading_session(executed_at):
+            return event
+    return None
 
 
 def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -256,8 +352,9 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
         if str(event.get("kind") or "") != "pending_sell":
             continue
         item_id = str(event.get("item_id") or "")
-        raw_executed_at = event.get("executed_at") or event.get("created_at")
-        executed_at = _as_datetime(raw_executed_at)
+        market_time, committed_at, market_time_source = _execution_times(event)
+        raw_market_time = event.get("quote_at") or event.get("signal_at")
+        executed_at = market_time or committed_at
         position_id = str(event.get("position_id") or "")
         code = str(event.get("code") or "")
         if not item_id or not executed_at or not position_id or not code:
@@ -267,7 +364,10 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "position_id": position_id,
             "code": code,
             "source": "execution_outbox",
-            "precision": _timestamp_precision(raw_executed_at),
+            "precision": _timestamp_precision(raw_market_time or committed_at),
+            "committed_at": committed_at,
+            "market_time_source": market_time_source,
+            "legacy_time_only": market_time is None,
         })
 
     for item in state.get("pending_sells_archive", []):
@@ -285,6 +385,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "code": code,
             "source": "pending_sells_archive",
             "precision": _timestamp_precision(item.get("executed_at")),
+            "legacy_time_only": True,
         })
     return mapping
 
@@ -326,24 +427,28 @@ def _sell_execution_after_trigger(
     trigger_time: datetime,
     audit_date: date,
     evidence: dict[str, list[dict[str, Any]]],
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, bool]:
     item_id = str(item.get("id") or "")
     position_id = str(item.get("position_id") or "")
     code = str(item.get("code") or "")
     cutoff = datetime.combine(audit_date, time.max)
     ambiguous = False
+    insufficient = False
     for row in evidence.get(item_id, []):
         if row.get("position_id") != position_id or row.get("code") != code:
             continue
         if trigger_time <= row["time"] <= cutoff:
-            return True, False
+            if row.get("legacy_time_only") and not _is_trading_session(row["time"]):
+                insufficient = True
+                continue
+            return True, False, False
         if (
             row.get("precision") == "second"
             and row["time"].replace(microsecond=0) == trigger_time.replace(microsecond=0)
             and row["time"] <= cutoff
         ):
             ambiguous = True
-    return False, ambiguous
+    return False, ambiguous, insufficient
 
 
 def _sell_has_date_only_execution(item: dict[str, Any], audit_date: date) -> bool:
@@ -467,9 +572,27 @@ def _audit_tracker_sells(
         code = str(item.get("code") or "")
         sample_start, sample_end, window_error = _candidate_window(item, audit_date)
         trigger = None
+        late_execution = None
         evidence_issues: list[str] = []
         conclusive_seen = False
-        if item.get("is_reduce") and not str(item.get("reduce_to") or "").strip():
+        invalid_window_execution = _outside_trading_session_execution(
+            evidence.get(item_id, []), audit_date,
+        )
+        if invalid_window_execution:
+            late_execution = invalid_window_execution
+            reason = "待卖项在非交易时段发生成交，违反交易窗口约束"
+            state_name = "executed_outside_eligible_window"
+            samples = []
+        elif _not_eligible_today(item, audit_date):
+            late_execution = _same_day_exact_execution(evidence.get(item_id, []), audit_date)
+            if late_execution:
+                reason = "待卖项在收盘后创建但当日仍发生成交，违反非交易窗口约束"
+                state_name = "executed_outside_eligible_window"
+            else:
+                reason = "待卖项在收盘后创建，下一交易日才进入分钟触发监控"
+                state_name = "not_eligible_today"
+            samples = []
+        elif item.get("is_reduce") and not str(item.get("reduce_to") or "").strip():
             reason = "减仓规则缺少唯一 reduce_to，无法安全执行"
             state_name = "evidence_insufficient"
             samples = []
@@ -524,9 +647,9 @@ def _audit_tracker_sells(
 
             if trigger:
                 trigger_time = _as_datetime(trigger["time"])
-                executed, ambiguous_execution = (
+                executed, ambiguous_execution, incomplete_execution_evidence = (
                     _sell_execution_after_trigger(item, trigger_time, audit_date, evidence)
-                    if trigger_time else (False, False)
+                    if trigger_time else (False, False, False)
                 )
                 if executed:
                     state_name, reason = "triggered_and_executed", trigger["reason"]
@@ -534,6 +657,11 @@ def _audit_tracker_sells(
                     state_name, reason = (
                         "evidence_insufficient",
                         f"{trigger['reason']}；成交仅有秒级时间，无法证明同秒内先触发后成交",
+                    )
+                elif incomplete_execution_evidence:
+                    state_name, reason = (
+                        "evidence_insufficient",
+                        f"{trigger['reason']}；成交只保留非交易时段的落库时间，缺少可信行情时间",
                     )
                 elif _sell_has_date_only_execution(item, audit_date):
                     state_name, reason = (
@@ -561,19 +689,23 @@ def _audit_tracker_sells(
             "position_id": str(item.get("position_id") or ""),
             "code": code, "name": str(item.get("name") or ""),
             "state": state_name, "reason": reason, "trigger": trigger,
+            "execution_evidence": late_execution,
             "is_reduce": bool(item.get("is_reduce")),
         })
 
     status = (
-        "error" if counts["triggered_but_not_executed"]
+        "error" if counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
         else "warning" if counts["evidence_insufficient"]
         else "ok"
     )
     return {
         "scope": "tracker_sell", "audit_date": str(audit_date), "status": status,
         "counts": counts, "items": rows,
-        "repair_required": bool(counts["triggered_but_not_executed"]),
-        "message": "检测到待卖条件满足但 tracker 未执行" if status == "error" else
+        "repair_required": bool(
+            counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+        ),
+        "message": "检测到待卖项在非交易窗口成交" if counts["executed_outside_eligible_window"] else
+                   "检测到待卖条件满足但 tracker 未执行" if status == "error" else
                    "部分待卖项缺少足够分钟或成交证据" if status == "warning" else
                    "tracker 待卖触发与执行一致",
     }
@@ -586,6 +718,7 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
     )
     execution_evidence = _buy_execution_evidence(db, audit_date, tracker_state)
     tracker_items = _tracker_items(audit_date, tracker_state)
+    tracker_item_ids = {str(item.get("id") or "") for item in tracker_items}
     rows: list[dict[str, Any]] = []
     counts = _empty_counts()
 
@@ -594,6 +727,35 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
     for item in tracker_items:
         item_id = str(item.get("id") or "")
         code = str(item.get("code") or "")
+        invalid_window_execution = _outside_trading_session_execution(
+            execution_evidence.get(item_id, []), audit_date,
+        )
+        not_eligible_today = _not_eligible_today(item, audit_date)
+        same_day_ineligible_execution = (
+            _same_day_exact_execution(execution_evidence.get(item_id, []), audit_date)
+            if not_eligible_today else None
+        )
+        if invalid_window_execution or same_day_ineligible_execution or not_eligible_today:
+            late_execution = invalid_window_execution or same_day_ineligible_execution
+            state = (
+                "executed_outside_eligible_window" if late_execution
+                else "not_eligible_today"
+            )
+            counts[state] += 1
+            rows.append({
+                "scope": "tracker", "watchlist_item_id": item_id, "code": code,
+                "name": str(item.get("name") or ""), "state": state,
+                "reason": (
+                    "候选在非交易时段发生成交，违反交易窗口约束"
+                    if invalid_window_execution
+                    else "候选在收盘后创建但当日已有成交证据，违反候选生命周期约束"
+                    if same_day_ineligible_execution
+                    else "候选在收盘后创建，下一交易日才进入分钟触发监控"
+                ),
+                "trigger": None,
+                "execution_evidence": late_execution,
+            })
+            continue
         if _is_opening_expiry_archive(item, audit_date):
             counts["condition_not_met"] += 1
             rows.append({
@@ -668,11 +830,11 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
         if trigger:
             trigger_time = _as_datetime(trigger["time"])
             execution_cutoff = min(end, sample_end)
-            executed, ambiguous_execution = (
+            executed, ambiguous_execution, incomplete_execution_evidence = (
                 _buy_execution_after_trigger(
                     item, execution_evidence.get(item_id, []), trigger_time,
                     execution_cutoff, audit_date,
-                ) if trigger_time else (False, False)
+                ) if trigger_time else (False, False, False)
             )
             if executed:
                 state, reason = "triggered_and_executed", trigger["reason"]
@@ -680,6 +842,11 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
                 state, reason = (
                     "evidence_insufficient",
                     f"{trigger['reason']}；成交仅有秒级时间，无法证明同秒内先触发后成交",
+                )
+            elif incomplete_execution_evidence:
+                state, reason = (
+                    "evidence_insufficient",
+                    f"{trigger['reason']}；成交只保留非交易时段的落库时间，缺少可信行情时间",
                 )
             else:
                 state, reason = (
@@ -703,11 +870,89 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
             "trigger": trigger,
         })
 
-    buy_status = "error" if counts["triggered_but_not_executed"] else "warning" if counts["evidence_insufficient"] else "ok"
+    # Legacy versions can remove a successful candidate without preserving its
+    # terminal archive row.  Recovery is intentionally stricter than ordinary
+    # replay: an outbox write by itself cannot prove when a market condition was
+    # observed, nor whether the candidate was eligible at that moment.
+    for event in tracker_state.get("execution_outbox", []):
+        if str(event.get("kind") or "") != "watchlist":
+            continue
+        item_id = str(event.get("item_id") or "")
+        market_time, committed_at, market_time_source = _execution_times(event)
+        event_date = (market_time or committed_at)
+        if (
+            not item_id
+            or item_id in tracker_item_ids
+            or not event_date
+            or event_date.date() != audit_date
+        ):
+            continue
+        result = event.get("result") if isinstance(event.get("result"), dict) else {}
+        details = result.get("item") if isinstance(result.get("item"), dict) else result
+        recovered_candidate = _recovered_candidate_from_event(event)
+        execution_evidence = {
+            "market_time": market_time.isoformat() if market_time else None,
+            "market_time_source": market_time_source,
+            "committed_at": committed_at.isoformat() if committed_at else None,
+        }
+        if market_time is None:
+            state = "evidence_insufficient"
+            reason = "历史终态候选缺失，outbox 仅保留落库时间，无法证明触发行情时间与候选资格"
+        elif not _is_trading_session(market_time):
+            state = "executed_outside_eligible_window"
+            reason = "历史终态候选缺失，但可信行情时间位于非交易时段，不能认定为正常成交"
+        elif recovered_candidate is None:
+            state = "evidence_insufficient"
+            reason = "历史终态候选缺失，outbox 未保留候选生命周期，无法证明成交时仍具备执行资格"
+        else:
+            window_start, window_end, window_error = _candidate_window(
+                recovered_candidate, audit_date,
+            )
+            if (
+                window_error
+                or _not_eligible_today(recovered_candidate, audit_date)
+                or not (window_start <= market_time <= window_end)
+            ):
+                state = "executed_outside_eligible_window"
+                reason = (
+                    "历史恢复的行情时间不在候选可执行生命周期内"
+                    if not window_error else window_error
+                )
+            else:
+                state = "triggered_and_executed"
+                reason = "历史终态候选缺失，已由候选生命周期与可信行情/提交时间恢复成交事实"
+        counts[state] += 1
+        rows.append({
+            "scope": "tracker", "watchlist_item_id": item_id,
+            "code": str(event.get("code") or details.get("code") or ""),
+            "name": str(details.get("name") or event.get("code") or ""),
+            "state": state,
+            "reason": reason,
+            "trigger": {
+                "time": market_time.isoformat() if market_time else None,
+                "price": event.get("price"),
+                "reason": str(
+                    (event.get("notification_payload") or {}).get("reason")
+                    if isinstance(event.get("notification_payload"), dict)
+                    else ""
+                ),
+            },
+            "evidence_source": "execution_outbox",
+            "execution_evidence": execution_evidence,
+            "lifecycle_recovered": True,
+        })
+
+    buy_status = (
+        "error"
+        if counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+        else "warning" if counts["evidence_insufficient"] else "ok"
+    )
     buy_report = {
         "scope": "tracker_buy", "audit_date": str(audit_date), "status": buy_status,
         "counts": counts, "items": rows,
-        "repair_required": bool(counts["triggered_but_not_executed"]),
+        "repair_required": bool(
+            counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+        ),
     }
     sell_report = _audit_tracker_sells(db, audit_date, tracker_state)
     status = (
@@ -727,7 +972,11 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
         "repair_required": bool(
             buy_report["repair_required"] or sell_report["repair_required"]
         ),
-        "message": "检测到 tracker 待买或待卖条件满足但未执行" if status == "error" else
+        "message": "检测到 tracker 在非交易窗口成交" if (
+            counts["executed_outside_eligible_window"]
+            or sell_report["counts"]["executed_outside_eligible_window"]
+        ) else
+                   "检测到 tracker 待买或待卖条件满足但未执行" if status == "error" else
                    "部分 tracker 待买或待卖项缺少足够证据" if status == "warning" else
                    "tracker 待买与待卖触发执行一致",
     }

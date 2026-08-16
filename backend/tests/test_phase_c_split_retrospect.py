@@ -109,7 +109,7 @@ def test_phase_c_source_health_rejects_old_run_record_without_blocking_hard_gate
             "value": {"status": "ok", "money_flow_complete_count": 8},
         },
     })
-    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status", lambda: {
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
         "status": "completed", "target_date": str(review_date),
         "stale": False, "missing": 0, "last_error": "",
     })
@@ -122,6 +122,201 @@ def test_phase_c_source_health_rejects_old_run_record_without_blocking_hard_gate
     assert source_health["stale_sections"] == ["candidate_factors"]
     assert source_health["candidate_factors"]["status"] is None
     assert any("candidate_factors 健康记录不属于当前" in warning for warning in quality["warnings"])
+
+
+def test_phase_c_treats_reachable_no_new_news_as_healthy(app_module, db, monkeypatch):
+    from app.models.analysis import AnalysisRun
+    from app.models.snapshot import StockSnapshot
+    from app.services import phase_c_service
+
+    review_date = date(2026, 5, 20)
+    run = AnalysisRun(
+        run_date=review_date, market_snapshot_date=review_date,
+        status="completed", trigger="test",
+        started_at=datetime(2026, 5, 20, 9), completed_at=datetime(2026, 5, 20, 17),
+    )
+    db.add(run)
+    db.flush()
+    db.add(StockSnapshot(date=review_date, code="600009", name="测试股", price=10.0))
+    db.commit()
+    health_record = {"run_id": run.id, "recorded_at": "2026-05-20T16:30:00"}
+    monkeypatch.setattr(phase_c_service, "load_operational_health", lambda: {
+        "news_sources": {**health_record, "value": {"channels": [
+            {"name": "TradingEasy研报", "status": "reachable_no_new", "count": 0},
+        ]}},
+        "market_data": {**health_record, "value": {
+            "sector_flow": [{"name": "通信", "source": "eastmoney", "trust_level": "primary"}],
+            "hot_sectors": [{"name": "AI", "source": "eastmoney", "trust_level": "primary"}],
+        }},
+        "macro": {**health_record, "value": {
+            "cpi": {"date": "2026-05", "value": 1.0},
+            "ppi": {"date": "2026-05", "value": -1.0},
+            "pmi": {"date": "2026-05", "manufacturing": 50.0},
+            "lpr": {"date": "2026-05", "1y_lpr": 3.0},
+        }},
+        "candidate_factors": {**health_record, "value": {
+            "status": "ok",
+            "money_flow_complete_count": 1,
+            "money_flow_missing_count": 0,
+            "finance_complete_count": 1,
+            "finance_missing_count": 0,
+        }},
+    })
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
+        "status": "completed", "target_date": str(review_date),
+        "stale": False, "missing": 0, "last_error": "",
+    })
+
+    quality = phase_c_service.check_review_data_quality(db, review_date, run.id)
+
+    assert quality["source_health"]["status"] == "ok"
+    assert quality["source_health"]["news"]["abnormal_sources"] == []
+    assert not any("新闻源存在" in warning for warning in quality["warnings"])
+
+
+def test_daily_kline_status_for_same_date_keeps_live_sync_state(app_module, db, monkeypatch):
+    from app.services import daily_kline_sync
+
+    target_date = date(2026, 5, 25)
+    daily_kline_sync._set_state(
+        status="waiting_close",
+        running=False,
+        target_date=str(target_date),
+        last_error="",
+    )
+    monkeypatch.setattr(
+        daily_kline_sync,
+        "_coverage",
+        lambda *_args: pytest.fail("同日状态不应回查历史覆盖"),
+    )
+
+    status = daily_kline_sync.get_daily_kline_sync_status_for_date(db, target_date)
+
+    assert status["status"] == "waiting_close"
+    assert status["derived"] is False
+    assert status["source"] == "state_file"
+
+
+def test_phase_c_uses_historical_kline_coverage_after_midnight(
+    app_module, db, monkeypatch,
+):
+    from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services import daily_kline_sync, phase_c_service
+
+    review_date = date(2026, 5, 25)
+    run = AnalysisRun(
+        run_date=review_date,
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="test",
+        started_at=datetime(2026, 5, 25, 9),
+        completed_at=datetime(2026, 5, 25, 17),
+    )
+    db.add(run)
+    db.flush()
+    db.add(StockSnapshot(
+        date=review_date,
+        code="KLINEOK1",
+        name="完整覆盖",
+        price=10.0,
+        volume=100,
+        is_final=True,
+    ))
+    db.add(StockKline(
+        code="KLINEOK1",
+        name="完整覆盖",
+        date=review_date,
+        year=review_date.year,
+        close=10.0,
+        volume=100,
+        is_active=True,
+    ))
+    db.commit()
+    health_record = {"run_id": run.id, "recorded_at": "2026-05-25T16:30:00"}
+    monkeypatch.setattr(phase_c_service, "load_operational_health", lambda: {
+        "news_sources": {**health_record, "value": {"channels": []}},
+        "market_data": {**health_record, "value": {"sector_flow": [], "hot_sectors": []}},
+        "macro": {**health_record, "value": {}},
+        "candidate_factors": {**health_record, "value": {}},
+    })
+    # The next day's scheduler state must not turn yesterday's completed coverage into a warning.
+    daily_kline_sync._set_state(
+        status="waiting_close",
+        running=False,
+        target_date="2026-05-26",
+        last_error="次日尚未收盘",
+    )
+
+    quality = phase_c_service.check_review_data_quality(db, review_date, run.id)
+    kline = quality["source_health"]["daily_kline_sync"]
+
+    assert kline["status"] == "historical_derived"
+    assert kline["source"] == "db_coverage"
+    assert kline["derived"] is True
+    assert kline["target_matches_review_date"] is True
+    assert kline["ok"] is True
+    assert kline["last_error"] is None
+    assert not any("日K同步" in warning for warning in quality["warnings"])
+
+
+def test_phase_c_historical_kline_coverage_keeps_real_missing_visible(
+    app_module, db, monkeypatch,
+):
+    from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
+    from app.models.snapshot import StockSnapshot
+    from app.services import daily_kline_sync, phase_c_service
+
+    review_date = date(2026, 5, 26)
+    run = AnalysisRun(
+        run_date=review_date,
+        market_snapshot_date=review_date,
+        status="completed",
+        trigger="test",
+        started_at=datetime(2026, 5, 26, 9),
+        completed_at=datetime(2026, 5, 26, 17),
+    )
+    db.add(run)
+    db.flush()
+    db.add_all([
+        StockSnapshot(
+            date=review_date, code="KLINEMISS1", name="有日K", price=10.0,
+            volume=100, is_final=True,
+        ),
+        StockSnapshot(
+            date=review_date, code="KLINEMISS2", name="缺日K", price=10.0,
+            volume=100, is_final=True,
+        ),
+        StockKline(
+            code="KLINEMISS1", name="有日K", date=review_date,
+            year=review_date.year, close=10.0, volume=100, is_active=True,
+        ),
+    ])
+    db.commit()
+    health_record = {"run_id": run.id, "recorded_at": "2026-05-26T16:30:00"}
+    monkeypatch.setattr(phase_c_service, "load_operational_health", lambda: {
+        "news_sources": {**health_record, "value": {"channels": []}},
+        "market_data": {**health_record, "value": {"sector_flow": [], "hot_sectors": []}},
+        "macro": {**health_record, "value": {}},
+        "candidate_factors": {**health_record, "value": {}},
+    })
+    daily_kline_sync._set_state(
+        status="waiting_close",
+        running=False,
+        target_date="2026-05-27",
+        last_error="次日尚未收盘",
+    )
+
+    quality = phase_c_service.check_review_data_quality(db, review_date, run.id)
+    kline = quality["source_health"]["daily_kline_sync"]
+
+    assert kline["status"] == "historical_derived"
+    assert kline["missing"] == 1
+    assert kline["ok"] is False
+    assert kline["last_error"] is None
+    assert any("日K同步存在覆盖缺口或陈旧数据" in warning for warning in quality["warnings"])
 
 
 def test_manual_phase_c_input_reuses_source_health_quality(app_module, db, monkeypatch):
@@ -164,7 +359,7 @@ def test_manual_phase_c_input_reuses_source_health_quality(app_module, db, monke
         }.items()
     }
     monkeypatch.setattr(phase_c_service, "load_operational_health", lambda: health)
-    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status", lambda: {
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
         "status": "completed", "target_date": str(review_date),
         "stale": False, "missing": 0, "last_error": "",
     })
@@ -218,7 +413,7 @@ def test_phase_c_source_health_fails_closed_for_invalid_records_and_kline(
             "value": {"status": "ok", "money_flow_complete_count": 1},
         },
     })
-    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status", lambda: {
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
         "status": "running", "target_date": str(review_date),
         "stale": False, "missing": 0, "last_error": "",
     })
@@ -262,7 +457,7 @@ def test_phase_c_source_health_warns_when_channel_or_sector_lists_are_missing(
         "macro": {**health_record, "value": {}},
         "candidate_factors": {**health_record, "value": {}},
     })
-    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status", lambda: {
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
         "status": "completed", "target_date": str(review_date),
         "stale": False, "missing": 0, "last_error": "",
     })
@@ -309,7 +504,7 @@ def test_phase_c_source_health_fails_closed_for_malformed_nonempty_source_lists(
         "macro": {**health_record, "value": {}},
         "candidate_factors": {**health_record, "value": {}},
     })
-    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status", lambda: {
+    monkeypatch.setattr(phase_c_service, "get_daily_kline_sync_status_for_date", lambda db, target: {
         "status": "completed", "target_date": str(review_date),
         "stale": False, "missing": 0, "last_error": "",
     })

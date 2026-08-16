@@ -36,7 +36,7 @@ from app.models.live_trading import LiveAccount, LiveAdvice, LiveTrade
 from app.utils.legacy_bridge import init_legacy_path
 from app.utils.time_utils import local_now, local_today
 from app.utils.trading_dates import market_snapshot_date_for_run
-from app.services.daily_kline_sync import get_daily_kline_sync_status
+from app.services.daily_kline_sync import get_daily_kline_sync_status_for_date
 from app.services.operational_health import load_operational_health
 
 logger = logging.getLogger(__name__)
@@ -690,7 +690,7 @@ def _review_source_health(
     bad_news_sources = []
     if channels is not None:
         for row in channels:
-            if row.get("status") in {"ok", "disabled"}:
+            if row.get("status") in {"ok", "disabled", "reachable_no_new"}:
                 continue
             bad_news_sources.append({
                 "name": str(row.get("name") or row.get("source") or "unknown"),
@@ -760,22 +760,26 @@ def _review_source_health(
         )):
             warnings.append("候选资金流或财务覆盖字段缺失，未填充中性值")
 
-    kline = get_daily_kline_sync_status()
+    kline = get_daily_kline_sync_status_for_date(db, review_date)
     kline_target_date = str(kline.get("target_date") or "")[:10]
     kline_matches_review_date = kline_target_date == str(review_date)
+    kline_coverage_known = kline.get("coverage_known") is not False
     kline_ok = bool(
-        kline.get("status") == "completed"
+        kline.get("status") in {"completed", "historical_derived"}
         and kline_matches_review_date
+        and kline_coverage_known
         and not kline.get("last_error")
         and not kline.get("stale")
         and not kline.get("missing")
     )
-    if kline.get("status") != "completed":
+    if kline.get("status") not in {"completed", "historical_derived"}:
         warnings.append("日K同步未完成，未将其解释为可用覆盖")
     if not kline_matches_review_date:
         warnings.append(
             f"日K同步 target_date={kline_target_date or '缺失'}，与 review_date={review_date} 不一致"
         )
+    if not kline_coverage_known:
+        warnings.append("日K同步覆盖范围未知，未将其解释为完整覆盖")
     if kline.get("last_error"):
         warnings.append("日K同步存在错误，未将缺失 K 线视为中性")
     elif kline.get("stale") or kline.get("missing"):
@@ -821,9 +825,12 @@ def _review_source_health(
             "status": kline.get("status"),
             "target_date": kline_target_date or None,
             "target_matches_review_date": kline_matches_review_date,
+            "coverage_known": kline.get("coverage_known"),
             "stale": kline.get("stale"),
             "missing": kline.get("missing"),
             "last_error": kline.get("last_error") or None,
+            "derived": bool(kline.get("derived")),
+            "source": kline.get("source") or None,
             "ok": kline_ok,
         },
     }
@@ -1974,15 +1981,29 @@ def _push_to_dingtalk(
             scope: report.get("counts", {}).get("triggered_but_not_executed", 0)
             for scope, report in scopes.items()
         }
+        invalid_window_by_scope = {
+            scope: report.get("counts", {}).get("executed_outside_eligible_window", 0)
+            for scope, report in scopes.items()
+        }
         labels = {"tracker_buy": "待买", "tracker_sell": "待卖"}
-        summary = "、".join(
+        missed_summary = "、".join(
             f"{labels.get(scope, scope)} {count} 个"
             for scope, count in missed_by_scope.items() if count
         )
-        md.append(
-            f"\n**触发执行审计告警**：发现 tracker {summary}条件已满足但未执行；"
-            "已保留分钟证据，需排查修复。"
+        invalid_summary = "、".join(
+            f"{labels.get(scope, scope)} {count} 个"
+            for scope, count in invalid_window_by_scope.items() if count
         )
+        if missed_summary:
+            md.append(
+                f"\n**触发执行审计告警**：发现 tracker {missed_summary}条件已满足但未执行；"
+                "已保留分钟证据，需排查修复。"
+            )
+        if invalid_summary:
+            md.append(
+                f"\n**非交易窗口成交告警**：发现 tracker {invalid_summary}候选在当日尚不具备资格时成交；"
+                "需核对执行链路并修正账户记录。"
+            )
         for scope, report in scopes.items():
             for item in (
                 row for row in report.get("items", [])
@@ -1995,6 +2016,16 @@ def _push_to_dingtalk(
                     f"{trigger.get('time') or '时间缺失'} @ "
                     f"{float(trigger.get('price') or 0):.2f}；"
                     f"{trigger.get('reason') or item.get('reason') or '执行链路未落仓'}"
+                )
+            for item in (
+                row for row in report.get("items", [])
+                if row.get("state") == "executed_outside_eligible_window"
+            ):
+                evidence = item.get("execution_evidence") or {}
+                md.append(
+                    f"- [{labels.get(scope, scope)}] "
+                    f"{item.get('name') or item.get('code')}({item.get('code')}) "
+                    f"{evidence.get('time') or '成交时间缺失'}；{item.get('reason') or '非交易窗口成交'}"
                 )
 
     content = "\n".join(md)

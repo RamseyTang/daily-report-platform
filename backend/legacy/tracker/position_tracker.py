@@ -19,7 +19,7 @@ import uuid
 from copy import deepcopy
 from datetime import datetime
 from functools import wraps
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 try:
@@ -151,6 +151,35 @@ def _quote_timestamp(value) -> Optional[datetime]:
         return None
 
 
+def _execution_evidence_times(
+    item: Dict,
+    *,
+    signal_at: Any = None,
+    quote_at: Any = None,
+) -> tuple[str, str, str]:
+    """Preserve the market observation separately from the durable commit.
+
+    The monitor writes ``current_price_at`` immediately before it evaluates a
+    candidate.  It is the best compatible signal/quote timestamp for existing
+    callers that do not yet pass an upstream quote timestamp explicitly.
+    """
+    committed = datetime.now()
+    observed = (
+        _quote_timestamp(quote_at)
+        or _quote_timestamp(signal_at)
+        or _quote_timestamp(item.get("current_price_at"))
+        or _quote_timestamp(item.get("last_trigger_check"))
+        or committed
+    )
+    signal = _quote_timestamp(signal_at) or observed
+    quote = _quote_timestamp(quote_at) or observed
+    return (
+        signal.isoformat(timespec="microseconds"),
+        quote.isoformat(timespec="microseconds"),
+        committed.isoformat(timespec="microseconds"),
+    )
+
+
 def _is_true(value) -> bool:
     return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -257,6 +286,10 @@ class PositionTracker:
         price: float,
         result: Dict,
         position_id: str = "",
+        executed_at: str = "",
+        signal_at: str = "",
+        quote_at: str = "",
+        committed_at: str = "",
     ) -> str:
         event_id = f"{kind}:{item_id}"
         outbox = self._data.setdefault("execution_outbox", [])
@@ -283,7 +316,10 @@ class PositionTracker:
                     or "盘中条件满足"
                 ),
             }
-            executed_at = datetime.now().isoformat(timespec="microseconds")
+            # ``executed_at`` remains the legacy commit-time alias.  New events
+            # retain the preceding signal/quote timestamps so audit can judge
+            # eligibility from market time even when persistence crosses 15:00.
+            event_time = committed_at or executed_at or datetime.now().isoformat(timespec="microseconds")
             outbox.append({
                 "id": event_id,
                 "kind": kind,
@@ -294,8 +330,11 @@ class PositionTracker:
                 "result": deepcopy(result),
                 "notification_payload": notification_payload,
                 "status": "pending",
-                "created_at": executed_at,
-                "executed_at": executed_at,
+                "created_at": event_time,
+                "executed_at": event_time,
+                "committed_at": event_time,
+                "signal_at": signal_at or "",
+                "quote_at": quote_at or "",
             })
         return event_id
 
@@ -1057,7 +1096,7 @@ class PositionTracker:
         """记录盘中触发监控的最近一次检查结果。"""
         for item in self._data.get("watchlist", []):
             if item.get("id") == item_id:
-                item["last_trigger_check"] = datetime.now().isoformat(timespec="seconds")
+                item["last_trigger_check"] = datetime.now().isoformat(timespec="microseconds")
                 item["last_trigger_price"] = _nf(price)
                 item["current_price"] = _nf(price)
                 item["current_price_at"] = item["last_trigger_check"]
@@ -1099,7 +1138,7 @@ class PositionTracker:
         """记录待卖项最近一次行情刷新结果，仅用于展示，不触发交易。"""
         for item in self._data.get("pending_sells", []):
             if item.get("id") == item_id:
-                checked_at = datetime.now().isoformat(timespec="seconds")
+                checked_at = datetime.now().isoformat(timespec="microseconds")
                 item["current_price"] = _nf(price)
                 item["current_price_at"] = checked_at
                 item["last_trigger_check"] = checked_at
@@ -1156,6 +1195,9 @@ class PositionTracker:
         item_id: str,
         current_price: float,
         trigger_reason: str,
+        *,
+        signal_at: Any = None,
+        quote_at: Any = None,
     ) -> Optional[Dict]:
         """把单个待买项按盘中触发价转入持仓或加仓。
 
@@ -1176,6 +1218,13 @@ class PositionTracker:
 
         code = target["code"]
         cur_price = _nf(current_price, default=_nf(target.get("ref_price")))
+        signal_at, quote_at, committed_at = _execution_evidence_times(
+            target, signal_at=signal_at, quote_at=quote_at,
+        )
+        executed_date = committed_at[:10]
+        target["signal_at"] = signal_at
+        target["quote_at"] = quote_at
+        target["committed_at"] = committed_at
         if _is_true(target.get("is_add_position")):
             note = self.apply_add_position(
                 position_id=target.get("target_position_id", ""),
@@ -1220,7 +1269,12 @@ class PositionTracker:
                 entry_trigger_type=target.get("entry_trigger_type", ""),
                 strategy_version=target.get("strategy_version", ""),
                 holding_plan=target,
+                entry_date=executed_date,
+                entry_at=committed_at,
             )
+            pos["entry_signal_at"] = signal_at
+            pos["entry_quote_at"] = quote_at
+            pos["entry_committed_at"] = committed_at
             target["status"] = "confirmed"
             target["lifecycle_status"] = "triggered"
             target["lifecycle_reason"] = trigger_reason
@@ -1230,13 +1284,30 @@ class PositionTracker:
                 f"触发买入:{cur_price:.2f}（{trigger_reason}）"
             )
 
+        target["triggered_date"] = signal_at[:10]
+        target["triggered_at"] = signal_at
+        target["trigger_price"] = cur_price
+        target["archived_date"] = executed_date
+        target["archived_at"] = committed_at
+        target["archive_reason"] = f"盘中触发并执行：{trigger_reason}"
+        self._data.setdefault("watchlist_archive", []).append(target)
+        event_result = deepcopy(result)
+        if not isinstance(event_result.get("item"), dict):
+            # Keep the terminal candidate alongside the position so a future
+            # audit can recover lifecycle eligibility even if archive cleanup
+            # removes the tracker row.
+            event_result["item"] = deepcopy(target)
         event_id = self._record_execution_event(
             kind="watchlist",
             item_id=item_id,
             code=code,
             price=cur_price,
-            result=result,
+            result=event_result,
             position_id=str(target.get("target_position_id") or result.get("id") or ""),
+            executed_at=committed_at,
+            signal_at=signal_at,
+            quote_at=quote_at,
+            committed_at=committed_at,
         )
         self._data["watchlist"] = kept
         self._save()
@@ -1814,6 +1885,7 @@ class PositionTracker:
                     )
                 )
             ):
+                item.setdefault("added_at", datetime.now().isoformat(timespec="microseconds"))
                 if exit_price_f > 0:
                     item["exit_price"] = exit_price_f
                 if exit_reason:
@@ -1857,6 +1929,7 @@ class PositionTracker:
             "urgency":      urgency,
             "status":       "pending",         # pending → executed → cancelled
             "added_date":   today,
+            "added_at":     datetime.now().isoformat(timespec="microseconds"),
             "is_reduce":    bool(is_reduce),
             "reduce_to":    reduce_to or "",
             "trigger_condition": trigger_condition,
@@ -1883,6 +1956,9 @@ class PositionTracker:
         item_id: str,
         current_price: float,
         trigger_reason: str,
+        *,
+        signal_at: Any = None,
+        quote_at: Any = None,
     ) -> Optional[Dict]:
         """把单个待卖项按盘中触发价执行平仓或减仓。"""
         pending = self._data.get("pending_sells", [])
@@ -1899,7 +1975,13 @@ class PositionTracker:
 
         pos_id = target.get("position_id", "")
         pos = next((p for p in self._data.get("open", []) if p.get("id") == pos_id), None)
-        today = datetime.now().strftime("%Y-%m-%d")
+        signal_at, quote_at, committed_at = _execution_evidence_times(
+            target, signal_at=signal_at, quote_at=quote_at,
+        )
+        today = committed_at[:10]
+        target["signal_at"] = signal_at
+        target["quote_at"] = quote_at
+        target["committed_at"] = committed_at
         cur_price = _nf(current_price, default=_nf(target.get("exit_price")))
         if not pos:
             target["status"] = "cancelled"
@@ -1931,6 +2013,7 @@ class PositionTracker:
             if result and result.get("status") == "closed":
                 target["status"] = "executed"
                 target["executed_date"] = today
+                target["executed_at"] = committed_at
                 target["actual_exit_price"] = cur_price
                 self._data.setdefault("pending_sells_archive", []).append(target)
                 self._data["pending_sells"] = kept
@@ -1938,6 +2021,7 @@ class PositionTracker:
                     kind="pending_sell", item_id=item_id, code=target.get("code", ""),
                     price=cur_price, result={"type": "sell", "item": target, "result": result},
                     position_id=pos_id,
+                    signal_at=signal_at, quote_at=quote_at, committed_at=committed_at,
                 )
                 self._save()
                 return {"type": "sell", "code": target.get("code"), "item": target, "result": result,
@@ -1945,6 +2029,7 @@ class PositionTracker:
             if result and execution_status == "executed":
                 target["status"] = "executed"
                 target["executed_date"] = today
+                target["executed_at"] = committed_at
                 target["actual_exit_price"] = cur_price
                 self._data.setdefault("pending_sells_archive", []).append(target)
                 self._data["pending_sells"] = kept
@@ -1952,6 +2037,7 @@ class PositionTracker:
                     kind="pending_sell", item_id=item_id, code=target.get("code", ""),
                     price=cur_price, result={"type": "reduce", "item": target, "result": result},
                     position_id=pos_id,
+                    signal_at=signal_at, quote_at=quote_at, committed_at=committed_at,
                 )
                 self._save()
                 logger.info(
@@ -1986,6 +2072,7 @@ class PositionTracker:
                     final_kept.append(other)
             target["status"] = "executed"
             target["executed_date"] = today
+            target["executed_at"] = committed_at
             target["actual_exit_price"] = cur_price
             self._data.setdefault("pending_sells_archive", []).append(target)
             self._data["pending_sells"] = final_kept
@@ -1993,6 +2080,7 @@ class PositionTracker:
                 kind="pending_sell", item_id=item_id, code=target.get("code", ""),
                 price=cur_price, result={"type": "sell", "item": target, "result": closed},
                 position_id=pos_id,
+                signal_at=signal_at, quote_at=quote_at, committed_at=committed_at,
             )
             self._save()
             logger.info(

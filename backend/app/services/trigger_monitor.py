@@ -3668,6 +3668,10 @@ def _run_trigger_monitor_once_unlocked(
                 item.get("id", ""),
                 decision["price"],
                 decision["reason"],
+                # Quotes fetched by the real monitor path were freshness-checked
+                # above. Preserve that market observation through the outbox.
+                signal_at=quote.get("ts"),
+                quote_at=quote.get("ts"),
             )
             if result and result.get("type") != "cancelled":
                 tracker_triggered += 1
@@ -3746,6 +3750,8 @@ def _run_trigger_monitor_once_unlocked(
             item.get("id", ""),
             decision["price"],
             decision["reason"],
+            signal_at=quote.get("ts"),
+            quote_at=quote.get("ts"),
         )
         if not result or result.get("type") == "cancelled":
             continue

@@ -112,12 +112,68 @@ def test_same_second_legacy_execution_is_ambiguous_not_missing(app_module):
         "time": datetime(2026, 8, 7, 9, 30, 9),
         "code": "000001",
         "precision": "second",
-    }], trigger, cutoff, trigger.date()) == (False, True)
+    }], trigger, cutoff, trigger.date()) == (False, True, False)
     assert _buy_execution_after_trigger(item, [{
         "time": datetime(2026, 8, 7, 9, 30, 9, 600000),
         "code": "000001",
         "precision": "microsecond",
-    }], trigger, cutoff, trigger.date()) == (True, False)
+    }], trigger, cutoff, trigger.date()) == (True, False, False)
+
+
+def test_post_close_commit_uses_preclose_quote_for_execution_eligibility(
+    app_module, db, monkeypatch,
+):
+    from app.models.live_trading import LiveQuoteSample
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 7)
+    quote_at = datetime(2026, 8, 7, 14, 59, 59)
+    committed_at = datetime(2026, 8, 7, 15, 0, 2, 123456)
+    item = _archived_item(audit_date, reason="盘中触发并执行：突破确认")
+    item.update({
+        "archived_at": committed_at.isoformat(timespec="microseconds"),
+        "ref_price": 10.0,
+        "target_price": 12.0,
+        "stop_loss": 9.0,
+        "position_size": "5%",
+        "holding_type": "短线",
+        "invalidate_condition": "跌破9元",
+        "trigger_rule": {
+            "trigger_type": "breakout",
+            "breakout_price": 10.5,
+            "confirm_condition": "现价站上10.5元",
+        },
+    })
+    state = {
+        "open": [],
+        "closed": [],
+        "watchlist": [],
+        "watchlist_archive": [item],
+        "pending_sells": [],
+        "execution_outbox": [{
+            "kind": "watchlist",
+            "item_id": item["id"],
+            "code": item["code"],
+            "quote_at": quote_at.isoformat(timespec="microseconds"),
+            "signal_at": quote_at.isoformat(timespec="microseconds"),
+            "committed_at": committed_at.isoformat(timespec="microseconds"),
+        }],
+    }
+    monkeypatch.setattr(
+        audit.position_repo,
+        "require_tracker_state_ready",
+        lambda _db, operation: state,
+    )
+    db.add(LiveQuoteSample(
+        code=item["code"], name=item["name"], price=10.6,
+        change_pct=1.0, volume=1000, sampled_at=quote_at,
+    ))
+    db.commit()
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["triggered_and_executed"] == 1
+    assert result["counts"]["executed_outside_eligible_window"] == 0
 
 
 def test_execution_outbox_keeps_microsecond_timestamp(app_module, tmp_path):

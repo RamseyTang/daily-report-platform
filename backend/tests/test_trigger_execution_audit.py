@@ -248,6 +248,199 @@ def test_audit_uses_one_tracker_snapshot_for_candidates_and_execution_evidence(
     assert result["counts"]["triggered_and_executed"] == 1
 
 
+def test_audit_marks_legacy_recovery_without_lifecycle_as_insufficient(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    state = {
+        "watchlist": [], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": "watch_002376_legacy", "code": "002376",
+            "price": 6.75, "executed_at": "2026-08-14T09:45:43.971328",
+            "result": {"code": "002376", "name": "新北洋"},
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["triggered_and_executed"] == 0
+    assert result["counts"]["evidence_insufficient"] == 1
+    assert result["items"][0]["evidence_source"] == "execution_outbox"
+    assert result["items"][0]["lifecycle_recovered"] is True
+    assert "触发行情时间" in result["items"][0]["reason"]
+
+
+def test_audit_recovers_missing_terminal_only_with_market_time_and_lifecycle(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    candidate = _item(audit_date, code="002377")
+    state = {
+        "watchlist": [], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": candidate["id"], "code": candidate["code"],
+            "price": 10.6,
+            "signal_at": "2026-08-14T14:59:59.900000",
+            "quote_at": "2026-08-14T14:59:59.900000",
+            "committed_at": "2026-08-14T15:00:02.100000",
+            "executed_at": "2026-08-14T15:00:02.100000",
+            "result": {"item": candidate},
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["status"] == "ok"
+    assert result["counts"]["triggered_and_executed"] == 1
+    row = result["items"][0]
+    assert row["execution_evidence"]["market_time"] == "2026-08-14T14:59:59.900000"
+    assert row["execution_evidence"]["committed_at"] == "2026-08-14T15:00:02.100000"
+
+
+def test_audit_missing_terminal_after_close_quote_is_not_normal_execution(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    candidate = _item(audit_date, code="002378")
+    state = {
+        "watchlist": [], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": candidate["id"], "code": candidate["code"],
+            "price": 10.6,
+            "quote_at": "2026-08-14T15:32:00.123456",
+            "committed_at": "2026-08-14T15:32:01.123456",
+            "executed_at": "2026-08-14T15:32:01.123456",
+            "result": {"item": candidate},
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["status"] == "error"
+    assert result["counts"]["triggered_and_executed"] == 0
+    assert result["counts"]["executed_outside_eligible_window"] == 1
+
+
+def test_after_close_candidates_are_not_reported_as_missing_evidence(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    buy = _item(audit_date, code="000114")
+    buy["added_at"] = datetime(2026, 8, 14, 15, 31, 0)
+    sell = _sell_item(audit_date, code="000115")
+    sell["added_date"] = str(audit_date)
+    sell["added_at"] = "2026-08-14T15:32:00.123456"
+    state = {
+        "watchlist": [buy], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [sell], "pending_sells_archive": [], "execution_outbox": [],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["counts"]["not_eligible_today"] == 1
+    assert result["counts"]["evidence_insufficient"] == 0
+    assert result["scopes"]["tracker_sell"]["counts"]["not_eligible_today"] == 1
+    assert result["scopes"]["tracker_sell"]["counts"]["evidence_insufficient"] == 0
+
+
+def test_after_close_execution_is_reported_as_invalid_window(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    buy = _item(audit_date, code="000116")
+    buy["added_at"] = datetime(2026, 8, 14, 15, 31, 0)
+    state = {
+        "watchlist": [buy], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": buy["id"], "code": buy["code"],
+            "executed_at": "2026-08-14T15:32:00.123456",
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["status"] == "error"
+    assert result["repair_required"] is True
+    assert "非交易窗口" in result["message"]
+    assert result["counts"]["executed_outside_eligible_window"] == 1
+    assert result["counts"]["not_eligible_today"] == 0
+
+
+def test_intraday_candidate_legacy_post_close_commit_is_evidence_insufficient(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    buy = _item(audit_date, code="000118")
+    state = {
+        "watchlist": [buy], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "watchlist", "item_id": buy["id"], "code": buy["code"],
+            "executed_at": "2026-08-14T15:32:00.123456",
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+    _sample(db, audit_date, code=buy["code"])
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    assert result["status"] == "warning"
+    assert result["counts"]["executed_outside_eligible_window"] == 0
+    assert result["counts"]["evidence_insufficient"] == 1
+    assert "可信行情时间" in result["items"][0]["reason"]
+
+
+def test_after_close_sell_execution_keeps_exact_invalid_window_evidence(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 14)
+    sell = _sell_item(audit_date, code="000117")
+    sell["added_date"] = str(audit_date)
+    sell["added_at"] = "2026-08-14T15:31:00.123456"
+    state = {
+        "watchlist": [], "watchlist_archive": [], "open": [], "closed": [],
+        "pending_sells": [sell], "pending_sells_archive": [],
+        "execution_outbox": [{
+            "kind": "pending_sell", "item_id": sell["id"], "code": sell["code"],
+            "position_id": sell["position_id"],
+            "executed_at": "2026-08-14T15:32:00.654321",
+        }],
+    }
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+    sell_report = result["scopes"]["tracker_sell"]
+
+    assert sell_report["status"] == "error"
+    assert sell_report["counts"]["executed_outside_eligible_window"] == 1
+    assert sell_report["items"][0]["execution_evidence"]["time"] == datetime(
+        2026, 8, 14, 15, 32, 0, 654321,
+    )
+
+
 def test_startup_audit_reconciliation_schedules_daemon_and_closes_its_session(
     app_module, monkeypatch,
 ):

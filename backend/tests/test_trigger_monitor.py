@@ -2,6 +2,7 @@ import json
 import threading
 import time
 from datetime import date, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -1890,6 +1891,66 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     assert all("紧迫度：**较急**" in notice["content"] for notice in notices)
 
 
+def test_monitor_preserves_preclose_quote_time_when_commit_crosses_close(
+    app_module, db, tmp_path, monkeypatch,
+):
+    from app.repositories import position_repo
+    from app.services import trigger_monitor
+    from app.utils.legacy_bridge import init_legacy_path
+
+    quote_at = datetime.now().replace(hour=14, minute=59, second=59, microsecond=0)
+    committed_at = quote_at + timedelta(seconds=2)
+    item = _watch_item(
+        id="watch_preclose_quote",
+        added_date=quote_at.date().isoformat(),
+        recommend_date=quote_at.date().isoformat(),
+    )
+    positions_file = tmp_path / "positions.json"
+    positions_file.write_text(json.dumps({
+        "open": [], "watchlist": [item], "pending_sells": [], "closed": [],
+        "history_stats": {},
+    }, ensure_ascii=False), encoding="utf-8")
+    init_legacy_path()
+    import tracker.position_tracker as pt
+
+    monkeypatch.setattr(position_repo, "_positions_file", lambda: str(positions_file))
+    monkeypatch.setattr(pt, "POSITIONS_FILE", str(positions_file))
+    monkeypatch.setattr(trigger_monitor, "local_now", lambda: committed_at)
+    monkeypatch.setattr(
+        trigger_monitor,
+        "fetch_candidate_quotes",
+        lambda _codes: {
+            "000001": {
+                "price": 10.6,
+                "change_pct": 2.0,
+                "volume": 100000,
+                "ts": quote_at.isoformat(sep=" ", timespec="seconds"),
+                "quote_source": "test_upstream",
+            },
+        },
+    )
+    monkeypatch.setattr(trigger_monitor, "_configured_notification_targets", lambda _db: [])
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return committed_at if tz is None else committed_at.replace(tzinfo=tz)
+
+    with patch.object(pt, "datetime", FixedDateTime):
+        result = trigger_monitor.run_trigger_monitor_once(
+            db,
+            require_trading_hours=False,
+        )
+
+    assert result["tracker_triggered"] == 1
+    saved = json.loads(positions_file.read_text(encoding="utf-8"))
+    event = saved["execution_outbox"][0]
+    assert event["signal_at"] == quote_at.isoformat(timespec="microseconds")
+    assert event["quote_at"] == quote_at.isoformat(timespec="microseconds")
+    assert event["committed_at"] == committed_at.isoformat(timespec="microseconds")
+    assert event["committed_at"] != event["quote_at"]
+
+
 def test_run_once_skips_non_trading_day_even_when_hours_forced(app_module, db, monkeypatch):
     from app.services import trigger_monitor
 
@@ -3338,13 +3399,27 @@ def test_tracker_execution_outbox_is_synced_after_relational_commit(
         "replace",
         lambda source, target: (replace_calls.append((source, target)), real_replace(source, target))[1],
     )
-    result = tracker.trigger_watchlist_item(item["id"], 10.6, "突破确认")
+    observed_at = datetime.now().replace(hour=14, minute=59, second=59, microsecond=900000)
+    result = tracker.trigger_watchlist_item(
+        item["id"], 10.6, "突破确认",
+        signal_at=observed_at, quote_at=observed_at,
+    )
     assert result["_execution_event_id"]
+    assert result["entry_at"]
+    assert tracker.get_watchlist() == []
+    terminal = next(row for row in tracker.get_watchlist_archive() if row["id"] == item["id"])
+    assert terminal["lifecycle_status"] == "triggered"
+    assert terminal["triggered_at"] == observed_at.isoformat(timespec="microseconds")
+    assert terminal["committed_at"] == result["entry_at"]
     # One validated atomic replacement maintains last-good, then one updates
     # the primary state file.
     assert len(replace_calls) == 2
     pending_events = tracker.get_pending_execution_events()
     assert pending_events[0]["notification_payload"]["code"] == "000106"
+    assert pending_events[0]["signal_at"] == observed_at.isoformat(timespec="microseconds")
+    assert pending_events[0]["quote_at"] == observed_at.isoformat(timespec="microseconds")
+    assert pending_events[0]["committed_at"] == pending_events[0]["executed_at"]
+    assert pending_events[0]["result"]["item"]["id"] == item["id"]
 
     tracker.apply_add_position(
         result["id"], reason="outbox 提交前继续加仓", size="2%", ref_price=12.0,
@@ -3450,6 +3525,7 @@ def test_pending_sell_rejects_ambiguous_reduce_and_dedupes_same_target(
 
     assert rejected["status"] == "rejected"
     assert first["id"] == second["id"]
+    assert first["added_at"] == second["added_at"]
     reduce_items = [item for item in tracker.get_pending_sells() if item.get("is_reduce")]
     assert len(reduce_items) == 1
     assert reduce_items[0]["exit_price"] == 16.85

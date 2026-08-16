@@ -29,6 +29,27 @@ def test_candidate_factor_health_distinguishes_partial_from_ok():
     assert healthy["status"] == "ok"
 
 
+def test_diagnostics_treats_only_explicitly_disabled_news_source_as_healthy(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+
+    monkeypatch.setattr(diagnostics, "load_operational_health", lambda: {
+        "news_sources": {"value": {"channels": [
+            {"name": "显式关闭", "status": "disabled", "reason": "disabled_by_config"},
+            {"name": "凭据缺失", "status": "misconfigured", "reason": "credentials_not_configured"},
+        ]}},
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "news_sources")
+
+    assert check["status"] == "warning"
+    assert check["observed"] == 1
+    assert check["expected"] == 2
+    assert check["details"]["warnings"][0]["name"] == "凭据缺失"
+
+
 def test_macro_failure_never_returns_hardcoded_values(monkeypatch):
     import sys
     from legacy.collectors.macro_collector import MacroCollector
@@ -331,7 +352,7 @@ def test_diagnostics_marks_historical_persisted_stock_pool_as_degraded(
     for code in codes:
         db.add(StockSnapshot(
             date=date(2099, 8, 9), code=code, name="测试", price=10,
-            source="test", is_final=True,
+            volume=100, source="test", is_final=True,
         ))
     db.commit()
     def cleanup_snapshots():
@@ -392,7 +413,7 @@ def test_diagnostics_counts_missed_sell_execution_from_scoped_audit(
             "value": {
                 "audit_date": "2026-08-02", "status": "error",
                 "message": "检测到 tracker 待卖条件满足但未执行",
-                    "audit_completed": True, "audit_schema_version": 2,
+                        "audit_completed": True, "audit_schema_version": 3,
                 "counts": {"triggered_but_not_executed": 0},
                 "scopes": {"tracker_buy": {}, "tracker_sell": {}},
                 "counts_by_scope": {
@@ -459,7 +480,7 @@ def test_diagnostics_distinguishes_audit_failure_from_evidence_warning(
 def test_diagnostics_candidate_active_excludes_executed_and_expired():
     from app.services.trigger_monitor import is_live_candidate_active
 
-    now = datetime(2026, 7, 17, 12)
+    now = datetime.now()
     active = SimpleNamespace(
         status="pending", lifecycle_status="watching", live_trade_id=None,
         candidate_valid_days=21, max_active_days=21, created_at=now - timedelta(days=2),
@@ -520,14 +541,14 @@ def test_diagnostics_counts_persisted_blocked_candidates(
     db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.add(LiveTriggerCandidate(
         account_id=1, code="000107", name="阻塞股", status="blocked",
-        lifecycle_status="blocked", lifecycle_reason="规则待补",
+        lifecycle_status=None, lifecycle_reason="规则待补",
     ))
     db.commit()
     monkeypatch.setattr(diagnostics.position_repo, "load_full", lambda: {
         "open": [], "closed": [], "pending_sells": [], "execution_outbox": [{
             "id": "pending-event", "status": "pending",
         }], "watchlist": [{
-            "id": "blocked-tracker", "status": "blocked", "lifecycle_status": "blocked",
+            "id": "blocked-tracker", "status": "blocked",
         }],
     })
 
@@ -538,6 +559,83 @@ def test_diagnostics_counts_persisted_blocked_candidates(
     assert check["observed"]["blocked_live"] >= 1
     assert check["observed"]["blocked_tracker"] == 1
     assert check["observed"]["pending_execution_outbox"] == 1
+
+
+def test_diagnostics_keeps_expired_unarchived_blocked_candidates_visible(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.live_trading import LiveAccount, LiveTriggerCandidate
+
+    db.query(LiveTriggerCandidate).delete()
+    db.query(LiveAccount).delete()
+    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveTriggerCandidate(
+        account_id=1, code="000108", name="历史阻塞股", status="blocked",
+        lifecycle_status="blocked", lifecycle_reason="触发但现金不足",
+        created_at=datetime.now() - timedelta(days=30), candidate_valid_days=21,
+    ))
+    db.commit()
+    monkeypatch.setattr(diagnostics.position_repo, "load_full", lambda: {
+        "open": [], "closed": [], "pending_sells": [], "execution_outbox": [],
+        "watchlist": [], "watchlist_archive": [],
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "trigger_candidates")
+
+    assert check["status"] == "warning"
+    assert check["observed"]["blocked_live"] == 1
+    assert check["details"]["terminal_history"]["blocked_history"] == 0
+
+
+def test_diagnostics_snapshot_separates_tradable_coverage_from_holding_price(
+    client, db, auth_headers, monkeypatch, request,
+):
+    from app.api import diagnostics
+    from app.models.live_trading import LiveHolding
+    from app.models.snapshot import StockSnapshot
+
+    snapshot_date = date(2100, 1, 1)
+    rows = [
+        StockSnapshot(date=snapshot_date, code="000201", name="可交易", price=10, volume=100, is_final=True),
+        StockSnapshot(date=snapshot_date, code="000202", name="停牌持仓", price=8, volume=0, is_final=True),
+    ]
+    live_codes = {
+        row.code for row in db.query(LiveHolding).filter(LiveHolding.quantity > 0).all()
+    }
+    rows.extend(
+        StockSnapshot(
+            date=snapshot_date, code=code, name="其他实盘持仓", price=9,
+            volume=0, is_final=True,
+        )
+        for code in live_codes - {"000201", "000202"}
+    )
+    db.add_all(rows)
+    db.commit()
+    request.addfinalizer(lambda: (
+        db.query(StockSnapshot).filter(StockSnapshot.date == snapshot_date).delete(synchronize_session=False),
+        db.commit(),
+    ))
+    monkeypatch.setattr(diagnostics.position_repo, "list_open", lambda: [{"code": "000202"}])
+    monkeypatch.setattr(
+        diagnostics, "_snapshot_expected_from_facts",
+        lambda: (1, {"expected_source": "test", "source_health": {
+            "excluded_nontrading": 1,
+            "source_attempts": [{"source": "腾讯证券", "status": "selected"}],
+        }}),
+    )
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "snapshot")
+
+    assert check["observed"] == 1
+    assert check["details"]["price_available_snapshot_count"] == 2 + len(
+        live_codes - {"000201", "000202"}
+    )
+    assert check["details"]["missing_critical_codes"] == []
+    assert check["details"]["excluded_nontrading"] == 1
+    assert check["details"]["source_attempts"][0]["source"] == "腾讯证券"
 
 
 def test_diagnostics_exposes_corrupt_tracker_state(client, auth_headers, monkeypatch):

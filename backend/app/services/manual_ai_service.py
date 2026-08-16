@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import json
+import glob
 import logging
+import os
 import re
 import threading
 import uuid
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.models.analysis import AnalysisRun
 from app.models.manual_ai import ManualAITask
+from app.config import settings
 from app.services.config_service import get_ai_mode_config_dict, get_config
 from app.services.operational_health import record_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
@@ -270,6 +273,7 @@ def _latest_retrospect_summary(db: Session, *, as_of_date: date | None = None) -
             return {}
         metrics = _json_loads(getattr(row, "metrics_json", None), {})
         return {
+            "id": row.id,
             "date": str(row.date),
             "run_id": row.run_id,
             "verdict": _clip(row.verdict, 220),
@@ -373,6 +377,7 @@ def _tracker_state_audit(db: Session) -> dict:
                 "position_size": w.get("position_size"),
                 "trigger_condition": _clip(w.get("trigger_condition"), 180),
                 "invalidate_condition": _clip(w.get("invalidate_condition"), 180),
+                "trigger_rule": w.get("trigger_rule") or {},
                 "max_active_days": w.get("max_active_days"),
                 "candidate_valid_days": w.get("candidate_valid_days") or w.get("max_active_days"),
                 "holding_type": w.get("holding_type"),
@@ -724,11 +729,45 @@ def _audit_fingerprint(audit: dict) -> str:
                     row.get("code"),
                     bucket,
                     row.get("status"),
+                    row.get("ref_price"),
                     row.get("last_price"),
+                    row.get("target_price"),
+                    row.get("stop_loss"),
+                    row.get("is_add_position"),
+                    row.get("position_semantics_known"),
+                    row.get("trigger_condition"),
+                    row.get("invalidate_condition"),
+                    row.get("trigger_rule") or {},
+                    row.get("lifecycle_status"),
+                    row.get("lifecycle_reason"),
+                    row.get("trigger_reason"),
+                    row.get("archive_reason"),
                     row.get("live_trade_id"),
                     row.get("triggered_at"),
                     row.get("archived_at"),
                 ))
+    outcome_states = []
+    for outcome in audit.get("run_recommendation_outcomes") or []:
+        if not isinstance(outcome, dict):
+            continue
+        outcome_states.append((
+            outcome.get("code"),
+            outcome.get("rec_type"),
+            outcome.get("rec_date"),
+            outcome.get("entry_price"),
+            outcome.get("target_price"),
+            outcome.get("stop_loss"),
+            outcome.get("execution_status"),
+            outcome.get("candidate_status"),
+            outcome.get("skip_reason"),
+            outcome.get("watchlist_item_id"),
+            outcome.get("live_candidate_id"),
+            outcome.get("live_trade_id"),
+            outcome.get("live_execution_status"),
+            outcome.get("live_execution_date"),
+            outcome.get("live_execution_price"),
+        ))
+    previous_retrospect = audit.get("previous_retrospect") or {}
     payload = {
         "cash": account.get("cash_balance"),
         "total": account.get("total_value"),
@@ -766,21 +805,42 @@ def _audit_fingerprint(audit: dict) -> str:
             "open": [
                 (
                     p.get("id"), p.get("code"), p.get("entry_price"),
-                    p.get("current_price"), p.get("position_size"), p.get("last_updated"),
+                    p.get("current_price"), p.get("target_price"), p.get("stop_loss"),
+                    p.get("position_size"), p.get("holding_type"), p.get("horizon"),
+                    p.get("planned_min_trading_days"), p.get("planned_max_trading_days"),
+                    p.get("hard_stop_loss"), p.get("soft_stop_loss"),
+                    p.get("thesis_invalidation"), p.get("reason"),
                 )
                 for p in tracker.get("open_positions") or []
                 if isinstance(p, dict)
             ],
             "watchlist": [
-                (w.get("id"), w.get("code"), w.get("status"), w.get("current_price"))
+                (
+                    w.get("id"), w.get("code"), w.get("status"),
+                    w.get("lifecycle_status"), w.get("lifecycle_reason"),
+                    w.get("ref_price"), w.get("current_price"),
+                    w.get("target_price"), w.get("stop_loss"),
+                    w.get("position_size"), w.get("trigger_condition"),
+                    w.get("invalidate_condition"), w.get("trigger_rule") or {},
+                    w.get("max_active_days"), w.get("candidate_valid_days"),
+                    w.get("holding_type"), w.get("horizon"),
+                    w.get("planned_min_trading_days"), w.get("planned_max_trading_days"),
+                    w.get("recommend_date"), w.get("reason"),
+                )
                 for w in tracker.get("active_watchlist") or []
                 if isinstance(w, dict)
             ],
             "pending_sells": [
                 (
                     s.get("id"), s.get("position_id"), s.get("code"), s.get("exit_price"),
-                    s.get("status"), s.get("execute_on_next_quote"),
-                    (s.get("last_eval") or {}).get("action"),
+                    s.get("current_price"), s.get("status"), s.get("urgency"),
+                    s.get("is_reduce"), s.get("reduce_to"), s.get("trigger_condition"),
+                    s.get("execute_on_next_quote"), s.get("exit_reason_category"),
+                    s.get("early_exit_guard"), s.get("required_close_confirmations"),
+                    s.get("exit_guard_confirm_dates") or [],
+                    s.get("actual_trading_days"), s.get("planned_min_trading_days"),
+                    s.get("trigger_eval_note"), s.get("last_eval") or {},
+                    s.get("exit_reason"),
                 )
                 for s in tracker.get("pending_sells") or []
                 if isinstance(s, dict)
@@ -790,6 +850,19 @@ def _audit_fingerprint(audit: dict) -> str:
             candidate_groups,
             key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True, default=str),
         ),
+        "run_recommendation_outcomes": sorted(
+            outcome_states,
+            key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True, default=str),
+        ),
+        "previous_retrospect": {
+            "id": previous_retrospect.get("id"),
+            "date": previous_retrospect.get("date"),
+            "run_id": previous_retrospect.get("run_id"),
+            "verdict": previous_retrospect.get("verdict"),
+            "lessons": previous_retrospect.get("lessons"),
+            "tomorrow_focus": previous_retrospect.get("tomorrow_focus"),
+            "sections": previous_retrospect.get("sections"),
+        } if isinstance(previous_retrospect, dict) else {},
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
@@ -1579,6 +1652,12 @@ def _scoring_task_config(db: Optional[Session]) -> dict:
             "actionability": _cfg_float("scoring.actionability", 0.15),
             "scarcity": _cfg_float("scoring.scarcity", 0.10),
         },
+        "calibration": {
+            "high_anchor": "可验证的公司级订单/业绩/供需瓶颈或重大政策，且A股映射直接、具备操作意义",
+            "mid_anchor": "方向明确但证据、映射或可交易性仍缺一项，不得为了凑数量抬分",
+            "low_anchor": "流程公告、重复摘要、宽泛评论或缺少新增事实；同类证据跨日应保持相近分数",
+            "consistency_rule": "先按证据强弱定分，再按阈值分层；不得每天更换低分默认值",
+        },
         "note": "当前运行配置快照；应用 task 时系统按这里的阈值统计 high_value/mid_value。",
     }
 
@@ -1596,6 +1675,181 @@ def _scoring_thresholds_from_task(task: ManualAITask, db: Session) -> tuple[floa
     except (AttributeError, TypeError, ValueError):
         mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
     return high_th, mid_th
+
+
+def _is_complete_local_stock_list(stocks: list[dict]) -> bool:
+    """Use the collection universe health rule before trusting a local master."""
+    try:
+        from app.utils.legacy_bridge import init_legacy_path
+        init_legacy_path()
+        from collectors.cninfo_collector import CninfoCollector
+
+        return CninfoCollector.is_complete_stock_list(stocks)
+    except Exception as exc:
+        logger.debug("[manual-ai] local stock master health check unavailable: %s", exc)
+        return False
+
+
+def _build_company_industry_hints_with_health(
+    raw_news: list,
+) -> tuple[dict[str, list[dict[str, str]]], dict[str, Any]]:
+    """Resolve company hints only when the local universe and master are complete."""
+    data_dir = os.path.join(settings.LEGACY_DIR, "data")
+    stocks: list[dict] = []
+    for path in reversed(sorted(glob.glob(os.path.join(data_dir, "stocks_*.json")))):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(value, list) and _is_complete_local_stock_list(value):
+            stocks = [row for row in value if isinstance(row, dict)]
+            break
+
+    industry_by_code: dict[str, str] = {}
+    industry_meta_by_code: dict[str, dict[str, Any]] = {}
+    stock_codes = {
+        str(row.get("code") or "").strip().zfill(6)
+        for row in stocks
+        if str(row.get("code") or "").strip()
+    }
+    master_coverage = 0.0
+    master_industry_coverage = 0.0
+    master_count = 0
+    for path in reversed(sorted(glob.glob(os.path.join(data_dir, "stock_basic_*.json")))):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        master_codes = {
+            str(code).strip().zfill(6)
+            for code, row in value.items()
+            if isinstance(row, dict) and row.get("listing_source") == "tushare_stock_basic"
+        }
+        coverage = len(stock_codes & master_codes) / len(stock_codes) if stock_codes else 0.0
+        valid_master = {
+            str(code).strip().zfill(6): str(row.get("industry") or "").strip()
+            for code, row in value.items()
+            if isinstance(row, dict)
+            and row.get("listing_source") == "tushare_stock_basic"
+            and str(row.get("industry") or "").strip()
+        }
+        industry_coverage = len(stock_codes & set(valid_master)) / len(stock_codes) if stock_codes else 0.0
+        # Preserve the newest usable cache's diagnostics even if it cannot be
+        # trusted, while still allowing an older complete cache to win below.
+        if master_count == 0:
+            master_count = len(master_codes)
+            master_coverage = coverage
+            master_industry_coverage = industry_coverage
+        if coverage < 0.90 or industry_coverage < 0.90:
+            continue
+        if valid_master:
+            industry_by_code.update(valid_master)
+            industry_meta_by_code.update({
+                code: {"source": "tushare_stock_basic", "trust_level": "primary"}
+                for code in valid_master
+            })
+        master_count = len(master_codes)
+        master_coverage = coverage
+        master_industry_coverage = industry_coverage
+        break
+
+    health = {
+        "status": "ok",
+        "source": "local_stock_master",
+        "stock_list_count": len(stock_codes),
+        "stock_master_count": master_count,
+        "stock_master_coverage": round(master_coverage, 4),
+        "stock_master_industry_coverage": round(master_industry_coverage, 4),
+        "company_master_count": 0,
+        "company_master_coverage": 0.0,
+        "reason": "",
+    }
+    if not stock_codes:
+        health.update(
+            status="degraded",
+            reason="本地股票列表不完整，未满足全市场覆盖规则；公司行业防错已降级，不会假定缓存完整。",
+        )
+        return {}, health
+    if master_coverage < 0.90 or master_industry_coverage < 0.90:
+        health.update(
+            status="degraded",
+            reason=(
+                "本地 stock_basic 对健康股票池的代码或非空行业覆盖不足90%；公司行业防错已降级，"
+                "不会把部分缓存当作完整主数据。"
+            ),
+        )
+        return {}, health
+
+    try:
+        with open(os.path.join(data_dir, "stock_industry.json"), encoding="utf-8") as handle:
+            historical = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        historical = {}
+    for code, row in (historical.items() if isinstance(historical, dict) else []):
+        industry = row.get("sector") if isinstance(row, dict) else row
+        if industry and str(code) not in industry_by_code:
+            industry_by_code.setdefault(str(code), str(industry).strip())
+            source = str(row.get("source") or "legacy_v1") if isinstance(row, dict) else "legacy_v1"
+            industry_meta_by_code[str(code)] = {
+                "source": source,
+                "trust_level": (
+                    "secondary_low" if source in {"10jqka_http", "news_lookup"}
+                    else "secondary"
+                ),
+            }
+
+    company_master = []
+    for row in stocks:
+        code = str(row.get("code") or "").strip().zfill(6)
+        name = str(row.get("name") or "").replace("*", "").strip()
+        industry = str(row.get("industry") or industry_by_code.get(code) or "").strip()
+        if len(name) >= 4 and code and industry:
+            industry_meta = industry_meta_by_code.get(code) or {
+                "source": "stock_list", "trust_level": "secondary",
+            }
+            company_master.append((name, code, industry, industry_meta))
+
+    company_master_coverage = len({code for _, code, _, _ in company_master}) / len(stock_codes)
+    health.update(
+        company_master_count=len(company_master),
+        company_master_coverage=round(company_master_coverage, 4),
+    )
+    if company_master_coverage < 0.90:
+        health.update(
+            status="degraded",
+            reason=(
+                "最终 company_master 对健康股票池覆盖不足90%；公司行业防错已降级，"
+                "不会用不完整主表拦截手动评分。"
+            ),
+        )
+        return {}, health
+
+    hints: dict[str, list[dict[str, str]]] = {}
+    for index, item in enumerate(raw_news or []):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").replace(" ", "")
+        matches = [
+            {
+                "name": name, "code": code, "industry": industry,
+                "source": str(meta.get("source") or "local_stock_master"),
+                "trust_level": str(meta.get("trust_level") or "secondary"),
+            }
+            for name, code, industry, meta in company_master
+            if name in title
+        ]
+        if matches:
+            hints[str(index)] = matches[:3]
+    return hints, health
+
+
+def _build_company_industry_hints(raw_news: list) -> dict[str, list[dict[str, str]]]:
+    """Compatibility wrapper for callers that only need resolved hints."""
+    return _build_company_industry_hints_with_health(raw_news)[0]
 
 
 def build_pipeline_scoring_input(run_id: int, raw_news: list, db: Optional[Session] = None) -> dict:
@@ -1617,11 +1871,14 @@ def build_pipeline_scoring_input(run_id: int, raw_news: list, db: Optional[Sessi
             "url": item.get("url", ""),
         })
     cache = StageCache(_stage_cache_path(run_id))
+    company_industry_hints, company_industry_hints_health = _build_company_industry_hints_with_health(raw_news)
     return {
         "run_id": run_id,
         "stage_cache_path": _stage_cache_path(run_id),
         "raw_news_count": len(raw_news or []),
         "news_source_health": cache.get("news_source_health", {}),
+        "company_industry_hints": company_industry_hints,
+        "company_industry_hints_health": company_industry_hints_health,
         "scoring_config": _scoring_task_config(db),
         "news": preview,
         "output_schema": get_task_schema(TASK_PIPELINE_SCORING),
@@ -2143,6 +2400,10 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
     raw_news = cache.get("raw_news", [])
     if not raw_news:
         raise ValueError("阶段缓存中没有 raw_news，无法应用手动评分")
+    input_data = _json_loads(task.input_json, {}) or {}
+    company_hints = input_data.get("company_industry_hints") if isinstance(input_data, dict) else {}
+    if not isinstance(company_hints, dict):
+        company_hints = {}
 
     items = output.get("items") if isinstance(output, dict) else output
     if not isinstance(items, list):
@@ -2187,6 +2448,12 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
             idx = pos
         base = dict(raw_news[idx]) if 0 <= idx < len(raw_news) and isinstance(raw_news[idx], dict) else {}
         merged = {**base, **{k: v for k, v in item.items() if k != "index"}}
+        hints = company_hints.get(str(idx)) or company_hints.get(idx) or []
+        if isinstance(hints, list) and len(hints) == 1 and isinstance(hints[0], dict):
+            merged["company_code"] = str(hints[0].get("code") or "")
+            merged["company_name"] = str(hints[0].get("name") or "")
+            merged["company_industry"] = str(hints[0].get("industry") or "")
+            merged["ai_theme_sector"] = str(merged.get("sector") or "")
         try:
             merged["score"] = float(merged.get("score") or 0)
         except (TypeError, ValueError):
@@ -2476,6 +2743,9 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
     These checks only block cases that would break execution semantics. Softer
     consistency issues still go through `_manual_consistency_warnings`.
     """
+    if task_type == TASK_PIPELINE_SCORING:
+        return _pipeline_scoring_sector_red_lights(output, input_data)
+
     if not isinstance(output, dict):
         return []
 
@@ -2784,6 +3054,116 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                     "name": name,
                     "fields": bad_fields,
                 })
+    return issues[:12]
+
+
+_SECTOR_FAMILY_KEYWORDS = {
+    "semiconductor": ("半导体", "芯片", "晶圆", "集成电路"),
+    "chemical": ("化工", "化学", "石化", "农药", "化纤"),
+    "power_equipment": ("电气设备", "电网设备", "输变电", "电力设备", "电缆"),
+    "communication": ("通信设备", "通信", "通讯", "网络设备", "光模块"),
+    "automotive": ("汽车配件", "汽车零部件", "汽车", "座椅"),
+    "real_estate": ("房地产", "地产", "建筑", "物业"),
+    "energy": ("新能源", "电力", "光伏", "风电", "储能", "绿色电力"),
+    "finance": ("银行", "保险", "证券", "金融"),
+    "consumer": ("食品", "饮料", "白酒", "消费", "家电", "零售"),
+    "healthcare": ("医药", "医疗", "生物制药"),
+    "technology": ("AI", "人工智能", "科技", "软件", "计算机"),
+}
+_SECTOR_FAMILY_COMPATIBLE = {
+    frozenset(("semiconductor", "technology")),
+    frozenset(("communication", "technology")),
+    frozenset(("power_equipment", "energy")),
+    frozenset(("automotive", "energy")),
+}
+
+
+def _sector_families(value: Any) -> set[str]:
+    text = str(value or "").replace(" ", "")
+    return {
+        family for family, keywords in _SECTOR_FAMILY_KEYWORDS.items()
+        if any(keyword in text for keyword in keywords)
+    }
+
+
+def _families_compatible(left: str, right: str) -> bool:
+    return left == right or frozenset((left, right)) in _SECTOR_FAMILY_COMPATIBLE
+
+
+def _pipeline_scoring_sector_red_lights(output: Any, input_data: dict) -> list[dict]:
+    """Validate explicit company news against the frozen local industry master."""
+    items = output.get("items") if isinstance(output, dict) else output
+    if not isinstance(items, list):
+        return []
+
+    scoring_config = input_data.get("scoring_config") if isinstance(input_data, dict) else None
+    thresholds = scoring_config.get("thresholds") if isinstance(scoring_config, dict) else None
+    try:
+        mid_threshold = float(thresholds.get("mid_value_threshold"))
+    except (AttributeError, TypeError, ValueError):
+        # Old tasks did not freeze thresholds. Do not retroactively impose a
+        # semantic guard whose scope cannot be determined from task evidence.
+        return []
+
+    news = input_data.get("news") if isinstance(input_data, dict) else []
+    if not isinstance(news, list):
+        news = []
+    company_hints = input_data.get("company_industry_hints") if isinstance(input_data, dict) else {}
+    if not isinstance(company_hints, dict):
+        company_hints = {}
+    company_hints_health = input_data.get("company_industry_hints_health") if isinstance(input_data, dict) else {}
+    if isinstance(company_hints_health, dict) and company_hints_health.get("status") != "ok":
+        return []
+    issues: list[dict] = []
+    for position, item in enumerate(items):
+        if not isinstance(item, dict) or _safe_float(item.get("score")) < mid_threshold:
+            continue
+        try:
+            index = int(item.get("index", position))
+        except (TypeError, ValueError):
+            continue
+        source = news[index] if 0 <= index < len(news) and isinstance(news[index], dict) else {}
+        title = _clip(source.get("title") or item.get("title") or f"第{index + 1}条新闻", 120)
+        sector = _clip(item.get("sector"), 80)
+        if not sector:
+            continue
+        hints = company_hints.get(str(index)) or company_hints.get(index) or []
+        if not isinstance(hints, list) or len(hints) != 1 or not isinstance(hints[0], dict):
+            continue
+        hint = hints[0]
+        industry = _clip(hint.get("industry"), 80)
+        company_families = _sector_families(industry)
+        output_families = _sector_families(sector)
+        title_families = _sector_families(title)
+        if not company_families or not output_families:
+            continue
+        incompatible = all(
+            not _families_compatible(company_family, output_family)
+            for company_family in company_families
+            for output_family in output_families
+        )
+        # A company can legitimately appear in a cross-industry event. If the
+        # title itself names the submitted theme, keep it as an AI theme label.
+        output_named_in_title = any(
+            any(_families_compatible(output_family, title_family) for title_family in title_families)
+            for output_family in output_families
+        )
+        if incompatible and not output_named_in_title:
+            issues.append({
+                "severity": "red",
+                "type": "pipeline_scoring_obvious_sector_conflict",
+                "index": index,
+                "title": title,
+                "sector": sector,
+                "company_code": str(hint.get("code") or ""),
+                "company_name": str(hint.get("name") or ""),
+                "suggested_sector": industry,
+                "message": (
+                    f"index={index}《{title}》评分已达到中价值阈值 {mid_threshold:.1f}，"
+                    f"sector='{sector}' 与本地公司行业“{industry}”明显冲突，且标题未出现该跨行业主题。"
+                    "请修正后重新提交。"
+                ),
+            })
     return issues[:12]
 
 

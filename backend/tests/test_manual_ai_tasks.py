@@ -62,6 +62,7 @@ def test_manual_pipeline_scoring_input_shows_runtime_thresholds(app_module, db):
         assert thresholds["high_value_threshold"] == 9.0
         assert thresholds["mid_value_threshold"] == 8.0
         assert payload["scoring_config"]["rules"]["high_value"] == "score >= 9.0"
+        assert "跨日应保持相近分数" in payload["scoring_config"]["calibration"]["low_anchor"]
 
         task = create_task(db, TASK_PIPELINE_SCORING, run_id=run.id, input_json=payload)
         update_configs_batch(db, {
@@ -187,6 +188,385 @@ def test_manual_pipeline_scoring_rejects_partial_or_duplicate_coverage(app_modul
         assert task.status == "failed"
         assert not StageCache(cache_path).has("analyzed_news")
     finally:
+        try:
+            os.remove(cache_path)
+        except FileNotFoundError:
+            pass
+
+
+@pytest.mark.parametrize(
+    ("title", "sector", "suggested_sector"),
+    [
+        ("中芯国际晶圆产线扩产", "新能源/电力", "半导体"),
+        ("卫星化学化工项目投产", "房地产/建筑", "化工原料"),
+        ("思源电气电网设备中标", "房地产/建筑", "电气设备"),
+        ("锐捷网络设备订单增长", "房地产/建筑", "通信设备"),
+        ("富维汽车座椅产品获客户定点", "房地产/建筑", "汽车配件"),
+    ],
+)
+def test_manual_pipeline_scoring_blocks_obvious_company_sector_conflicts(
+    app_module, db, monkeypatch, title, sector, suggested_sector,
+):
+    from app.models.analysis import AnalysisRun
+    from app.services.config_service import update_configs_batch
+    from app.services.manual_ai_service import (
+        TASK_PIPELINE_SCORING,
+        apply_task,
+        build_pipeline_scoring_input,
+        create_task,
+        submit_task,
+    )
+    from app.services.pipeline.cache import StageCache, _stage_cache_path
+    from app.services import manual_ai_service
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
+    db.add(run)
+    db.commit()
+    cache_path = _stage_cache_path(run.id)
+    try:
+        try:
+            os.remove(cache_path)
+        except FileNotFoundError:
+            pass
+        raw_news = [{"title": title, "content": "公司级事件", "source": "test"}]
+        monkeypatch.setattr(
+            manual_ai_service,
+            "_build_company_industry_hints_with_health",
+            lambda news: ({"0": [{
+                "name": title[:4], "code": "000001", "industry": suggested_sector,
+                "source": "test_master",
+            }]}, {"status": "ok"}),
+        )
+        StageCache(cache_path).set("raw_news", raw_news)
+        update_configs_batch(db, {
+            "scoring.high_value_threshold": 9.0,
+            "scoring.mid_value_threshold": 8.0,
+        })
+        task = create_task(
+            db,
+            TASK_PIPELINE_SCORING,
+            run_id=run.id,
+            input_json=build_pipeline_scoring_input(run.id, raw_news, db=db),
+        )
+        submit_task(db, task.id, {"items": [{
+            "index": 0, "score": 8.0, "sector": sector, "sentiment": "利好",
+        }]})
+
+        with pytest.raises(ValueError, match="手动输出触发红灯检查"):
+            apply_task(db, task.id)
+
+        db.refresh(task)
+        error = json.loads(task.error_msg)
+        issue = error["red_lights"][0]
+        assert task.status == "failed"
+        assert issue["index"] == 0
+        assert issue["title"] == title
+        assert issue["sector"] == sector
+        assert issue["suggested_sector"] == suggested_sector
+        assert "重新提交" in issue["message"]
+        assert not StageCache(cache_path).has("analyzed_news")
+    finally:
+        update_configs_batch(db, {
+            "scoring.high_value_threshold": 8.0,
+            "scoring.mid_value_threshold": 6.5,
+        })
+        try:
+            os.remove(cache_path)
+        except FileNotFoundError:
+            pass
+
+
+def test_company_industry_guard_allows_explicit_cross_industry_theme(app_module):
+    from app.services.manual_ai_service import _pipeline_scoring_sector_red_lights
+
+    input_data = {
+        "scoring_config": {"thresholds": {"mid_value_threshold": 8.0}},
+        "news": [{"title": "中芯国际签署绿色电力采购协议"}],
+        "company_industry_hints": {"0": [{
+            "name": "中芯国际", "code": "688981", "industry": "半导体",
+            "source": "local_stock_master",
+        }]},
+    }
+
+    assert _pipeline_scoring_sector_red_lights(
+        {"items": [{"index": 0, "score": 9.0, "sector": "新能源/绿色电力"}]},
+        input_data,
+    ) == []
+
+
+def test_company_industry_hints_use_complete_local_master_not_newer_partial_cache(
+    app_module, tmp_path, monkeypatch,
+):
+    from app.services import manual_ai_service
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stocks = (
+        [{"code": f"6{index:05d}", "name": f"沪市公司{index:04d}", "industry": ""} for index in range(1600)]
+        + [{"code": f"{index:06d}", "name": f"深市公司{index:04d}", "industry": ""} for index in range(2000)]
+        + [{"code": f"43{index:04d}", "name": f"北交公司{index:04d}", "industry": ""} for index in range(400)]
+    )
+    stocks[1]["name"] = "目标科技"
+    complete_master = {
+        row["code"]: {
+            "industry": "半导体" if row["name"] == "目标科技" else "软件服务",
+            "listing_source": "tushare_stock_basic",
+        }
+        for row in stocks
+    }
+    (data_dir / "stocks_20260814.json").write_text(
+        json.dumps(stocks, ensure_ascii=False), encoding="utf-8",
+    )
+    (data_dir / "stock_basic_20260813.json").write_text(
+        json.dumps(complete_master, ensure_ascii=False), encoding="utf-8",
+    )
+    (data_dir / "stock_basic_20260814.json").write_text(
+        json.dumps({"000999": {"listing_source": "tushare_new_share"}}), encoding="utf-8",
+    )
+    monkeypatch.setattr(manual_ai_service.settings, "LEGACY_DIR", str(tmp_path))
+
+    hints = manual_ai_service._build_company_industry_hints([
+        {"title": "目标科技发布半年度业绩"},
+    ])
+
+    assert hints["0"][0]["code"] == "600001"
+    assert hints["0"][0]["industry"] == "半导体"
+
+
+def test_company_industry_hints_explicitly_degrade_for_partial_master(
+    app_module, tmp_path, monkeypatch,
+):
+    from app.services import manual_ai_service
+    from app.services.manual_ai_service import build_pipeline_scoring_input
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stocks = [
+        {"code": f"{index:06d}", "name": f"测试公司{index:04d}", "industry": ""}
+        for index in range(1000)
+    ]
+    stocks[1]["name"] = "目标科技"
+    partial_master = {
+        row["code"]: {"industry": "半导体", "listing_source": "tushare_stock_basic"}
+        for row in stocks
+    }
+    (data_dir / "stocks_20260814.json").write_text(
+        json.dumps(stocks, ensure_ascii=False), encoding="utf-8",
+    )
+    (data_dir / "stock_basic_20260814.json").write_text(
+        json.dumps(partial_master, ensure_ascii=False), encoding="utf-8",
+    )
+    monkeypatch.setattr(manual_ai_service.settings, "LEGACY_DIR", str(tmp_path))
+
+    hints, health = manual_ai_service._build_company_industry_hints_with_health([
+        {"title": "目标科技发布半年度业绩"},
+    ])
+
+    assert hints == {}
+    assert health["status"] == "degraded"
+    assert health["stock_list_count"] == 0
+    assert "不完整" in health["reason"]
+
+    payload = build_pipeline_scoring_input(0, [{"title": "目标科技发布半年度业绩"}])
+    assert payload["company_industry_hints"] == {}
+    assert payload["company_industry_hints_health"]["status"] == "degraded"
+
+
+def test_manual_audit_fingerprint_tracks_outcomes_and_previous_retrospect(app_module):
+    from copy import deepcopy
+    from app.services.manual_ai_service import _audit_fingerprint
+
+    audit = {
+        "as_of": "2026-08-17T09:00:00",
+        "live_account_current": {},
+        "tracker_current": {
+            "active_watchlist": [{
+                "id": "watch-1", "code": "000001", "status": "watching",
+                "lifecycle_status": "watching", "lifecycle_reason": "等待突破",
+                "ref_price": 10.0, "current_price": 10.1,
+                "target_price": 12.0, "stop_loss": 9.0,
+                "position_size": "轻仓2%", "trigger_condition": "突破10.50元",
+                "invalidate_condition": "跌破9.00元",
+                "trigger_rule": {"trigger_type": "breakout", "breakout_price": 10.5},
+                "max_active_days": 7, "candidate_valid_days": 7,
+            }],
+            "pending_sells": [{
+                "id": "sell-1", "position_id": "pos-1", "code": "000002",
+                "exit_price": 8.8, "current_price": 9.1, "status": "pending",
+                "trigger_condition": "连续跌破8.80元", "is_reduce": False,
+                "execute_on_next_quote": False,
+            }],
+        },
+        "latest_live_advice": {},
+        "live_trigger_candidates": {"pending": [{
+            "id": 8, "run_id": 113, "code": "000001", "status": "pending",
+            "ref_price": 10.0, "last_price": 10.1,
+            "target_price": 12.0, "stop_loss": 9.0,
+            "position_semantics_known": True,
+            "trigger_condition": "突破10.50元", "invalidate_condition": "跌破9.00元",
+            "trigger_rule": {"trigger_type": "breakout", "breakout_price": 10.5},
+            "lifecycle_status": "watching", "lifecycle_reason": "等待突破",
+        }]},
+        "run_recommendation_outcomes": [{
+            "code": "000001", "rec_type": "buy", "rec_date": "2026-08-15",
+            "entry_price": 10.0, "target_price": 12.0, "stop_loss": 9.0,
+            "execution_status": "watching", "candidate_status": "pending",
+            "skip_reason": "等待触发",
+            "watchlist_item_id": "watch-1", "live_candidate_id": 8,
+            "live_trade_id": None, "live_execution_status": "pending",
+            "live_execution_date": "", "live_execution_price": None,
+        }],
+        "previous_retrospect": {
+            "id": 3, "date": "2026-08-14", "run_id": 111,
+            "verdict": "等待验证", "lessons": ["控制追高"],
+            "tomorrow_focus": ["复核量能"], "sections": {"risk": "关注止损"},
+        },
+    }
+    noisy = deepcopy(audit)
+    noisy["as_of"] = "2026-08-17T10:00:00"
+    noisy["previous_retrospect"]["updated_at"] = "2026-08-17T10:00:00"
+    assert _audit_fingerprint(audit) == _audit_fingerprint(noisy)
+
+    execution_changed = deepcopy(audit)
+    execution_changed["run_recommendation_outcomes"][0]["live_trade_id"] = 99
+    assert _audit_fingerprint(audit) != _audit_fingerprint(execution_changed)
+
+    for field, value in {
+        "entry_price": 10.5,
+        "target_price": 12.5,
+        "stop_loss": 8.5,
+        "skip_reason": "等待更强信号",
+    }.items():
+        outcome_changed = deepcopy(audit)
+        outcome_changed["run_recommendation_outcomes"][0][field] = value
+        assert _audit_fingerprint(audit) != _audit_fingerprint(outcome_changed)
+
+    for path, value in (
+        (("live_trigger_candidates", "pending", 0, "trigger_rule"),
+         {"trigger_type": "breakout", "breakout_price": 10.8}),
+        (("live_trigger_candidates", "pending", 0, "stop_loss"), 9.2),
+        (("tracker_current", "active_watchlist", 0, "target_price"), 12.5),
+        (("tracker_current", "active_watchlist", 0, "lifecycle_reason"), "等待量能"),
+        (("tracker_current", "pending_sells", 0, "trigger_condition"), "跌破8.70元"),
+    ):
+        candidate_changed = deepcopy(audit)
+        node = candidate_changed
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+        assert _audit_fingerprint(audit) != _audit_fingerprint(candidate_changed)
+
+    retrospect_changed = deepcopy(audit)
+    retrospect_changed["previous_retrospect"]["id"] = 4
+    assert _audit_fingerprint(audit) != _audit_fingerprint(retrospect_changed)
+
+    for field, value in {
+        "verdict": "转为谨慎",
+        "lessons": ["控制仓位"],
+        "tomorrow_focus": ["复核成交量"],
+        "sections": {"risk": "降低仓位"},
+    }.items():
+        retrospect_content_changed = deepcopy(audit)
+        retrospect_content_changed["previous_retrospect"][field] = value
+        assert _audit_fingerprint(audit) != _audit_fingerprint(retrospect_content_changed)
+
+
+@pytest.mark.parametrize(
+    ("master_industries", "stock_names", "reason"),
+    [
+        (["半导体"] * 8 + [""] * 2, [f"测试公司{index:02d}" for index in range(10)], "非空行业"),
+        (["半导体"] * 10, [f"测试公司{index:02d}" for index in range(8)] + ["短名"] * 2, "company_master"),
+    ],
+)
+def test_company_industry_hints_degrade_when_industry_or_final_master_coverage_is_incomplete(
+    app_module, tmp_path, monkeypatch, master_industries, stock_names, reason,
+):
+    from app.services import manual_ai_service
+    from app.services.manual_ai_service import _pipeline_scoring_sector_red_lights
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stocks = [
+        {"code": f"{index:06d}", "name": stock_names[index], "industry": ""}
+        for index in range(10)
+    ]
+    master = {
+        row["code"]: {
+            "industry": master_industries[index],
+            "listing_source": "tushare_stock_basic",
+        }
+        for index, row in enumerate(stocks)
+    }
+    (data_dir / "stocks_20260814.json").write_text(json.dumps(stocks, ensure_ascii=False), encoding="utf-8")
+    (data_dir / "stock_basic_20260814.json").write_text(json.dumps(master, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(manual_ai_service.settings, "LEGACY_DIR", str(tmp_path))
+    monkeypatch.setattr(manual_ai_service, "_is_complete_local_stock_list", lambda value: True)
+
+    hints, health = manual_ai_service._build_company_industry_hints_with_health([
+        {"title": "测试公司00发布公告"},
+    ])
+
+    assert hints == {}
+    assert health["status"] == "degraded"
+    assert reason in health["reason"]
+    assert _pipeline_scoring_sector_red_lights(
+        {"items": [{"index": 0, "score": 9.0, "sector": "房地产/建筑"}]},
+        {
+            "scoring_config": {"thresholds": {"mid_value_threshold": 8.0}},
+            "news": [{"title": "测试公司00发布公告"}],
+            "company_industry_hints": {"0": [{"industry": "半导体"}]},
+            "company_industry_hints_health": health,
+        },
+    ) == []
+
+
+def test_manual_pipeline_scoring_sector_guard_uses_snapshot_mid_and_skips_macro(app_module, db):
+    from app.models.analysis import AnalysisRun
+    from app.services.config_service import update_configs_batch
+    from app.services.manual_ai_service import (
+        TASK_PIPELINE_SCORING,
+        apply_task,
+        build_pipeline_scoring_input,
+        create_task,
+        submit_task,
+    )
+    from app.services.pipeline.cache import StageCache, _stage_cache_path
+
+    run = AnalysisRun(run_date=date.today(), status="manual_waiting", trigger="manual")
+    db.add(run)
+    db.commit()
+    cache_path = _stage_cache_path(run.id)
+    try:
+        try:
+            os.remove(cache_path)
+        except FileNotFoundError:
+            pass
+        raw_news = [
+            {"title": "中芯国际晶圆产线扩产", "source": "test"},
+            {"title": "半导体行业景气数据回升", "source": "test"},
+        ]
+        StageCache(cache_path).set("raw_news", raw_news)
+        update_configs_batch(db, {
+            "scoring.high_value_threshold": 9.0,
+            "scoring.mid_value_threshold": 8.0,
+        })
+        payload = build_pipeline_scoring_input(run.id, raw_news, db=db)
+        task = create_task(db, TASK_PIPELINE_SCORING, run_id=run.id, input_json=payload)
+        submit_task(db, task.id, {"items": [
+            {"index": 0, "score": 7.9, "sector": "新能源/电力", "sentiment": "利好"},
+            {"index": 1, "score": 9.0, "sector": "新能源/电力", "sentiment": "利好"},
+        ]})
+
+        result = apply_task(db, task.id)
+
+        assert result["mid_value"] == 0
+        assert StageCache(cache_path).get("analyzed_news")[0]["sector"] == "新能源/电力"
+        assert StageCache(cache_path).get("analyzed_news")[1]["sector"] == "新能源/电力"
+    finally:
+        update_configs_batch(db, {
+            "scoring.high_value_threshold": 8.0,
+            "scoring.mid_value_threshold": 6.5,
+        })
         try:
             os.remove(cache_path)
         except FileNotFoundError:

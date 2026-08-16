@@ -90,6 +90,30 @@ def _as_local_datetime(value: Any) -> datetime | None:
     return parsed
 
 
+def _is_current_blocked_candidate(row: LiveTriggerCandidate, now: datetime) -> bool:
+    """Keep only blocked candidates that can still be acted on in the warning count."""
+    status = str(row.status or "")
+    lifecycle_status = str(row.lifecycle_status or "")
+    if "blocked" not in {status, lifecycle_status}:
+        return False
+    if getattr(row, "archived_at", None) or getattr(row, "live_trade_id", None):
+        return False
+    # Expiry alone is not a terminal transition. Until archive/execution is
+    # persisted, a blocked row remains actionable cleanup debt.
+    return True
+
+
+def _is_current_blocked_tracker_item(item: dict[str, Any], now: datetime) -> bool:
+    if "blocked" not in {
+        str(item.get("status") or ""),
+        str(item.get("lifecycle_status") or ""),
+    }:
+        return False
+    if item.get("archived_at") or item.get("triggered_at"):
+        return False
+    return True
+
+
 def _snapshot_expected_from_facts() -> tuple[int | None, dict[str, Any]]:
     """Use collector health or a persisted stock pool, never prior snapshots, as coverage truth."""
     try:
@@ -199,16 +223,18 @@ def diagnostics(db: Session = Depends(get_db)):
         checks.append(_item("pipeline", "流程", "最近分析流程", "unknown", "尚无分析流程记录"))
 
     latest_date = db.query(func.max(StockSnapshot.date)).filter(StockSnapshot.is_final.is_(True)).scalar()
-    latest_rows = []
+    latest_price_rows = []
+    latest_tradable_rows = []
     if latest_date:
-        latest_rows = db.query(StockSnapshot).filter(
+        latest_price_rows = db.query(StockSnapshot).filter(
             StockSnapshot.date == latest_date,
             StockSnapshot.is_final.is_(True),
             StockSnapshot.price.isnot(None),
             StockSnapshot.price > 0,
         ).all()
+        latest_tradable_rows = [row for row in latest_price_rows if int(row.volume or 0) > 0]
     expected_count, expected_details = _snapshot_expected_from_facts()
-    actual_count = len({row.code for row in latest_rows})
+    actual_count = len({row.code for row in latest_tradable_rows})
     coverage = actual_count / expected_count if expected_count else None
     snapshot_status = "ok" if actual_count and expected_count and coverage is not None and coverage >= 0.98 else "warning" if actual_count else "error"
     stock_list_health = expected_details.get("stock_list_health") or {}
@@ -225,7 +251,7 @@ def diagnostics(db: Session = Depends(get_db)):
         critical_codes.update(str(row.get("code") or "") for row in position_repo.list_open())
     except Exception:
         pass
-    available_codes = {row.code for row in latest_rows}
+    available_codes = {row.code for row in latest_price_rows}
     missing_critical = sorted(code for code in critical_codes if code and code not in available_codes)
     if missing_critical:
         snapshot_status = "error"
@@ -242,8 +268,15 @@ def diagnostics(db: Session = Depends(get_db)):
         details={
             "date": str(latest_date or ""),
             "coverage_pct": round(coverage * 100, 2) if coverage is not None else None,
-            "sources": sorted({row.source for row in latest_rows if row.source}),
+            "sources": sorted({row.source for row in latest_price_rows if row.source}),
             "missing_critical_codes": missing_critical,
+            "tradable_snapshot_count": actual_count,
+            "price_available_snapshot_count": len({row.code for row in latest_price_rows}),
+            "source_attempts": (expected_details.get("source_health") or {}).get("source_attempts") or [],
+            "excluded_nontrading": (expected_details.get("source_health") or {}).get("excluded_nontrading"),
+            "excluded_nontrading_by_status": (
+                (expected_details.get("source_health") or {}).get("excluded_nontrading_by_status") or {}
+            ),
             **expected_details,
         },
     ))
@@ -272,7 +305,15 @@ def diagnostics(db: Session = Depends(get_db)):
     news_record = persisted_health.get("news_sources") or {}
     news_health = cache.get("news_source_health") or news_record.get("value") or {}
     channels = news_health.get("channels") or []
-    bad_channels = [row for row in channels if row.get("status") not in {"ok", "disabled"}]
+    healthy_news_statuses = {"ok", "reachable_no_new"}
+    bad_channels = [
+        row for row in channels
+        if row.get("status") not in healthy_news_statuses
+        and not (
+            row.get("status") == "disabled"
+            and row.get("reason") == "disabled_by_config"
+        )
+    ]
     checks.append(_item(
         "news_sources", "数据源", "新闻源新鲜度", "warning" if bad_channels else "ok" if channels else "unknown",
         f"{len(bad_channels)} 个新闻源异常或陈旧" if bad_channels else "新闻源状态正常" if channels else "最近流程没有新闻源健康记录",
@@ -518,22 +559,33 @@ def diagnostics(db: Session = Depends(get_db)):
             for scope, counts in scope_counts.items()
             if isinstance(counts, dict)
         }
+        invalid_window_by_scope = {
+            str(scope): int((counts or {}).get("executed_outside_eligible_window") or 0)
+            for scope, counts in scope_counts.items()
+            if isinstance(counts, dict)
+        }
         missed_execution = sum(missed_by_scope.values())
+        invalid_window_execution = sum(invalid_window_by_scope.values())
     else:
         missed_execution = int(
             (trigger_audit.get("counts") or {}).get("triggered_but_not_executed") or 0
         )
         missed_by_scope = {"tracker_buy": missed_execution}
+        invalid_window_execution = int(
+            (trigger_audit.get("counts") or {}).get("executed_outside_eligible_window") or 0
+        )
+        invalid_window_by_scope = {"tracker_buy": invalid_window_execution}
+    execution_violations = missed_execution + invalid_window_execution
     audit_message = str(trigger_audit.get("message") or "")
     checks.append(_item(
         "trigger_execution_audit", "交易", "tracker 触发执行一致性", trigger_audit_status,
         (audit_message or "审计运行失败，尚不能确认触发执行一致性") if trigger_audit_record and not audit_completed else
         "审计记录已过期或归属不明，不能确认触发执行一致性" if audit_freshness_issues else
-        (audit_message or "检测到触发但未执行，需排查修复") if missed_execution else
+        (audit_message or "检测到触发或执行约束违规，需排查修复") if execution_violations else
         audit_message if trigger_audit_status == "error" and audit_message else
         "部分候选证据不足，未按漏执行处理" if trigger_audit_status == "warning" else
         "tracker 触发与执行一致" if trigger_audit_status == "ok" else "尚未完成收盘触发执行审计",
-        observed=missed_execution,
+        observed=execution_violations,
         expected=0,
         details={
             **trigger_audit,
@@ -545,6 +597,7 @@ def diagnostics(db: Session = Depends(get_db)):
             "audit_completed": audit_completed,
             "expected_audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
             "missed_execution_by_scope": missed_by_scope,
+            "invalid_window_execution_by_scope": invalid_window_by_scope,
         },
     ))
 
@@ -552,13 +605,18 @@ def diagnostics(db: Session = Depends(get_db)):
         LiveTriggerCandidate.status == "pending"
     ).all()
     active_count = sum(1 for row in pending_candidates if is_live_candidate_active(row))
-    stale_count = len(pending_candidates) - active_count
     blocked_pending = sum(
-        1 for row in pending_candidates if str(row.lifecycle_status or "") == "blocked"
+        1 for row in pending_candidates if _is_current_blocked_candidate(row, now)
     )
-    blocked_live = db.query(func.count(LiveTriggerCandidate.id)).filter(
+    stale_count = sum(
+        1 for row in pending_candidates
+        if not is_live_candidate_active(row) and not _is_current_blocked_candidate(row, now)
+        and str(row.lifecycle_status or "") != "blocked"
+    )
+    blocked_live_rows = db.query(LiveTriggerCandidate).filter(
         LiveTriggerCandidate.status == "blocked"
-    ).scalar() or 0
+    ).all()
+    blocked_live = sum(1 for row in blocked_live_rows if _is_current_blocked_candidate(row, now))
     tracker_state_error = ""
     try:
         tracker_state = position_repo.require_tracker_state_ready(
@@ -587,8 +645,7 @@ def diagnostics(db: Session = Depends(get_db)):
         ))
     blocked_tracker = sum(
         1 for row in tracker_state.get("watchlist", [])
-        if str(row.get("status") or "") == "blocked"
-        or str(row.get("lifecycle_status") or "") == "blocked"
+        if _is_current_blocked_tracker_item(row, now)
     )
     pending_outbox = sum(
         1 for row in tracker_state.get("execution_outbox", [])
@@ -603,6 +660,27 @@ def diagnostics(db: Session = Depends(get_db)):
         ).scalar() or 0
         for status in ("triggered", "blocked", "archived")
     }
+    terminal_tracker_blocked = sum(
+        1 for row in tracker_state.get("watchlist", [])
+        if (
+            str(row.get("status") or "") == "blocked"
+            or str(row.get("lifecycle_status") or "") == "blocked"
+        ) and not _is_current_blocked_tracker_item(row, now)
+    ) + sum(
+        1 for row in tracker_state.get("watchlist_archive", [])
+        if str(row.get("status") or "") == "blocked"
+        or str(row.get("lifecycle_status") or "") == "blocked"
+    )
+    terminal_pending_blocked = sum(
+        1 for row in pending_candidates
+        if str(row.lifecycle_status or "") == "blocked"
+        and not _is_current_blocked_candidate(row, now)
+    )
+    terminal_counts["blocked_history"] = (
+        max(0, terminal_counts["blocked"] - blocked_live)
+        + terminal_pending_blocked
+        + terminal_tracker_blocked
+    )
     checks.append(_item(
         "trigger_candidates", "交易", "待触发候选口径",
         "error" if tracker_state_error else "warning" if stale_count or blocked_pending or blocked_live or blocked_tracker or pending_outbox or orphaned_live_outcomes else "ok",

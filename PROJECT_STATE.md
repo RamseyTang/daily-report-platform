@@ -1,12 +1,12 @@
 # Project State
 
-Updated: 2026-08-09
+Updated: 2026-08-17
 
 ## Current Baseline
 
-- Stabilized committed baseline: `bce6774`; the August reliability closure is organized into the market-data, trigger-accounting, and diagnostics commits immediately preceding it.
+- Stabilized functional baseline: `687addb` (market data and source health), `f338527` (trigger evidence and audit lifecycle), and `0bb9f6f` (manual task state and diagnostics).
 - The July reliability work and August review closure are committed in auditable themes; runtime data and ignored recovery backups remain outside Git.
-- Backend full regression passes after the 2026-08-09 K-line, trigger-audit, and diagnostics changes.
+- Backend full regression passes after the 2026-08-15 source, factor, trigger-audit, diagnostics, and schema changes.
 - Frontend production build passes; the remaining Sass legacy API and bundle-size messages are non-blocking warnings.
 - The run#88 cross-process progress mismatch is closed. Pipeline status now reconciles against the newest persisted run/task state, uses a host-level single-flight lock, and requires explicit resume when a database `pending/running` row has no live worker lock.
 
@@ -19,9 +19,36 @@ Updated: 2026-08-09
 - Same-day valid remote factors are reused. Quarterly finance cache is reusable for at most seven days and stays labeled `finance_cache`; money flow must match the exact target trading date.
 - Remote candidate enrichment has a 90-second batch budget and at most eight concurrent workers. Concurrent coverage relies on the hard deadline instead of an order-dependent cross-stock circuit breaker.
 - After the daily K-line sync completes, a bounded factor warmup reuses the same 90-second enrichment budget for tracker symbols and the latest candidate pool. Success is idempotent by target date; failure stays visible and retries without changing the K-line completion result.
-- Candidate diagnostics split money-flow and finance coverage, source distribution, budget, upstream-empty, unsupported-market, and missing-report-date reasons. Partial remote coverage still ranks the full pool with local factors.
+- Candidate diagnostics split money-flow and finance coverage, source distribution, budget, upstream-empty, unsupported-market, and missing-report-date reasons. Under partial remote coverage every candidate keeps the same local-factor basis; complete remote rows may change only the top-level composite score by at most +/-3 points, while remote details remain nested evidence.
 - WallstreetCN live items use per-item `uri/id`; the fixed channel URL no longer collapses hundreds of messages into one cache row.
 - Industry and concept fund-flow data use Eastmoney where available and independently fall back to THS. THS uses HTTP internally and is explicitly labeled `secondary_low_transport`; missing data remains visible.
+- The executable full-market snapshot path uses Tencent quotes with upstream timestamps. Non-tradable rows remain visible but cannot become new recommendations; suspended rows still count in the expected coverage denominator, and a partial active-list cache cannot shrink that denominator.
+- TradingEasy health distinguishes no report in the collection window from authentication, network, and parser failures. A report page that exists but yields no sections is a parser warning, not a healthy empty result.
+- Manual scoring freezes threshold and company-industry evidence in the task. Explicit single-company news is checked against complete local stock master data, while a title that explicitly names a legitimate cross-industry theme remains allowed.
+
+## 2026-08-15 Reliability Closure
+
+- Tracker buy and sell terminal transitions retain one exact execution timestamp across archive, position, and outbox state. The trigger audit schema is v3 and separates next-day eligibility from evidence gaps.
+- A candidate created after the close is normally `not_eligible_today`; if exact execution evidence exists on that date, audit, diagnostics, and Phase C all report `executed_outside_eligible_window` as an error.
+- Historical terminal candidates omitted by older tracker files can be recovered from exact execution-outbox evidence without inventing a minute trigger.
+- Daily K-line status is resolved for the requested review date. A next-day sync state cannot overwrite the previous trading day's complete or incomplete Phase C evidence.
+- Snapshot source attempts, exclusions, factor degradation, TradingEasy parser health, and current versus terminal blocked candidates remain visible in diagnostics.
+- Schema head is v43. Two redundant single-column K-line indexes are removed only when present; the composite/unique query indexes remain. SQLite query plans were checked on a copy of the current database before removal.
+
+## 2026-08-17 Runtime Acceptance
+
+- The long-running service was restarted after the reliability changes. Runtime schema head/current is v43 and the live trigger audit reports schema v3.
+- The run#113 replay classifies New Beiyang as `triggered_and_executed`, Satellite Chemical as `not_eligible_today` because it was created after the close, and reports zero proven `triggered_but_not_executed` buys or sells.
+- Fuwei, Satellite Chemical, and Huace Testing retain their original structured entry conditions. Zhejiang Communications Construction's 3.45 hard stop and China Railway Construction Heavy Industry's 4.08 hard stop were not reached by their latest accepted quotes; no trade was manufactured during validation.
+- Two implementation/audit rounds closed thirteen P1/P2 boundary defects covering target-date K-line evidence, partial factor ranking, historical outbox recovery, quote timestamps, manual-task fingerprints, non-tradable symbols, industry master health, TradingEasy state propagation, and active-dataset coverage. The final independent audit reports no P0/P1/P2 finding.
+- The complete backend regression passes after the final fixes. Python compilation and `git diff --check` pass. No frontend source changed in this closure.
+- Live diagnostics currently report no error. Pre-market stale snapshot/news, low-trust market flow, partial factors, unavailable current-day K-line denominator, blocked candidates, and live-account concentration remain visible warnings rather than being converted into healthy or neutral data.
+
+## Metric Definition Freeze
+
+- Tracker evaluation is labeled `tracker-v2` with return convention `gross-v1`, cost treatment `fees_slippage_excluded`, and benchmark convention `matched_board_index_v1`.
+- The frozen forward cohort currently has zero qualified closed lifecycles, so `success_metric_ready` is false. This state cannot support a new win-rate, net-return, or profitability-confidence claim.
+- Historical recommendation/outcome data is not rewritten to satisfy the new contract. Costs and slippage remain explicitly excluded until a justified, forward-only net-return version is introduced with reproducible assumptions.
 
 ## Operating Model
 

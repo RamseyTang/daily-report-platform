@@ -2,8 +2,8 @@ r"""Walk-forward 回测：quant_topn 排序 + 行业上限 + 统一短线离场�
 
 只读数据库，不联网、不调 LLM、不发通知。输出到 backend/reports/backtest/（已 gitignore）。
 用法（backend 目录）：
-  .venv\Scripts\python.exe scripts\backtest_walkforward.py            # 生成/复用信号缓存并回测
-  .venv\Scripts\python.exe scripts\backtest_walkforward.py --rebuild  # 重新生成信号
+  .venv/Scripts/python.exe scripts/backtest_walkforward.py            # 生成/复用信号缓存并回测
+  .venv/Scripts/python.exe scripts/backtest_walkforward.py --rebuild  # 重新生成信号
 
 无前视：
 - 信号 = run 的 analyzed_news 评分 + 当日 market_snapshot_date 的行情快照 + 同日 stock_factors

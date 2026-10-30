@@ -74,3 +74,5 @@ backups/
 !.env.example
 
 backend/manual_io/
+docs/archive/**/manual-analysis/inputs/
+docs/archive/**/manual-analysis/outputs/

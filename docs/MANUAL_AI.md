@@ -1,7 +1,9 @@
 # 手动 AI 通道（manual_ai）
 
 ## 开关
-- `ai_mode.pipeline_main` = `manual`（测试用）或 `api`；其他：`ai_mode.live_advice` / `ai_mode.phase_c` / `ai_mode.stock_analysis`
+- 项目永久只用手动分析：`ai_mode.*` 默认 `manual`，且付费 LLM 开关关闭时 `get_ai_mode` 一律返回 manual（数据库残留 api 也不生效）
+- 不使用任何付费 LLM API，不换 key；`DRP_PAID_LLM_ENABLED` 不要设置
+- 模拟盘（`trading.mode=paper`）下跳过实盘 AI 建议
 - API：`GET/PUT /api/manual-ai/modes`
 - `manual_ai.lean_scoring=on`：使用精简输入/输出（off 恢复旧的大包）
 - `process.legacy_manual_gates=off`：哈希收据/交接/独立复核/上下文守卫不再阻断（代码保留，设 on 恢复）
@@ -16,7 +18,7 @@
 ## 流程（一次 run）
 1. `python scripts/manual_ai.py new-run`（离线复用最新 run 的新闻缓存）或正常采集/`POST /api/pipeline/run`
    - 注意：/pipeline/run 会先清理当天数据
-2. Phase A：采集 -> 预筛（≤`news.prefilter_max_items`=300）-> 创建 pipeline_scoring 任务
+2. Phase A：采集 -> 预筛（基础 `news.prefilter_max_items`=300，必保留重大事件多时自动提高到最多 `news.prefilter_hard_cap`=500）-> 创建 pipeline_scoring 任务
    - run 变为 `paused`
    - 被筛掉的新闻存为缓存 `prefilter_dropped`（规则 2 分）
 3. `list`，然后 `dump TASK_ID`，得到 `backend/manual_io/task_<id>_input.json`

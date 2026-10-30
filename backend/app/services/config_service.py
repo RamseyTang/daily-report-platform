@@ -179,10 +179,10 @@ DEFAULT_CONFIGS = {
     "api_keys.alpha_vantage": {"value": "", "category": "api_keys", "description": "Alpha Vantage API Key（https://www.alphavantage.co）"},
     "api_keys.finnhub":       {"value": "", "category": "api_keys", "description": "Finnhub API Key（https://finnhub.io）"},
     # ── AI 执行模式：api=调用模型接口；manual=创建手动任务，等待人工 JSON 后入库 ──
-    "ai_mode.pipeline_main": {"value": "api", "category": "ai_mode", "description": "主流程分析模式（api/manual）"},
-    "ai_mode.live_advice": {"value": "api", "category": "ai_mode", "description": "实盘运营建议模式（api/manual）"},
-    "ai_mode.phase_c": {"value": "api", "category": "ai_mode", "description": "收盘复盘模式（api/manual）"},
-    "ai_mode.stock_analysis": {"value": "api", "category": "ai_mode", "description": "个股分析模式（api/manual）"},
+    "ai_mode.pipeline_main": {"value": "manual", "category": "ai_mode", "description": "主流程分析模式（manual；api 已永久停用）"},
+    "ai_mode.live_advice": {"value": "manual", "category": "ai_mode", "description": "实盘运营建议模式（manual；api 已永久停用）"},
+    "ai_mode.phase_c": {"value": "manual", "category": "ai_mode", "description": "收盘复盘模式（manual；api 已永久停用）"},
+    "ai_mode.stock_analysis": {"value": "manual", "category": "ai_mode", "description": "个股分析模式（manual；api 已永久停用）"},
 }
 
 
@@ -371,12 +371,12 @@ def get_effective_ai_config(db: Session) -> dict:
 
 
 def get_ai_mode_config_dict(db: Session) -> dict:
-    """获取 AI 执行模式配置。默认全部走 api，不影响现有自动分析。"""
+    """获取 AI 执行模式配置。默认全部 manual（项目永久只用手动分析）。"""
     configs = get_configs_by_category(db, "ai_mode", mask_secrets=False)
 
     def _mode(key: str) -> str:
-        value = str(configs.get(key, {}).get("value", "api") or "api").strip().lower()
-        return "manual" if value == "manual" else "api"
+        value = str(configs.get(key, {}).get("value", "manual") or "manual").strip().lower()
+        return "api" if value == "api" else "manual"
 
     return {
         "pipeline_main": _mode("pipeline_main"),

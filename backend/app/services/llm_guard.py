@@ -1,8 +1,9 @@
 """付费 LLM 调用总闸。
 
-默认关闭：只有环境变量 DRP_PAID_LLM_ENABLED=1 时，ClaudeAnalyzer / StockRecommender
-才会创建 OpenAI 客户端并发起请求；否则在任何网络请求、重试、拆批之前直接抛出
-PaidLLMDisabled。换新 key、选定打分模型后再在 backend/.env 中开启。
+项目决定（2026-10-30）：永久只用手动 AI 分析，不再使用任何付费 LLM API。
+ClaudeAnalyzer / StockRecommender 创建客户端前都会调用 require_paid_llm，直接抛出
+PaidLLMDisabled；get_ai_mode 在开关关闭时一律返回 manual。不要设置
+DRP_PAID_LLM_ENABLED（变量仅为历史兼容保留）。
 """
 from __future__ import annotations
 

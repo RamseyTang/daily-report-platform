@@ -4,8 +4,8 @@
 
 ## 每日流程
 1. Phase A：采集新闻 -> 预筛（去重/降噪，≤300 条）-> 打分
-   - `ai_mode.pipeline_main=manual`：生成精简 pipeline_scoring 任务，人工/助手打分后提交
-   - `=api`：自动 LLM 打分（需 `DRP_PAID_LLM_ENABLED=1`）
+   - 只用手动分析：生成精简 pipeline_scoring 任务，人工/助手打分后提交
+   - 不使用任何付费 LLM API（项目永久决定，2026-10-30）
 2. Phase B：行情快照 -> 因子 -> `admission.mode=quant_topn` 每日 Top5（规则生成，不调 LLM）
 3. 待触发池按回踩规则模拟成交；止损 -6%
 
@@ -15,7 +15,8 @@
 ## 安全开关
 - `trading.mode=paper`；实盘自动执行暂停
 - 钉钉：`DRP_NOTIFICATIONS_ENABLED=1` 才发
-- 付费 LLM：`DRP_PAID_LLM_ENABLED=1` 才调用
+- 付费 LLM：永久停用。所有 ai_mode 默认且强制 manual；不要设置 `DRP_PAID_LLM_ENABLED`，不要换 key
+- 模拟盘模式下不生成实盘 AI 建议（不建任务、不调 LLM）
 - 密钥只放 `backend/.env`，不进数据库和 git
 - `process.legacy_manual_gates=off`，`data_gaps.mode=downweight`
 

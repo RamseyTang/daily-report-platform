@@ -403,6 +403,10 @@ def _trigger_condition_from_rec(rec: dict) -> str:
 
 
 
+class _SkipLiveAdvice(Exception):
+    pass
+
+
 def _live_advice_llm_skip_reason(db, pipeline_ai_mode: str = "") -> str:
     """纸面/手动模式下直接跳过实盘 AI 建议的 LLM 请求，而不是靠付费开关报错拦截。"""
     from app.services.config_service import get_config as _gc
@@ -1622,7 +1626,9 @@ def run_full_pipeline(
         _pipeline_state.update(current_step="生成实盘 AI 建议", progress=92)
         live_advice = None
         try:
-            if live_advice_mode == "manual":
+            if _live_advice_llm_skip_reason(db, "") == "trading.mode=paper":
+                logger.info("[B6/7] 模拟盘模式：跳过实盘 AI 建议（不建任务、不调 LLM）")
+            elif live_advice_mode == "manual":
                 from app.services.manual_ai_service import (
                     TASK_LIVE_ADVICE,
                     build_manual_state_audit,
@@ -2177,7 +2183,8 @@ def apply_manual_pipeline_decision(
     )
 
     from app.services.manual_ai_service import get_ai_mode
-    manual_live_advice = get_ai_mode(db, "live_advice") == "manual"
+    _skip_live = _live_advice_llm_skip_reason(db, "")
+    manual_live_advice = get_ai_mode(db, "live_advice") == "manual" and _skip_live != "trading.mode=paper"
     run.status = "manual_waiting" if manual_live_advice else "completed"
     run.total_news = len(analyzed_news)
     run.high_value_count = len(high_value)
@@ -2257,6 +2264,8 @@ def apply_manual_pipeline_decision(
         }
 
     try:
+        if _skip_live:
+            raise _SkipLiveAdvice(_skip_live)
         from app.api.live_trading import generate_live_advice
         live_advice = generate_live_advice(
             db,
@@ -2265,6 +2274,8 @@ def apply_manual_pipeline_decision(
             decision_task_id=decision_task_id,
             accepted_candidate_codes=accepted_candidate_codes,
         )
+    except _SkipLiveAdvice as e:
+        logger.info(f"[manual-ai] 跳过实盘 AI 建议（不调 LLM）：{e}")
     except Exception as e:
         logger.warning(f"[manual-ai] API 实盘建议生成失败（不影响主流程完成）: {e}")
 

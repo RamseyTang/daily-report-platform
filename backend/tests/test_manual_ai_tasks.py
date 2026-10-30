@@ -8,14 +8,14 @@ from datetime import date
 import pytest
 
 
-def test_ai_modes_default_to_api(app_module, db):
+def test_ai_modes_default_to_manual(app_module, db):
     from app.services.config_service import get_ai_mode_config_dict
 
     modes = get_ai_mode_config_dict(db)
-    assert modes["pipeline_main"] == "api"
-    assert modes["live_advice"] == "api"
-    assert modes["phase_c"] == "api"
-    assert modes["stock_analysis"] == "api"
+    assert modes["pipeline_main"] == "manual"
+    assert modes["live_advice"] == "manual"
+    assert modes["phase_c"] == "manual"
+    assert modes["stock_analysis"] == "manual"
 
 
 def test_manual_pipeline_scoring_input_shows_runtime_thresholds(app_module, db):

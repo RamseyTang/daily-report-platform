@@ -99,8 +99,12 @@ SERENITY_FIELDS_HINT = {
 
 
 def get_ai_mode(db: Session, key: str) -> str:
-    """读取单个 AI 模式。未知/空值统一回落 api。"""
-    return get_ai_mode_config_dict(db).get(key, "api")
+    """读取单个 AI 模式。项目永久只用手动分析：付费 LLM 未开启时一律返回 manual，
+    即使数据库里残留 api 配置也不会静默走 API。"""
+    from app.services.llm_guard import paid_llm_enabled
+    if not paid_llm_enabled():
+        return "manual"
+    return get_ai_mode_config_dict(db).get(key, "manual")
 
 
 def _json_dumps(value: Any) -> str:

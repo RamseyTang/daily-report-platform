@@ -7,7 +7,8 @@
    - 只用手动分析：生成精简 pipeline_scoring 任务，人工/助手打分后提交
    - 不使用任何付费 LLM API（项目永久决定，2026-10-30）
 2. Phase B：行情快照 -> 因子 -> `admission.mode=quant_topn` 每日 Top5（规则生成，不调 LLM）
-3. 待触发池按回踩规则模拟成交；止损 -6%
+3. 待触发池按回踩规则模拟成交；统一短线规则（strategy.*）：单票10%、最多5只、同行业≤2、收盘-6%止损、+8%后回撤4%止盈、最长10个交易日、利空离场
+4. 回测：`backend/scripts/backtest_walkforward.py`，输出 backend/reports/backtest/（不进 git）
 
 ## 手动通道
 `backend/scripts/manual_ai.py list|dump|check|submit|new-run|continue`，详见 docs/MANUAL_AI.md

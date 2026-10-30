@@ -11,23 +11,27 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 COMPACT_KEYS = {
     "i": "index", "s": "score", "sec": "sector", "snt": "sentiment", "b": "brief",
     "op": "operation", "r": "risk", "md": "market_direction", "cl": "core_logic",
+    "ch": "supply_chain", "up": "supply_chain_codes",
 }
 CONTENT_CHARS = 200
 
 LEAN_SCHEMA = {
     "format": {"default_score": "0-10，未列出的新闻统一使用该分（建议 2-4）",
                "items": [{"i": "新闻序号(int)", "s": "分数 0-10", "sec": "板块(可选)", "snt": "利好/利空/中性(可选)",
-                          "b": "一句话摘要(可选)", "op": "操作建议(可选)", "r": "风险(可选)"}]},
+                          "b": "一句话摘要(可选)", "op": "操作建议(可选)", "r": "风险(可选)",
+                          "ch": "供应链节点 chain/node，如 ai_compute/hbm (可选)", "up": "受益卡点股票代码列表，如 [\"688347\"] (可选)"}]},
     "rules": [
         "只需列出值得关注（建议 ≥6 分）或明显利空的新闻；其余由 default_score 覆盖",
         "每个 i 最多出现一次，范围 0..count-1",
         "分数含义：≥8 高价值（直接影响个股/板块且可交易），6.5-8 中价值，<6.5 低价值",
         "最好在 b/sec 中写出受益公司名或板块，便于候选股匹配",
+        "ch/up 可选：判断新闻冲击的产业链节点和真正的瓶颈（卡点）供应商；不填则按 data/supply_chain/chains.yaml 自动传导",
     ],
     "example": {"default_score": 3, "items": [
         {"i": 0, "s": 8.5, "sec": "半导体", "snt": "利好", "b": "某公司获大额订单，受益标的XX"},
@@ -123,6 +127,15 @@ def expand_lean_output(output: Any, sources: List[Dict]) -> Any:
         score = full.get("score")
         if "scoring_status" not in full and (type(score) not in (int, float) or not 0 <= score <= 10):
             raise ValueError(f"i={idx} 的分数必须是 0..10 的数字")
+        if "supply_chain" in full and not isinstance(full["supply_chain"], str):
+            raise ValueError(f"i={idx} 的 ch 必须是字符串 chain/node")
+        if "supply_chain_codes" in full:
+            up = full["supply_chain_codes"]
+            if isinstance(up, str):
+                up = [up]
+            if not isinstance(up, list) or not all(isinstance(c, str) and re.fullmatch(r"\d{6}", c) for c in up):
+                raise ValueError(f"i={idx} 的 up 必须是 6 位股票代码列表")
+            full["supply_chain_codes"] = up
         seen.add(idx)
         expanded.append(full)
     if default is not None:

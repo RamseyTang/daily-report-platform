@@ -1180,6 +1180,14 @@ def run_full_pipeline(
                     if _open and int(_scfg.get("negative_news_veto_days") or 0) > 0:
                         _xneg = recent_negative_codes(db, [(p.get("code"), p.get("name")) for p in _open], _asof, 1,
                                                       _scfg["negative_news_min_score"])
+                    if _open and _scfg.get("supply_chain"):
+                        try:
+                            from app.services.supply_chain import news_links as _scl
+                            _scn = {c for c, l in _scl(analyzed_news, min_score=float(_scfg["negative_news_min_score"]))["neg"].items()
+                                    if l["weight"] >= float(_scfg.get("supply_chain_min_weight") or 0.5)}
+                            _xneg = set(_xneg or ()) | (_scn & {p.get("code") for p in _open})
+                        except Exception as e:
+                            logger.warning(f"  [供应链] 利空传导失败（忽略）: {e}")
                     _exits = apply_exit_rules(tracker, snapshot, analyzed_news, _scfg, features=_feat,
                                               extra_negative_codes=_xneg)
                     for _x in _exits:
@@ -1423,6 +1431,19 @@ def run_full_pipeline(
                                                       int(_st["negative_news_veto_days"]), _st["negative_news_min_score"])
                 except Exception as e:
                     logger.warning(f"  [量化TopN] 利空否决计算失败（不否决）: {e}")
+                if _st.get("supply_chain"):
+                    try:
+                        from app.services.supply_chain import augment_candidates
+                        _details, _scneg, _scst = augment_candidates(
+                            _details, analyzed_news, snapshot, boost=bool(_st.get("supply_chain_boost")),
+                            min_weight=float(_st.get("supply_chain_min_weight") or 0.5),
+                            min_score=float(_st["negative_news_min_score"]))
+                        _neg |= _scneg
+                        _pf.update(_pfeat(db, [d.get("code") for d in _details if d.get("code") not in _pf],
+                                          _market_data_date or run.run_date, snapshot))
+                        logger.info(f"  [供应链] {_scst}")
+                    except Exception as e:
+                        logger.warning(f"  [供应链] 传导失败（忽略）: {e}")
                 rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map,
                                         price_features=_pf, negative_codes=_neg)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")

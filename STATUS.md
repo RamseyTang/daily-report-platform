@@ -9,3 +9,8 @@
 - 确认回测（backtest_multihorizon.py --final，短线 d+MA10+MACD+近高过滤，收盘口径）：样本内 240 笔 +1.12%/笔 PF1.56；样本外 205 笔 +0.44%/笔 PF1.27，胜率42%，未成交10%。仍未达 tracker 验收门槛（PF>=1.5），继续模拟盘验证，不开实盘。
 - 回滚：backend\.venv\Scripts\python.exe backend\scripts\takeover\rollback_config.py --tag p3（删除 #p3 配置键，恢复旧限价规则）；数据备份 D:\A\backups\20261030_pullback_strategy_pre\
 - 待办：改进入场（避免追高开）、降权高分直连新闻追涨、积累更多手动评分样本；Phase 4 监控
+
+## 2026-10-30 供应链卡点（Serenity）接入（p4）
+- 新增 `backend/data/supply_chain/chains.yaml`（10 条链、卡点评分 0-5、代码已对 DB 核验）、`app/services/supply_chain.py`（传导/候选扩充/利空传导）、`scripts/verify_supply_chain.py`。
+- 手工 AI 精简格式新增可选 `ch`/`up` 字段（向后兼容），持久化到 scoring_metadata。
+- 策略开关 `strategy.supply_chain`（默认 off）。回测 `backtest_multihorizon.py --supply-chain`：OOS 5 日 b/c/d 均劣于直连基线，故**未启用**，未写库、无需回滚。

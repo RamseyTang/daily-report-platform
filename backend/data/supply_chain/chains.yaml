@@ -1,0 +1,97 @@
+# 供应链卡点地图（Serenity 式）。版本化文件；只放结构性关系（工艺/材料/零部件依赖），不按涨幅挑选。
+# layer: 0 = 最下游（需求/整机），数字越大越上游。choke: 0-5 卡点分（供应商少/扩产难/验证周期长/难替代）。
+# stocks: "代码 名称"，由 scripts/verify_supply_chain.py 对照 stock_klines 名称核验，未知代码会被剔除。
+version: "2026-10-30.1"
+chains:
+  ai_compute:
+    name: AI算力/服务器
+    keywords: [算力, 智算, AI服务器, 数据中心, 英伟达, GPU, 大模型, 液冷, 超节点, 推理需求, ASIC]
+    nodes:
+      - {id: idc, name: 算力/IDC运营, layer: 0, choke: 1, reason: 需求端，竞争者多, keywords: [IDC, 算力租赁], stocks: ["300442 润泽科技", "300383 光环新网"]}
+      - {id: server, name: 服务器整机, layer: 1, choke: 1, reason: 组装环节，毛利低、可替代, keywords: [服务器], stocks: ["601138 工业富联", "000977 浪潮信息", "603019 中科曙光"]}
+      - {id: ai_chip, name: AI芯片, layer: 2, choke: 4, reason: 国产替代稀缺、设计与流片周期长, keywords: [AI芯片, 国产GPU], stocks: ["688256 寒武纪", "688041 海光信息"]}
+      - {id: pcb, name: 高多层/HDI PCB, layer: 2, choke: 3, reason: 高阶板认证周期长、产能扩张慢, keywords: [PCB, 高多层板, HDI], stocks: ["002463 沪电股份", "300476 胜宏科技"]}
+      - {id: power_cool, name: 服务器电源/液冷, layer: 2, choke: 2, reason: 功率密度提升，新进入者需客户认证, keywords: [液冷, 服务器电源], stocks: ["002837 英维克", "002851 麦格米特"]}
+      - {id: ccl, name: 高速覆铜板, layer: 3, choke: 3, reason: 高速材料体系需终端认证, keywords: [覆铜板, CCL], stocks: ["600183 生益科技"]}
+      - {id: glass_fabric, name: 低介电电子布/铜箔, layer: 4, choke: 4, reason: 低Dk电子布与HVLP铜箔供应商极少、扩产周期长, keywords: [电子布, 低介电, HVLP, 铜箔], stocks: ["603256 宏和科技", "002080 中材科技", "301217 铜冠铜箔"]}
+  semiconductor:
+    name: 半导体（设备/材料/存储/封测）
+    keywords: [半导体, 芯片, 晶圆, 存储, 国产替代, 出口管制, 光刻, 先进制程, 扩产]
+    nodes:
+      - {id: memory_design, name: 存储/芯片设计, layer: 0, choke: 2, reason: 需求端，价格周期驱动, keywords: [存储, DRAM, NAND, 存储芯片, 涨价], stocks: ["603986 兆易创新", "301308 江波龙", "688525 佰维存储"]}
+      - {id: foundry, name: 晶圆代工, layer: 1, choke: 3, reason: 资本密集、产能稀缺, keywords: [晶圆代工, 代工], stocks: ["688981 中芯国际", "688347 华虹宏力"]}
+      - {id: packaging, name: 封测/先进封装, layer: 1, choke: 2, reason: 先进封装产能紧，传统封测竞争充分, keywords: [封测, 先进封装, CoWoS, Chiplet], stocks: ["600584 长电科技", "002156 通富微电", "002185 华天科技"]}
+      - {id: equipment, name: 半导体设备, layer: 2, choke: 4, reason: 工艺验证周期长、国产替代窗口, keywords: [刻蚀, 薄膜沉积, 半导体设备, CMP], stocks: ["002371 北方华创", "688012 中微公司", "688072 拓荆科技", "688120 华海清科", "688037 芯源微"]}
+      - {id: parts, name: 设备零部件, layer: 3, choke: 4, reason: 精密零部件供应商少、需随设备认证, keywords: [零部件, 静电卡盘], stocks: ["688409 富创精密"]}
+      - {id: materials, name: 晶圆材料/光刻胶/抛光液/靶材, layer: 3, choke: 5, reason: 纯度要求高、验证2-3年、海外寡头, keywords: [光刻胶, 抛光液, 靶材, 硅片, 前驱体], stocks: ["688126 沪硅产业", "688019 安集科技", "002409 雅克科技", "300346 南大光电", "603650 彤程新材", "300666 江丰电子"]}
+      - {id: gases, name: 电子特气, layer: 4, choke: 4, reason: 高纯气体认证周期长, keywords: [电子特气, 特种气体], stocks: ["688268 华特气体", "688106 金宏气体"]}
+  optical:
+    name: 光模块/CPO
+    keywords: [光模块, CPO, 800G, 1.6T, 光通信, 硅光, 光互连]
+    nodes:
+      - {id: module, name: 光模块, layer: 1, choke: 2, reason: 头部集中但产能可扩, keywords: [光模块], stocks: ["300308 中际旭创", "300502 新易盛", "002281 光迅科技"]}
+      - {id: passive, name: 光器件/光引擎, layer: 2, choke: 3, reason: CPO光引擎与FAU需深度绑定客户, keywords: [光器件, 光引擎, FAU, MPO], stocks: ["300394 天孚通信", "300570 太辰光"]}
+      - {id: laser_chip, name: 光芯片/激光器, layer: 3, choke: 5, reason: EML/CW激光器供应商极少、良率爬坡难, keywords: [光芯片, EML, 激光器, DFB], stocks: ["688498 源杰科技", "688048 长光华芯", "688313 仕佳光子"]}
+      - {id: substrate, name: 磷化铟/锗衬底, layer: 4, choke: 5, reason: 衬底供应高度集中、受出口管制影响, keywords: [磷化铟, 衬底, 锗], stocks: ["002428 云南锗业"]}
+  power_grid:
+    name: 电力设备/特高压
+    keywords: [特高压, 电网投资, 国家电网, 南方电网, 配电网, 变压器, 柔直, 新型电力系统]
+    nodes:
+      - {id: uhv_primary, name: 特高压一次设备, layer: 1, choke: 3, reason: 资质壁垒、招标集中, keywords: [GIS, 换流阀, 特高压设备], stocks: ["601179 中国西电", "600312 平高电气", "000400 许继电气"]}
+      - {id: secondary, name: 二次设备/调度, layer: 1, choke: 3, reason: 系统集成壁垒, keywords: [继电保护, 调度], stocks: ["600406 国电南瑞", "601126 四方股份"]}
+      - {id: transformer, name: 变压器, layer: 2, choke: 3, reason: 海外缺口大、交期长, keywords: [变压器], stocks: ["600089 特变电工", "002028 思源电气", "688676 金盘科技"]}
+      - {id: power_semi, name: IGBT/功率器件, layer: 3, choke: 4, reason: 高压器件国产供应商少, keywords: [IGBT, 功率半导体], stocks: ["688187 时代电气", "603290 斯达半导"]}
+      - {id: insulation, name: 绝缘材料, layer: 3, choke: 3, reason: 材料认证周期长, keywords: [绝缘材料], stocks: ["601208 东材科技"]}
+  ev_battery:
+    name: 新能源车/锂电/固态
+    keywords: [新能源车, 动力电池, 锂电, 固态电池, 储能, 销量, 碳酸锂]
+    nodes:
+      - {id: oem, name: 整车, layer: 0, choke: 1, reason: 需求端, keywords: [整车, 新能源汽车销量], stocks: ["002594 比亚迪", "601127 赛力斯"]}
+      - {id: cell, name: 电池, layer: 1, choke: 2, reason: 头部集中但产能过剩, keywords: [电池, 电芯], stocks: ["300750 宁德时代", "300014 亿纬锂能", "002074 国轩高科"]}
+      - {id: materials, name: 四大材料, layer: 2, choke: 2, reason: 产能过剩，个别高端品类紧, keywords: [隔膜, 电解液, 负极, 正极, 六氟磷酸锂], stocks: ["002812 恩捷股份", "002709 天赐材料", "603659 璞泰来", "300073 当升科技", "688005 容百科技"]}
+      - {id: solid_state, name: 固态电解质/新体系材料, layer: 3, choke: 4, reason: 硫化物电解质工艺难、量产供应商少, keywords: [固态电解质, 硫化锂, 硫化物], stocks: ["688778 厦钨新能"]}
+      - {id: equipment, name: 锂电设备, layer: 3, choke: 3, reason: 固态新工艺设备需重新验证, keywords: [锂电设备, 干法电极], stocks: ["300450 先导智能"]}
+      - {id: lithium, name: 锂资源, layer: 4, choke: 2, reason: 资源周期品, keywords: [锂矿, 碳酸锂, 锂价], stocks: ["002460 赣锋锂业", "002466 天齐锂业"]}
+  robotics:
+    name: 机器人
+    keywords: [人形机器人, 机器人, 具身智能, Optimus, 灵巧手]
+    nodes:
+      - {id: actuator, name: 执行器总成, layer: 1, choke: 2, reason: 汽车零部件厂可切入, keywords: [执行器, 关节模组], stocks: ["002050 三花智控", "601689 拓普集团"]}
+      - {id: screw, name: 行星滚柱丝杠, layer: 2, choke: 5, reason: 精密磨削设备与工艺稀缺、产能难扩, keywords: [丝杠, 滚柱丝杠], stocks: ["300580 贝斯特", "603667 五洲新春", "603009 北特科技"]}
+      - {id: reducer, name: 谐波/精密减速器, layer: 2, choke: 4, reason: 寿命与精度验证周期长, keywords: [减速器, 谐波], stocks: ["688017 绿的谐波", "002472 双环传动", "002896 中大力德"]}
+      - {id: motor, name: 空心杯/无框电机, layer: 2, choke: 3, reason: 微电机工艺壁垒, keywords: [空心杯, 无框电机, 微电机], stocks: ["603728 鸣志电器", "003021 兆威机电"]}
+      - {id: sensor, name: 六维力/触觉传感器, layer: 3, choke: 4, reason: 标定与一致性难、供应商少, keywords: [六维力, 力传感器, 触觉传感器], stocks: ["603662 柯力传感", "300354 东华测试"]}
+      - {id: bearing, name: 精密轴承, layer: 3, choke: 3, reason: 材料与精度要求高, keywords: [轴承], stocks: ["300718 长盛轴承"]}
+  defense_materials:
+    name: 军工材料
+    keywords: [军工, 国防, 航空发动机, 大飞机, 军费, 装备]
+    nodes:
+      - {id: oem, name: 主机厂, layer: 0, choke: 2, reason: 订单驱动, keywords: [主机厂, 战机], stocks: ["600760 中航沈飞", "600893 航发动力"]}
+      - {id: electronics, name: 军工电子, layer: 1, choke: 3, reason: 定型后难替换, keywords: [军工电子, 元器件], stocks: ["000733 振华科技", "002049 紫光国微"]}
+      - {id: carbon_fiber, name: 碳纤维, layer: 2, choke: 4, reason: 高强高模型号供应商极少, keywords: [碳纤维], stocks: ["300699 光威复材", "300777 中简科技"]}
+      - {id: superalloy, name: 高温合金, layer: 2, choke: 5, reason: 发动机材料认证周期5年以上, keywords: [高温合金], stocks: ["600399 抚顺特钢", "300034 钢研高纳", "300855 图南股份"]}
+      - {id: titanium, name: 钛合金/超导材料, layer: 2, choke: 4, reason: 航空级钛材资质稀缺, keywords: [钛合金, 钛材], stocks: ["688122 西部超导", "600456 宝钛股份"]}
+  pharma:
+    name: 创新药/CXO
+    keywords: [创新药, BD, license-out, 授权, 临床, FDA, 医保谈判, CXO, 生物安全法]
+    nodes:
+      - {id: innovative, name: 创新药企, layer: 0, choke: 2, reason: 需求端/管线驱动, keywords: [创新药], stocks: ["600276 恒瑞医药", "688235 百济神州"]}
+      - {id: cxo, name: CXO, layer: 1, choke: 3, reason: 产能与合规体系难复制, keywords: [CXO, CDMO, CRO], stocks: ["603259 药明康德", "300759 康龙化成", "002821 凯莱英", "300347 泰格医药"]}
+      - {id: bioprocess, name: 生物制药上游耗材/试剂, layer: 2, choke: 4, reason: 进入工艺注册后更换成本极高, keywords: [色谱填料, 培养基, 上游耗材, PEG], stocks: ["688690 纳微科技", "301080 百普赛斯", "688356 键凯科技"]}
+      - {id: equipment, name: 制药装备, layer: 2, choke: 2, reason: 竞争者较多, keywords: [制药装备], stocks: ["300171 东富龙", "300358 楚天科技"]}
+  metals_rare_earth:
+    name: 有色/稀土
+    keywords: [稀土, 出口管制, 战略金属, 小金属, 有色, 铜价, 铝价, 收储]
+    nodes:
+      - {id: magnet, name: 稀土永磁, layer: 1, choke: 3, reason: 高性能钕铁硼认证周期长, keywords: [永磁, 钕铁硼, 磁材], stocks: ["300748 金力永磁", "600366 宁波韵升", "000970 中科三环"]}
+      - {id: re_smelting, name: 稀土开采冶炼, layer: 2, choke: 5, reason: 配额制+全球冶炼高度集中, keywords: [稀土配额, 稀土价格, 氧化镨钕], stocks: ["600111 北方稀土", "000831 中国稀土", "600392 盛和资源"]}
+      - {id: minor_metals, name: 钨/锑/锗等小金属, layer: 2, choke: 4, reason: 资源集中、出口管制, keywords: [钨, 锑, 镓, 锗], stocks: ["600549 厦门钨业", "000657 中钨高新", "002155 湖南黄金", "002428 云南锗业"]}
+      - {id: base_metals, name: 铜铝钴, layer: 2, choke: 2, reason: 周期品，供给弹性有限, keywords: [铜, 铝, 钴], stocks: ["601899 紫金矿业", "000807 云铝股份", "603993 洛阳钼业"]}
+  consumer_electronics:
+    name: 消费电子
+    keywords: [消费电子, 苹果, 华为, 手机, AI手机, AI眼镜, AI PC, 折叠屏, MR]
+    nodes:
+      - {id: assembly, name: 组装/代工, layer: 1, choke: 1, reason: 可替代、低毛利, keywords: [组装, 代工], stocks: ["002475 立讯精密", "002241 歌尔股份", "300433 蓝思科技"]}
+      - {id: modules, name: FPC/结构件/模组, layer: 2, choke: 2, reason: 竞争充分, keywords: [FPC, 结构件], stocks: ["002600 领益智造", "002938 鹏鼎控股", "002384 东山精密"]}
+      - {id: soc_sensor, name: SoC/CIS, layer: 2, choke: 3, reason: 设计壁垒、国产替代, keywords: [SoC, CIS, 图像传感器], stocks: ["603893 瑞芯微", "300458 全志科技", "603501 豪威集团"]}
+      - {id: passive_comp, name: 被动元件/陶瓷材料, layer: 3, choke: 4, reason: 高端MLCC与陶瓷粉体供应集中, keywords: [MLCC, 电感, 陶瓷], stocks: ["300408 三环集团", "002138 顺络电子", "000636 风华高科"]}

@@ -46,6 +46,9 @@ STRATEGY_DEFAULTS = {
     "negative_news_veto_days": 0,    # 近 N 个交易日个股利空一票否决；0 = 只看本次 run
     "exit_on_ma20_break": False,     # 收盘跌破 MA20 或 MA20 拐头 -> 离场
     "trail_enabled": True,           # 移动止盈开关
+    "supply_chain": False,           # 供应链传导（Serenity 卡点）：额外候选 + 卡点加权 + 传导利空否决
+    "supply_chain_boost": True,      # 卡点节点排序加权（仅 supply_chain 开启时生效）
+    "supply_chain_min_weight": 0.5,  # 传导权重下限
 }
 STRATEGY_KEYS = {k: f"strategy.{k}" for k in STRATEGY_DEFAULTS}
 

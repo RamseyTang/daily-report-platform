@@ -204,7 +204,7 @@ def rolling_any_max(arr, lb):
 
 def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, horizon, stop, news_th, news_lb,
                    start, end, macd=False, near_high=False, close_stop=False, cancel_ma20_down=False,
-                   trend_exit_close=False):
+                   trend_exit_close=False, allowed=None, mask_only=False):
     ix, o, h, l, c, _ = S
     n = len(ix)
     use_news = variant in ("a", "c", "d")
@@ -227,6 +227,10 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
                 mask &= ind["macd_hist"] >= 0
             if near_high:           # 收盘距 20 日最高 <3% 视为追高
                 mask &= c < ind["hh20"] * 0.97
+    if allowed is not None:
+        mask &= allowed
+    if mask_only:
+        return mask
     gap = window if entry == "pullback" else news_lb
     if not use_news:
         gap = 10
@@ -332,9 +336,132 @@ def metrics(trades, signals, unfilled):
     return m
 
 
+
+# ───────────── 供应链传导对照（--supply-chain） ─────────────
+def build_sc_events(con, start="2026-03-01"):
+    """对去重后的高分利好/利空新闻做供应链传导，返回 [(code, date, score, side, weight, relation, choke)]（不含 direct）。"""
+    import sys as _s
+    _s.path[:0] = [HERE]
+    from app.services.supply_chain import load_map, propagate
+    m = load_map()
+    rows = con.execute(
+        "select title, coalesce(brief,''), coalesce(pub_time, created_at), score, sentiment, scoring_metadata_json "
+        "from analyzed_news where score>=6.5 and sentiment in ('利好','利空') and coalesce(pub_time,created_at)>=?",
+        [start]).fetchall()
+    seen, out = set(), []
+    for title, brief, ts, score, sent, meta in rows:
+        d = str(ts)[:10]
+        if (title, d) in seen:
+            continue
+        seen.add((title, d))
+        try:
+            md = json.loads(meta or "{}")
+        except Exception:
+            md = {}
+        links = propagate(f"{title} {brief}", m, chain_tag=str(md.get("supply_chain") or ""),
+                          up_codes=md.get("supply_chain_codes") or ())
+        for c, l in links.items():
+            if l["relation"] == "direct":
+                continue
+            out.append((c, d, float(score), "pos" if sent == "利好" else "neg", l["weight"], l["relation"], l["choke"]))
+    return out, m
+
+
+def _day_arr(ix, ev, n, fn=max):
+    arr = np.zeros(n)
+    for d, v in ev:
+        k = int(np.searchsorted(ix, d))
+        if k < n:
+            arr[k] = fn(arr[k], v)
+    return arr
+
+
+def run_supply_chain(con, arrays, cal, cal_pos, bench, nm, min_w=0.5, lb=3, top_n=5):
+    ev, m = build_sc_events(con)
+    by = collections.defaultdict(lambda: {"pos": [], "neg": [], "rank": [], "rank_boost": []})
+    for c, d, s, side, w, rel, ch in ev:
+        if w < min_w or c not in arrays:
+            continue
+        by[c][side].append((d, s))
+        if side == "pos":
+            by[c]["rank"].append((d, s * w))
+            by[c]["rank_boost"].append((d, s * w + (0.3 * ch if rel in ("upstream_chokepoint", "peer", "manual") else 0)))
+    map_codes = {c for ch in m["chains"].values() for n in ch["nodes"] for c, _ in n["stocks"]}
+    print("sc links", len(ev), "stocks w/ pos", sum(1 for v in by.values() if v["pos"]), "map stocks", len(map_codes), flush=True)
+    # 回看偏差敏感性：剔除地图中 2026-04-01→10-29 涨幅最高的 20%
+    rets = {}
+    for c in map_codes:
+        if c in arrays:
+            S = arrays[c][0]
+            i0, i1 = int(np.searchsorted(S[0], "2026-04-01")), len(S[0]) - 1
+            if i0 < i1:
+                rets[c] = S[4][i1] / S[4][i0] - 1
+    top = set(sorted(rets, key=rets.get, reverse=True)[: max(1, len(rets) // 5)])
+    print("excluded top rallies:", sorted((c, nm.get(c, ""), round(rets[c] * 100)) for c in top), flush=True)
+    periods = {"IS": ("2026-04-01", "2026-06-30"), "OOS": ("2026-07-01", "2026-10-29")}
+    kw = dict(variant="d", entry="pullback", pb_kind="ma10", window=5, stop=0.06, news_th=6.5, news_lb=lb,
+              macd=True, near_high=True, close_stop=True, cancel_ma20_down=True, trend_exit_close=True)
+    results = []
+
+    def inds(code, mode, exclude):
+        S, ind = arrays[code]
+        n = len(S[0])
+        sc = by.get(code)
+        ind2 = dict(ind)
+        rank = rolling_any_max(ind["pos"], lb)
+        if mode in ("b", "c", "d") and sc and not (exclude and code in top):
+            psc = _day_arr(S[0], sc["pos"], n)
+            ind2["pos"] = np.maximum(ind["pos"], psc)
+            r = _day_arr(S[0], sc["rank_boost" if mode in ("c", "d") else "rank"], n)
+            rank = np.maximum(rank, rolling_any_max(r, lb))
+            if mode == "d":
+                ind2["neg"] = np.maximum(ind["neg"], _day_arr(S[0], sc["neg"], n))
+        elif mode == "d" and sc:
+            ind2["neg"] = np.maximum(ind["neg"], _day_arr(S[0], sc["neg"], n))
+        return S, ind2, rank
+
+    for H in (5, 20):
+        for exclude in (False, True):
+            for mode in ("a", "b", "c", "d"):
+                if exclude and mode == "a":
+                    continue
+                for capped in (True, False):
+                    for pname, (s, e) in periods.items():
+                        prepared, cand = {}, collections.defaultdict(list)
+                        for code in arrays:
+                            S, ind2, rank = inds(code, mode, exclude)
+                            if not ind2["pos"].any():
+                                continue
+                            mk = simulate_stock(S, ind2, cal_pos, bench, horizon=H, start=s, end=e, mask_only=True, **kw)
+                            prepared[code] = (S, ind2, mk)
+                            if capped:
+                                for i in np.nonzero(mk)[0]:
+                                    cand[S[0][i]].append((rank[i], code, int(i)))
+                        allow = collections.defaultdict(set)
+                        if capped:
+                            for d, lst in cand.items():
+                                for _, code, i in sorted(lst, reverse=True)[:top_n]:
+                                    allow[code].add(i)
+                        T, sig, unf = [], 0, 0
+                        for code, (S, ind2, mk) in prepared.items():
+                            al = None
+                            if capped:
+                                al = np.zeros(len(S[0]), dtype=bool)
+                                al[list(allow.get(code, ()))] = True
+                            t, a, u = simulate_stock(S, ind2, cal_pos, bench, horizon=H, start=s, end=e, allowed=al, **kw)
+                            T += t; sig += a; unf += u
+                        mt = metrics(T, sig, unf)
+                        mt.update(horizon=H, mode=mode, exclude_top_rally=exclude, top5_cap=capped, period=pname)
+                        results.append(mt)
+                        print(json.dumps({k: v for k, v in mt.items() if not k.startswith("fwd")}, ensure_ascii=False, default=float), flush=True)
+    json.dump(dict(results=results, excluded=sorted(top), map_version=m["version"]),
+              open(os.path.join(OUT, "multihorizon_supply_chain.json"), "w", encoding="utf-8"),
+              ensure_ascii=False, indent=1, default=float)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2025-01-01")
+    ap.add_argument("--supply-chain", action="store_true", help="供应链传导对照：a 直连 / b +传导候选 / c +卡点加权 / d +传导利空否决离场")
     ap.add_argument("--final", action="store_true", help="只跑模拟盘最终规则（短线 d + MA10 回踩）及 MACD/近高过滤对照")
     args = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
@@ -359,6 +486,8 @@ def main():
             arrays[code] = (S, prepare(code, nm.get(code, ""), S, news_pos, news_neg))
     print("stocks", len(arrays), "cal", cal[0], cal[-1], len(cal), flush=True)
 
+    if args.supply_chain:
+        return run_supply_chain(con, arrays, cal, cal_pos, bench, nm)
     if args.final:
         periods = {"IS": ("2026-04-01", "2026-06-30"), "OOS": ("2026-07-01", "2026-10-29")}
         out = []

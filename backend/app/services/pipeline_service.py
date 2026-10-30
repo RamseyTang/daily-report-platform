@@ -928,9 +928,20 @@ def run_full_pipeline(
             analyzer._disk_cache_path = ai_cache_path
             # market_data / macro_data 在评分阶段未真正使用，传空 dict 即可；
             # 待 Phase B 拿到真实行情后再生成 summary/risks/operations。
-            analyzed_news = analyzer.analyze_batch(
-                raw_news, {}, {}, cache_path=ai_cache_path
+            # 规则预筛：去重/噪声/优先级，只把前 N 条送 LLM，其余低分入库（不丢数据）
+            from app.services.config_service import get_config as _get_cfg
+            from app.services.news_prefilter import prefilter, dropped_as_scored
+            try:
+                _prefilter_max = int(_get_cfg(db, "news.prefilter_max_items") or 300)
+            except (TypeError, ValueError):
+                _prefilter_max = 300
+            _llm_news, _dropped_news = prefilter(raw_news, max_items=_prefilter_max)
+            logger.info(
+                f"[A2/8] 预筛: 原始 {len(raw_news)} 条 -> 送 LLM {len(_llm_news)} 条, 规则低分 {len(_dropped_news)} 条"
             )
+            analyzed_news = analyzer.analyze_batch(
+                _llm_news, {}, {}, cache_path=ai_cache_path
+            ) + dropped_as_scored(_dropped_news)
             stage_cache.set("analyzed_news", analyzed_news)
 
         # 如果这是 Phase B 失败后的 resume，旧新闻过期会触发重抓/重评，但用户意图
@@ -1311,15 +1322,33 @@ def run_full_pipeline(
                     )
 
             _pipeline_state.update(current_step="生成买入推荐", progress=75)
-            rec_result = recommender.recommend_buys(
-                analyzed_news=analyzed_news,
-                snapshot=snapshot,
-                positions_summary=tracker.get_summary(),
-                market_data=market_data,
-                retrospect_context=retrospect_ctx,
-                factor_map=factor_map,
-                candidate_codes=candidate_codes,
-            )
+            from app.services.config_service import get_config as _get_cfg
+            if str(_get_cfg(db, "admission.mode") or "").strip().lower() == "quant_topn":
+                # 量化 TopN 准入：不调用 LLM 选股，旧的人工研究准入门禁被配置旁路（代码保留）
+                from app.services.quant_topn import quant_topn
+                _cand_snapshot = {c: snapshot[c] for c in candidate_codes if c in snapshot} or snapshot
+                _details = recommender.select_candidate_details(
+                    _cand_snapshot, analyzed_news, factor_map=factor_map,
+                )
+                _existing = [p.get("code") for p in tracker.get_open_positions()] + [
+                    w.get("code") for w in tracker.get_watchlist()
+                ]
+                try:
+                    _top_n = int(_get_cfg(db, "admission.top_n") or 5)
+                except (TypeError, ValueError):
+                    _top_n = 5
+                rec_result = quant_topn(_details, existing_codes=_existing, config={"top_n": _top_n})
+                logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
+            else:
+                rec_result = recommender.recommend_buys(
+                    analyzed_news=analyzed_news,
+                    snapshot=snapshot,
+                    positions_summary=tracker.get_summary(),
+                    market_data=market_data,
+                    retrospect_context=retrospect_ctx,
+                    factor_map=factor_map,
+                    candidate_codes=candidate_codes,
+                )
 
             # ── 价格回填：AI schema 已不再输出 entry_price/exit_price，
             # 但下游消费方（钉钉模板/前端旧模板/Recommendation 落库）仍按

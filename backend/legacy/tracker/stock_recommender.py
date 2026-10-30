@@ -325,6 +325,8 @@ class StockRecommender:
     def client(self):
         if self._client is None:
             from openai import OpenAI
+            from app.services.llm_guard import require_paid_llm
+            require_paid_llm("recommender.client")
             self._client = OpenAI(
                 api_key=self.bearer_token,
                 base_url=self.base_url,
@@ -1146,6 +1148,8 @@ class StockRecommender:
         OpenAI 风格的 prefix cache 直接靠 messages 顺序生效。
         B2：所有 token / retry / cache 参数已在 __init__ 锁进 self.xxx。
         """
+        from app.services.llm_guard import require_paid_llm
+        require_paid_llm(stage or "recommender")
         import openai
         tokens   = max(max_tokens, self.max_tokens)
         # 动态超时：token越多服务器处理越久

@@ -236,6 +236,8 @@ class ClaudeAnalyzer:
                 from openai import OpenAI
             except ImportError:
                 raise RuntimeError("请安装 openai: pip install openai")
+            from app.services.llm_guard import require_paid_llm
+            require_paid_llm("analyzer.client")
             self._client = OpenAI(
                 api_key=self.bearer_token,
                 base_url=self.base_url,
@@ -1083,6 +1085,8 @@ class ClaudeAnalyzer:
         - raise_on_length: finish_reason=length 时直接抛给上层处理；
                            评分链路用它拆批重评，避免解析半截 JSON 后整批降级。
         """
+        from app.services.llm_guard import require_paid_llm
+        require_paid_llm(stage or "analyzer")
         import openai
         import httpx
 

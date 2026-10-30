@@ -68,7 +68,7 @@ def test_expand_lean_output_default_score_and_validation():
     from app.services.manual_ai_lean import expand_lean_output, build_lean_scoring_input
     sources = [{"title": f"新闻{i}", "content": "x" * 500} for i in range(5)]
     inp = build_lean_scoring_input(1, sources)
-    assert inp["count"] == 5 and set(inp["news"][0]) == {"i", "t", "c", "s", "p"} and len(inp["news"][0]["c"]) == 200
+    assert inp["count"] == 5 and set(inp["news"][0]) == {"i", "t", "c", "s", "p", "k"} and len(inp["news"][0]["c"]) == 200
     out = expand_lean_output({"default_score": 3, "items": [{"i": 2, "s": 8.5, "sec": "半导体", "b": "订单"}]}, sources)
     items = out["items"]
     assert [r["index"] for r in items] == [0, 1, 2, 3, 4]

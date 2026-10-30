@@ -946,7 +946,10 @@ def run_full_pipeline(
                 _prefilter_max = int(_get_cfg(db, "news.prefilter_max_items") or 300)
             except (TypeError, ValueError):
                 _prefilter_max = 300
-            _llm_news, _dropped_news = prefilter(raw_news, max_items=_prefilter_max)
+            from app.services.news_prefilter import load_company_names, prefilter_limits
+            load_company_names(db)
+            _llm_news, _dropped_news = prefilter(raw_news, max_items=_prefilter_max,
+                                                 hard_cap=prefilter_limits(db)[1])
             logger.info(
                 f"[A2/8] 预筛: 原始 {len(raw_news)} 条 -> 送 LLM {len(_llm_news)} 条, 规则低分 {len(_dropped_news)} 条"
             )

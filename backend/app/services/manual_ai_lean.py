@@ -1,8 +1,9 @@
 """精简的手动 AI 打分通道（manual_ai.lean_scoring = "on"，默认开）。
 
-- 只把预筛后的新闻（≤ news.prefilter_max_items，默认 300）放入 pipeline_scoring 任务；
+- 只把预筛后的新闻放入 pipeline_scoring 任务（基础上限 news.prefilter_max_items=300；重大事件超出时
+  自动放宽到 news.prefilter_hard_cap=500，见 news_prefilter）；
   被预筛掉的新闻以 2 分规则低分写入阶段缓存 prefilter_dropped，应用结果时一并入库。
-- 输入只含紧凑字段：i(序号) t(标题) c(正文前 200 字) s(来源) p(时间)。
+- 输入只含紧凑字段：i(序号) t(标题) c(正文前 200 字) s(来源) p(时间) k(预筛命中的事件类别)。
 - 输出可用紧凑格式，只列出值得关注的新闻，其余用 default_score 统一兜底：
     {"default_score": 3, "items": [{"i": 0, "s": 8.5, "sec": "半导体", "snt": "利好", "b": "一句话"}]}
   也兼容旧格式（完整 items，含 index/score/...）。
@@ -54,6 +55,7 @@ def build_lean_scoring_input(run_id: int, news: List[Dict], *, scoring_config: O
             "c": str(item.get("content") or item.get("brief") or "")[:CONTENT_CHARS],
             "s": str(item.get("source") or "")[:20],
             "p": str(item.get("pub_time") or "")[:16],
+            "k": ",".join((item.get("_prefilter") or {}).get("hits") or [])[:40],
         })
     return {
         "run_id": run_id,
@@ -71,17 +73,18 @@ def prepare_manual_scoring(db, run_id: int, raw_news: List[Dict], stage_cache) -
     """返回 (送人工打分的新闻, 精简输入)。lean 关闭时返回 (raw_news, None) 走旧逻辑。"""
     if not lean_enabled(db):
         return raw_news, None
-    from app.services.config_service import get_config
-    from app.services.news_prefilter import prefilter, dropped_as_scored
-    try:
-        max_items = int(get_config(db, "news.prefilter_max_items") or 300)
-    except (TypeError, ValueError):
-        max_items = 300
-    kept, dropped = prefilter(raw_news, max_items=max_items)
+    from app.services.news_prefilter import (prefilter_with_stats, dropped_as_scored, load_company_names,
+                                             prefilter_limits)
+    load_company_names(db)
+    max_items, hard_cap = prefilter_limits(db)
+    kept, dropped, pstats = prefilter_with_stats(raw_news, max_items=max_items, hard_cap=hard_cap)
     reasons: Dict[str, int] = {}
     for _, why in dropped:
         reasons[why] = reasons.get(why, 0) + 1
-    stats = {"raw": len(raw_news), "kept": len(kept), "dropped": len(dropped), "reasons": reasons}
+    stats = {"raw": len(raw_news), "kept": len(kept), "dropped": len(dropped), "reasons": reasons, **pstats}
+    if pstats.get("raised"):
+        import logging
+        logging.getLogger(__name__).warning(f"[prefilter] {pstats.get('reason')}")
     stage_cache.set("raw_news_before_prefilter_count", len(raw_news))
     stage_cache.set("raw_news", kept)
     stage_cache.set("prefilter_dropped", dropped_as_scored(dropped))

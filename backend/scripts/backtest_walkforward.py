@@ -322,6 +322,12 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     cache = os.path.join(OUT, "signals_cache.json")
     signals = build_signals(cache) if a.rebuild or not os.path.exists(cache) else json.load(open(cache, encoding="utf-8"))
+    sys.path[:0] = [HERE, os.path.join(HERE, "legacy")]
+    from app.services.short_strategy import industry_map
+    imap = industry_map()
+    for s in signals:
+        for r in s["ranked"]:
+            r["sector"] = imap.get(r["code"]) or r.get("sector") or ""
     codes = sorted({r["code"] for s in signals for r in s["ranked"]})
     start = min(s["snapshot_date"] for s in signals)
     mkt = load_market(codes, start)
@@ -355,6 +361,10 @@ def main():
     run_v("无行业上限", sector_cap=0)
     run_v("回踩区间入场", entry="pullback")
     run_v("无利空离场", neg_exit=False)
+    run_v("信号质量（不限容量，每日Top5都入场，1%仓）", max_pos=10**6, pos_pct=1.0)
+    run_v("信号质量 Top1", top_n=1, max_pos=10**6, pos_pct=1.0)
+    run_v("信号质量 Top5 持有5", max_pos=10**6, pos_pct=1.0, max_hold=5)
+    run_v("信号质量 Top5 无止损", max_pos=10**6, pos_pct=1.0, stop=99.0)
     write_csv(os.path.join(OUT, "variants.csv"), [{k_: (round(v, 4) if isinstance(v, float) else v) for k_, v in s.items()} for s in variants])
     gate = {
         "交易数≥100": base.get("trades", 0) >= 100,

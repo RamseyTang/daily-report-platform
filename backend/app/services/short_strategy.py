@@ -62,9 +62,31 @@ def load_strategy(db=None) -> Dict:
     return cfg
 
 
+_INDUSTRY_MAP: Optional[Dict[str, str]] = None
+
+
+def industry_map() -> Dict[str, str]:
+    """离线全市场行业表（legacy/data/industries_YYYYMMDD.json 最新一份；不联网）。"""
+    global _INDUSTRY_MAP
+    if _INDUSTRY_MAP is None:
+        import glob, json, os
+        base = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "legacy", "data")
+        files = sorted(glob.glob(os.path.join(base, "industries_*.json")))
+        data: Dict[str, str] = {}
+        if files:
+            try:
+                data = {str(k): str(v) for k, v in json.load(open(files[-1], encoding="utf-8")).items() if v}
+            except Exception:
+                data = {}
+        _INDUSTRY_MAP = data
+    return _INDUSTRY_MAP
+
+
 def sector_of(item: Dict) -> str:
+    """行业上限按统一口径：全市场行业表优先，其次候选自带 sector / 行情 industry。"""
     info = item.get("info") or {}
-    return str(item.get("sector") or info.get("industry") or "").strip()
+    code = str(item.get("code") or "")
+    return str(industry_map().get(code) or item.get("sector") or info.get("industry") or "").strip()
 
 
 def apply_sector_cap(items: Iterable[Dict], top_n: int, cap: int, key=sector_of) -> tuple[List[Dict], List[Dict]]:

@@ -13,12 +13,18 @@ def test_sector_cap_fills_from_next_rank():
     assert [s["code"] for s in skipped] == ["c", "f"]
 
 
+def test_sector_of_prefers_market_industry_map():
+    from app.services.short_strategy import sector_of
+    assert sector_of({"code": "600958", "sector": "券商"}) in ("证券", "券商")
+    assert sector_of({"code": "XXXXXX", "sector": "测试"}) == "测试"
+
+
 def test_quant_topn_applies_sector_cap():
-    det = [{"code": f"60000{i}", "score": 30 - i, "sector": "证券" if i < 3 else "其他%d" % i,
+    det = [{"code": f"T0000{i}", "score": 30 - i, "sector": "证券" if i < 3 else "其他%d" % i,
             "event_bucket": "company_event", "info": {"name": "N%d" % i, "price": 10, "change_pct": 1}} for i in range(7)]
     r = quant_topn(det, config={"top_n": 5, "sector_cap": 2})
     codes = [p["code"] for p in r["buy_recommendations"]]
-    assert codes == ["600000", "600001", "600003", "600004", "600005"]
+    assert codes == ["T00000", "T00001", "T00003", "T00004", "T00005"]
     assert r["admission_stats"]["excluded"]["sector_cap"] == 1
     assert r["buy_recommendations"][0]["position_pct"] == 10
 

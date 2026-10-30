@@ -498,6 +498,10 @@ class DingTalkNotifier:
             return self._send_to_all_targets(title, content)
 
     def _send_to_all_targets(self, title: str, content: str) -> int:
+        from app.services.trading_mode import notifications_enabled
+        if not notifications_enabled():
+            logger.info(f"  [钉钉] 通知已全局关闭（DRP_NOTIFICATIONS_ENABLED!=1），跳过: {title[:30]}")
+            return 0
         delivered = 0
         for idx, target in enumerate(self.targets, 1):
             if self._do_send(

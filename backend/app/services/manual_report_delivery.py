@@ -281,6 +281,9 @@ def prepare_notification(db, task_id, *, request_id, reason):
 
 def _send_one(target, title, content):
     """Exactly one HTTP call. Transport/HTTP ambiguity is never reported failed."""
+    from app.services.trading_mode import notifications_enabled
+    if not notifications_enabled():
+        return "failed", "notifications_disabled"
     webhook, secret = target["webhook"], target.get("secret") or ""
     if secret:
         timestamp = str(round(time.time() * 1000))

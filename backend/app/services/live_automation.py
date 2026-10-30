@@ -27,6 +27,9 @@ def automation_block_reason(db, account_id):
         return "实盘账户不存在"
     if account.auto_execution_paused is not False:
         return "实盘自动执行已暂停；人工下单和 tracker 监控/止损不受影响"
+    from app.services.trading_mode import is_paper
+    if is_paper(db):
+        return "trading.mode=paper：模拟盘模式，实盘自动执行被阻断"
     return ""
 
 

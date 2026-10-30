@@ -20,6 +20,10 @@ os.environ["RESEARCH_OBSERVER_ENABLED"] = "0"
 # takeover 安全开关：测试内保持旧行为（通知/实盘路径可测），真实网络由下方 fixture 阻断
 os.environ["DRP_NOTIFICATIONS_ENABLED"] = "1"
 os.environ["DRP_DEFAULT_TRADING_MODE"] = "live"
+# 旧测试保持原语义：数据缺口阻断、允许（被 mock 的）LLM 路径；真实 OpenAI 请求由下方 fixture 阻断
+os.environ["DRP_DATA_GAPS_MODE"] = "block"
+os.environ["DRP_ENV_SECRETS"] = "off"
+os.environ["DRP_PAID_LLM_ENABLED"] = "1"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"daily_report_test_{os.getpid()}.db")
@@ -141,3 +145,12 @@ def _block_real_http_post(monkeypatch):
         raise RuntimeError("real HTTP POST is blocked in tests")
 
     monkeypatch.setattr(requests, "post", _blocked)
+    try:
+        from openai.resources.chat.completions import Completions
+
+        def _blocked_llm(*args, **kwargs):
+            raise RuntimeError("real LLM call is blocked in tests")
+
+        monkeypatch.setattr(Completions, "create", _blocked_llm)
+    except Exception:
+        pass

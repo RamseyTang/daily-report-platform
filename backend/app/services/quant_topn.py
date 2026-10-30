@@ -184,6 +184,8 @@ def build_pullback_rec(item: Dict, cfg: Dict, pf: Dict) -> Dict:
         "holding_type": "短线≤5个交易日",
         "target_price": plan["target_price"],
         "stop_loss": plan["stop_loss"],
+        "hard_stop_loss": plan["hard_stop_loss"],
+        "intraday_hard_stop_pct": plan.get("intraday_hard_stop_pct", 0),
         "buy_price": plan["buy_price"],
         "valid_until": plan["valid_until"],
         "entry_valid_days": plan["entry_valid_days"],

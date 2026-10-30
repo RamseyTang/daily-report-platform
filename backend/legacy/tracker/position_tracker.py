@@ -536,6 +536,11 @@ class PositionTracker:
             "strategy_version": strategy_version or "",
             **plan,
         }
+        ih = _nf(raw_plan.get("intraday_hard_stop_pct"))
+        if ih > 0 and entry_price > 0:
+            # 盘中保险止损按实际成交价计算（回撤单可能低于挂单价成交）
+            pos["intraday_hard_stop_pct"] = ih
+            pos["hard_stop_loss"] = round(entry_price * (1 - ih / 100), 2)
         self._data["open"].append(pos)
         self._ensure_stop_loss_pending_sell(pos)
         self._save()
@@ -740,7 +745,9 @@ class PositionTracker:
             code=pos.get("code", ""),
             name=pos.get("name", ""),
             exit_price=stop_loss,
-            exit_reason=f"自动止损：买入价 {entry_price:.2f}，止损价 {stop_loss:.2f}",
+            exit_reason=(f"盘中-{_nf(pos.get('intraday_hard_stop_pct')):g}%保险止损：买入价 {entry_price:.2f}，止损价 {stop_loss:.2f}"
+                         if _nf(pos.get("intraday_hard_stop_pct")) > 0
+                         else f"自动止损：买入价 {entry_price:.2f}，止损价 {stop_loss:.2f}"),
             urgency="high",
             is_reduce=False,
             trigger_condition=f"现价低于或跌破 {stop_loss:.2f} 元",
@@ -1058,7 +1065,7 @@ class PositionTracker:
             "horizon", "planned_min_trading_days", "planned_max_trading_days",
             "review_interval_trading_days", "hard_stop_loss", "soft_stop_loss",
             "thesis_invalidation", "max_total_position_pct",
-            "buy_price", "valid_until", "exit_plan", "entry_mode",
+            "buy_price", "valid_until", "exit_plan", "entry_mode", "intraday_hard_stop_pct",
         }
         for item in self._data.get("watchlist", []):
             if item.get("id") != item_id:

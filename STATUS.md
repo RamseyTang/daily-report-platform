@@ -14,3 +14,9 @@
 - 新增 `backend/data/supply_chain/chains.yaml`（10 条链、卡点评分 0-5、代码已对 DB 核验）、`app/services/supply_chain.py`（传导/候选扩充/利空传导）、`scripts/verify_supply_chain.py`。
 - 手工 AI 精简格式新增可选 `ch`/`up` 字段（向后兼容），持久化到 scoring_metadata。
 - 策略开关 `strategy.supply_chain`（默认 off）。回测 `backtest_multihorizon.py --supply-chain`：OOS 5 日 b/c/d 均劣于直连基线，故**未启用**，未写库、无需回滚。
+
+## 2026-10-31 大盘环境过滤 + 盘中保险止损（p5，已启用）
+- `strategy.regime_filter=slots`：等权指数>MA60 且站上MA60占比≥45%（当日收盘算、次日生效）→ 最多 5 仓，否则 2 仓；占用 = 持仓 + 待买池（含待成交回撤单）；只限制新开仓，不强制离场；数据缺失按 2 仓。状态写入 Phase B 日志和钉钉日报“市场观点”。
+- `strategy.intraday_hard_stop_pct=8`：按实际成交价 -8% 生成盘中自动止损待卖（原确认机制不变），原因“盘中-8%保险止损”；收盘 -6% / 破MA20 / 利空 / 5日到期不变。
+- 备份 `D:\A\backups\20261031_regime_stop_pre\`；回滚 `backend\.venv\Scripts\python.exe backend\scripts\takeover\rollback_config.py --tag p5`。
+

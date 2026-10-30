@@ -1414,6 +1414,24 @@ def run_full_pipeline(
                 from app.services.short_strategy import load_strategy as _ls
                 _st = _ls(db)
                 _qcfg = {**_st, "top_n": _top_n, "signal_date": str(_market_data_date or run.run_date or "")}
+                _regime = None
+                if str(_st.get("regime_filter") or "off").strip().lower() == "slots":
+                    try:
+                        from app.services.market_regime import compute_regime, regime_slots, regime_text
+                        _regime = compute_regime(db, _market_data_date or run.run_date, int(_st["regime_index_ma"]),
+                                                 float(_st["regime_breadth_min"]))
+                        _slots = regime_slots(_regime, _st)
+                        _occ = {str(p.get("code") or "") for p in tracker.get_open_positions()} | {
+                            str(w.get("code") or "") for w in tracker.get_watchlist()}
+                        _occ.discard("")
+                        _avail = max(0, _slots - len(_occ))
+                        _qcfg["top_n"] = min(int(_qcfg["top_n"]), _avail)
+                        _regime.update(slots=_slots, occupied=len(_occ), available=_avail)
+                        logger.info(f"  [大盘环境] {regime_text(_regime)}"
+                                    + ("" if _regime.get("breadth") is not None else "（数据缺失，按环境不利处理）"))
+                    except Exception as e:
+                        logger.warning(f"  [大盘环境] 计算失败，按不利（{_st.get('regime_slots_unfavorable')}仓）处理: {e}")
+                        _qcfg["top_n"] = min(int(_qcfg["top_n"]), int(_st.get("regime_slots_unfavorable") or 2))
                 try:
                     from app.services.short_strategy import price_features as _pfeat
                     _pf = _pfeat(db, [d.get("code") for d in _details], _market_data_date or run.run_date, snapshot)
@@ -1447,6 +1465,10 @@ def run_full_pipeline(
                 rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map,
                                         price_features=_pf, negative_codes=_neg)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
+                if _regime is not None and isinstance(rec_result, dict):
+                    from app.services.market_regime import regime_text as _rt
+                    rec_result["market_regime"] = _regime
+                    rec_result["market_view"] = _rt(_regime) + "。" + str(rec_result.get("market_view") or "")
             else:
                 rec_result = recommender.recommend_buys(
                     analyzed_news=analyzed_news,
@@ -1659,7 +1681,8 @@ def run_full_pipeline(
                     watch_item = tracker.update_watchlist_item(
                         watch_item.get("id", ""), buy_price=rec.get("buy_price"), valid_until=rec.get("valid_until"),
                         exit_plan=rec.get("exit_plan"), entry_mode="pullback_ma", entry_trigger_type="pullback",
-                        hard_stop_loss=rec.get("stop_loss"),
+                        hard_stop_loss=rec.get("hard_stop_loss") or rec.get("stop_loss"),
+                        intraday_hard_stop_pct=rec.get("intraday_hard_stop_pct") or 0,
                     ) or watch_item
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)

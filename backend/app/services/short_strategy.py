@@ -46,6 +46,12 @@ STRATEGY_DEFAULTS = {
     "negative_news_veto_days": 0,    # 近 N 个交易日个股利空一票否决；0 = 只看本次 run
     "exit_on_ma20_break": False,     # 收盘跌破 MA20 或 MA20 拐头 -> 离场
     "trail_enabled": True,           # 移动止盈开关
+    "regime_filter": "off",          # 大盘环境过滤：off / slots（环境差时减少新开仓槽位）
+    "regime_index_ma": 60,
+    "regime_breadth_min": 0.45,
+    "regime_slots_favorable": 5,
+    "regime_slots_unfavorable": 2,
+    "intraday_hard_stop_pct": 0.0,   # 盘中保险止损（%，0=关闭，沿用 stop_loss 价作盘中硬止损）
     "supply_chain": False,           # 供应链传导（Serenity 卡点）：额外候选 + 卡点加权 + 传导利空否决
     "supply_chain_boost": True,      # 卡点节点排序加权（仅 supply_chain 开启时生效）
     "supply_chain_min_weight": 0.5,  # 传导权重下限
@@ -313,6 +319,8 @@ def pullback_plan(f: Dict, cfg: Optional[Dict], signal_date, *, target_pct: floa
     buy = pullback_buy_price(f, c)
     low, guard = round(buy * 0.97, 2), round(buy * 0.98, 2)
     stop = round(buy * (1 - _num(c["stop_loss_pct"]) / 100), 2)
+    ih = _num(c.get("intraday_hard_stop_pct"), 0.0)
+    hard = round(buy * (1 - ih / 100), 2) if ih > 0 else stop
     valid_days = int(c.get("entry_valid_days") or 5)
     valid_until = ""
     try:
@@ -322,10 +330,11 @@ def pullback_plan(f: Dict, cfg: Optional[Dict], signal_date, *, target_pct: floa
     except Exception:
         pass
     n = int(c.get("pullback_ma") or 10)
-    exit_rule = (f"收盘较买入价-{_num(c['stop_loss_pct']):g}%（{stop}元）止损；收盘跌破MA20或MA20拐头离场；"
+    exit_rule = (f"收盘较买入价-{_num(c['stop_loss_pct']):g}%（{stop}元）止损；"
+                 + (f"盘中跌破买入价-{ih:g}%保险止损；" if ih > 0 else "") + "收盘跌破MA20或MA20拐头离场；"
                  f"出现评分≥{_num(c['negative_news_min_score']):g}利空离场；最长持有{int(c['max_hold_days'])}个交易日；不设移动止盈")
     return {
-        "buy_price": buy, "valid_until": valid_until, "stop_loss": stop, "hard_stop_loss": stop,
+        "buy_price": buy, "valid_until": valid_until, "stop_loss": stop, "hard_stop_loss": hard, "intraday_hard_stop_pct": ih,
         "target_price": round(buy * (1 + target_pct / 100), 2),
         "candidate_valid_days": valid_days + 1, "max_active_days": valid_days + 1, "entry_valid_days": valid_days,
         "entry_mode": "pullback_ma",
@@ -401,7 +410,8 @@ def refresh_pullback_watchlist(tracker, db, as_of, snapshot: Optional[Dict] = No
         plan = pullback_plan(f, c, w.get("recommend_date") or w.get("added_date") or as_of)
         fields = {k: plan[k] for k in ("trigger_condition", "trigger_rule", "stop_loss", "hard_stop_loss", "target_price",
                                        "candidate_valid_days", "max_active_days", "invalidate_condition",
-                                       "buy_price", "valid_until", "exit_plan", "entry_mode")}
+                                       "buy_price", "valid_until", "exit_plan", "entry_mode",
+                                       "intraday_hard_stop_pct")}
         fields["entry_trigger_type"] = "pullback"
         u = tracker.update_watchlist_item(w.get("id", ""), **fields)
         if u:

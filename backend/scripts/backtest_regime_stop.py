@@ -88,6 +88,9 @@ def run_stock(code, S, ind, cal_pos, bench, *, mode, start, end, stop):
                 if pending:
                     ej, ep, why = j, o[j], pending
                     break
+                if stop.get("intraday_k") and l[j] <= fp * (1 - stop["intraday_k"]):
+                    ej, ep, why = j, min(o[j], fp * (1 - stop["intraday_k"])), "stop_intraday"
+                    break
                 if sp is not None and stop["basis"] == "intraday" and l[j] <= sp:
                     ej, ep, why = j, min(o[j], sp), "stop"
                     break
@@ -153,6 +156,32 @@ def months_of(s, e):
     return (int(e[:4]) - int(s[:4])) * 12 + int(e[5:7]) - int(s[5:7]) + 1
 
 
+def final(arrays, cal, cal_pos, bench, nm):
+    """模拟盘最终规则确认：现行（5 仓、收盘-6%） vs 新规则（好5/差2 + 收盘-6% + 盘中-8%）。"""
+    R, _ = regimes(arrays, cal, bench)
+    fav = R["idx>MA60&宽度≥45%"]
+    out = []
+    for mode in ("news", "ind"):
+        for pn, (s, e) in PER[mode].items():
+            mo = months_of(s, e)
+            for name, stop, slots in (("现行：5仓 收盘-6%", dict(kind="pct", k=0.06, basis="close"), lambda si: 5),
+                                      ("仅盘中-8%：5仓", dict(kind="pct", k=0.06, basis="close", intraday_k=0.08), lambda si: 5),
+                                      ("新规则：好5/差2 + 收盘-6% + 盘中-8%", dict(kind="pct", k=0.06, basis="close", intraday_k=0.08),
+                                       lambda si: 5 if fav[si] else 2)):
+                T = []
+                for code, (S, ind) in arrays.items():
+                    if mode == "news" and not ind["pos"].any():
+                        continue
+                    T += run_stock(code, S, ind, cal_pos, bench, mode=mode, start=s, end=e, stop=stop)
+                P = portfolio(T, slots)
+                m = summ(P, mo, dict(mode=mode, period=pn, rule=name))
+                m["intraday_stops"] = sum(t["why"] == "stop_intraday" for t in P)
+                out.append(m)
+                print("FINAL", json.dumps({k: m.get(k) for k in ("mode", "period", "rule", "trades", "avg", "pf", "win", "mdd", "worst",
+                                                               "p5", "per_month", "intraday_stops")}, ensure_ascii=False), flush=True)
+    json.dump(out, open(os.path.join(bm.OUT, "regime_stop_final.json"), "w", encoding="utf-8"), ensure_ascii=False, default=float)
+
+
 def main():
     con = sqlite3.connect(f"file:{bm.DB}?mode=ro", uri=True)
     raw, nm, cal, bench = bm.load(con, "2025-01-01")
@@ -172,6 +201,8 @@ def main():
         S = bm.stock_arrays(raw[code], cal)
         if S:
             arrays[code] = (S, bm.prepare(code, nm.get(code, ""), S, pos, neg))
+    if "--final" in sys.argv:
+        return final(arrays, cal, cal_pos, bench, nm)
     R, breadth = regimes(arrays, cal, bench)
     base_fav = R["idx>MA60&宽度≥45%"]
     STOPS = {

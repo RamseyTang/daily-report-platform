@@ -116,6 +116,9 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
         "data_missing": completeness.get("missing"),
         "event_bucket": item.get("event_bucket"),
         "admission_source": "quant_topn",
+        # 量化通道证据口径：个股直连新闻=S2（有公司级事实，但未经人工论点复核），行业共振=S3。
+        # 不给 S1，避免冒充人工深度研究；缺省会让触发池以"证据等级未知"整体阻断。
+        "evidence_level": "S2" if item.get("event_bucket") == "company_event" else "S3",
     }
 
 

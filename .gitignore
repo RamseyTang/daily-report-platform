@@ -76,3 +76,5 @@ backups/
 backend/manual_io/
 docs/archive/**/manual-analysis/inputs/
 docs/archive/**/manual-analysis/outputs/
+
+backend/reports/

@@ -1395,8 +1395,18 @@ def run_full_pipeline(
                 from app.services.short_strategy import load_strategy as _ls
                 _st = _ls(db)
                 _qcfg = {"top_n": _top_n, "position_pct": _st["position_pct"], "stop_loss_pct": _st["stop_loss_pct"],
-                         "sector_cap": _st["sector_cap"], "max_hold_days": _st["max_hold_days"]}
-                rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map)
+                         "sector_cap": _st["sector_cap"], "max_hold_days": _st["max_hold_days"],
+                         "entry_k_pct": _st["entry_k_pct"], "entry_valid_days": _st["entry_valid_days"],
+                         "max_run5_pct": _st["max_run5_pct"], "max_atr_pct": _st["max_atr_pct"],
+                         "signal_date": str(_market_data_date or run.run_date or "")}
+                try:
+                    from app.services.short_strategy import price_features as _pfeat
+                    _pf = _pfeat(db, [d.get("code") for d in _details], _market_data_date or run.run_date)
+                except Exception as e:
+                    logger.warning(f"  [量化TopN] 价格特征计算失败（不过滤）: {e}")
+                    _pf = {}
+                rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map,
+                                        price_features=_pf)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
             else:
                 rec_result = recommender.recommend_buys(

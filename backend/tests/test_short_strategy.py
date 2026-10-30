@@ -30,7 +30,7 @@ def test_quant_topn_applies_sector_cap():
 
 
 def test_exit_rules_priority_and_thresholds():
-    c = STRATEGY_DEFAULTS
+    c = dict(STRATEGY_DEFAULTS, max_hold_days=10)
     assert exit_decision(10, 9.4, 10, 1, cfg=c)["category"] == "stop_loss"
     assert exit_decision(10, 9.41, 10, 1, cfg=c) is None
     assert exit_decision(10, 10.36, 10.8, 3, cfg=c)["category"] == "trailing_take_profit"

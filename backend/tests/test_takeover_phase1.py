@@ -42,4 +42,4 @@ def test_quant_topn_rules_pass_existing_automation_gate():
     rec = quant_topn([_item("600001", 30)])["buy_recommendations"][0]
     item = dict(rec, ref_price=10.0)
     assert candidate_automation_issue(item, rec["trigger_rule"]) == ""
-    assert rec["stop_loss"] == 9.4 and rec["target_price"] == 11.0
+    assert rec["buy_price"] == 9.8 and rec["stop_loss"] == 9.21 and rec["target_price"] == 10.78  # 限价入场：按买入价计

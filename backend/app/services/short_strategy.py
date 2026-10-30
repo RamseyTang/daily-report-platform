@@ -19,9 +19,14 @@ STRATEGY_DEFAULTS = {
     "stop_loss_pct": 6.0,
     "trail_activate_pct": 8.0,
     "trail_pullback_pct": 4.0,
-    "max_hold_days": 10,
+    "max_hold_days": 5,              # 回测样本内选定 5（实验性）
     "exit_on_negative_news": True,
     "negative_news_min_score": 6.5,
+    # 限价入场（实验性，回测未达实盘门槛）：买入价 = 信号日收盘 × (1 - entry_k_pct%)
+    "entry_k_pct": 2.0,
+    "entry_valid_days": 3,           # 有效交易日数（信号次日起算），过期作废
+    "max_run5_pct": 15.0,            # 5 日涨幅超过则不推荐
+    "max_atr_pct": 10.0,             # ATR(14)/收盘 超过（约候选前10%）则不推荐
 }
 STRATEGY_KEYS = {k: f"strategy.{k}" for k in STRATEGY_DEFAULTS}
 
@@ -163,6 +168,45 @@ def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[
         if res:
             closed.append({"code": code, "name": p.get("name", ""), "price": close, **d})
     return closed
+
+
+def limit_buy_price(ref_close: float, cfg: Optional[Dict] = None) -> float:
+    c = cfg or STRATEGY_DEFAULTS
+    return round(_num(ref_close) * (1 - _num(c["entry_k_pct"]) / 100), 2)
+
+
+def add_trading_days(start, n: int):
+    """start 之后第 n 个交易日（不含 start）。"""
+    from app.utils.trading_dates import next_trading_day_safe
+    d = start
+    for _ in range(max(1, int(n))):
+        d = next_trading_day_safe(d)
+    return d
+
+
+def price_features(db, codes: Iterable[str], as_of) -> Dict[str, Dict]:
+    """候选的 5 日涨幅 / ATR%（只用 <= as_of 的日 K，不复权优先）。"""
+    from sqlalchemy import text
+    out: Dict[str, Dict] = {}
+    pri = {"unadjusted": 0, "legacy_unknown": 1, "qfq": 2}
+    for code in {str(c) for c in codes if c}:
+        rows = db.execute(text(
+            "select date, high, low, close, adjustment_basis from stock_klines where code=:c and date<=:d "
+            "and is_active=1 order by date desc limit 60"), {"c": code, "d": str(as_of)}).fetchall()
+        by_d = {}
+        for d, h, l, cl, b in rows:
+            if d not in by_d or pri.get(b, 9) < by_d[d][3]:
+                by_d[d] = (h, l, cl, pri.get(b, 9))
+        bars = [by_d[d] for d in sorted(by_d)][-20:]
+        if len(bars) < 6:
+            continue
+        trs, prev = [], None
+        for h, l, cl, _ in bars:
+            trs.append(max(h - l, abs(h - prev), abs(l - prev)) if prev else h - l); prev = cl
+        atr = sum(trs[-14:]) / len(trs[-14:])
+        close = bars[-1][2]
+        out[code] = {"run5": (close / bars[-6][2] - 1) * 100, "atr_pct": atr / close * 100 if close else None}
+    return out
 
 
 def max_positions_reached(open_positions: List[Dict], code: str, cfg: Optional[Dict] = None) -> bool:

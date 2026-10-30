@@ -25,7 +25,12 @@ DEFAULTS = {
     "min_score": 0.0,
     "gap_penalty": 4.0,      # 数据完全缺失时最多扣的分
     "sector_cap": 2,         # 同一行业每日最多入选数
-    "max_hold_days": 10,
+    "max_hold_days": 5,
+    "entry_k_pct": 2.0,      # 限价买入价 = 信号日收盘 × (1-2%)
+    "entry_valid_days": 3,
+    "max_run5_pct": 15.0,
+    "max_atr_pct": 10.0,
+    "signal_date": None,     # 信号日（行情日），用于计算 valid_until
 }
 
 
@@ -83,10 +88,23 @@ def exclusion_reason(item: Dict, existing: set, max_change_pct: float) -> str:
 def build_rec(item: Dict, cfg: Dict) -> Dict:
     info = item.get("info") or {}
     price = _num(info.get("price"))
-    low = round(price * (1 - cfg["entry_low_pct"] / 100), 2)
-    high = round(price * (1 + cfg["entry_high_pct"] / 100), 2)
-    guard = round(low * 0.99, 2)
-    stop = round(price * (1 - cfg["stop_loss_pct"] / 100), 2)
+    # 限价入场：买入价 P = 信号日收盘 × (1-k%)；只在价格回落到 P 及以下时成交，不立即买入
+    buy = round(price * (1 - float(cfg["entry_k_pct"]) / 100), 2)
+    low = round(buy * 0.97, 2)        # 跌穿 P 超过 3% 不再接（防急跌）
+    high = buy
+    guard = round(buy * 0.98, 2)
+    stop = round(buy * (1 - cfg["stop_loss_pct"] / 100), 2)   # 止损按买入价计算
+    valid_days = int(cfg.get("entry_valid_days") or 3)
+    valid_until = ""
+    try:
+        from datetime import date as _date
+        from app.services.short_strategy import add_trading_days
+        sd = cfg.get("signal_date")
+        sd = _date.fromisoformat(str(sd)[:10]) if sd else None
+        if sd:
+            valid_until = add_trading_days(sd, valid_days).isoformat()
+    except Exception:
+        valid_until = ""
     reasons = "、".join(item.get("reasons") or [])
     completeness = item.get("_completeness") or {"score": None, "missing": []}
     return {
@@ -98,8 +116,14 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
         "position_size": f"轻仓{int(cfg['position_pct'])}%",
         "position_pct": cfg["position_pct"],
         "holding_type": "短线1-2周",
-        "target_price": round(price * (1 + cfg["target_pct"] / 100), 2),
+        "target_price": round(buy * (1 + cfg["target_pct"] / 100), 2),
         "stop_loss": stop,
+        "buy_price": buy,
+        "valid_until": valid_until,
+        "entry_valid_days": valid_days,
+        "candidate_valid_days": valid_days + 1,
+        "max_active_days": valid_days + 1,
+        "entry_mode": "limit_experimental",
         "trigger_condition": f"现价位于{low:.2f}-{high:.2f}元",
         "trigger_rule": {
             "trigger_type": "pullback",
@@ -112,7 +136,9 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
             "source": "quant_topn",
         },
         "invalidate_condition": f"收盘跌破{stop}元",
-        "exit_plan": f"硬止损收盘-{cfg['stop_loss_pct']:g}%；涨超8%后自高点回撤4%止盈；最长持有{int(cfg.get('max_hold_days', 10))}个交易日；利空新闻离场",
+        "exit_plan": (f"【实验性】限价{buy:.2f}元买入（有效至{valid_until or str(valid_days) + '个交易日'}，不追高）；"
+                      f"硬止损收盘-{cfg['stop_loss_pct']:g}%（{stop}元）；涨超8%后自高点回撤4%止盈；"
+                      f"最长持有{int(cfg.get('max_hold_days', 5))}个交易日；利空新闻离场"),
         "quant_score": round(_num(item.get("_adj_score", item.get("score"))), 3),
         "raw_score": round(_num(item.get("score")), 3),
         "data_completeness": completeness.get("score"),
@@ -126,7 +152,7 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
 
 
 def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), config: Dict | None = None,
-               factor_map: Dict[str, Dict] | None = None) -> Dict:
+               factor_map: Dict[str, Dict] | None = None, price_features: Dict[str, Dict] | None = None) -> Dict:
     cfg = dict(DEFAULTS)
     cfg.update({k: v for k, v in (config or {}).items() if v is not None})
     existing = {str(c) for c in existing_codes if c}
@@ -147,6 +173,11 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
         why = exclusion_reason(item, existing, float(cfg["max_change_pct"]))
         if not why and item["_adj_score"] < float(cfg["min_score"]):
             why = "below_min_score"
+        pf = (price_features or {}).get(item.get("code")) or {}
+        if not why and pf.get("run5") is not None and cfg.get("max_run5_pct") and pf["run5"] > float(cfg["max_run5_pct"]):
+            why = "run_up_5d"
+        if not why and pf.get("atr_pct") is not None and cfg.get("max_atr_pct") and pf["atr_pct"] > float(cfg["max_atr_pct"]):
+            why = "high_volatility"
         if why:
             excluded[why] = excluded.get(why, 0) + 1
             continue

@@ -31,14 +31,14 @@ for run in reversed(runs):
         print(f"run {run.id} {run.run_date}: 缺快照({len(snap)})或新闻({len(news)})，跳过"); continue
     codes = rec.select_candidate_codes(snap, news, factor_map=fm)
     details = rec.select_candidate_details({c: snap[c] for c in codes if c in snap}, news, factor_map=fm)
-    res = quant_topn(details, config={"top_n": 5})
+    res = quant_topn(details, config={"top_n": 5}, factor_map=fm)
     picks = res["buy_recommendations"]
     summary.append(len(picks))
     hv = sum(1 for n in news if isinstance(n.get("score"), (int, float)) and n["score"] >= 8)
     print(f"\n=== run {run.id} 研究日 {run.run_date} 行情日 {run.market_snapshot_date} | 新闻 {len(news)} 条, >=8分 {hv} 条 | "
           f"快照 {len(snap)} 只, 因子 {len(fm)} 只, 候选 {len(details)} 只 | 入选 {len(picks)} | 排除 {res['admission_stats']['excluded']}")
     for p in picks:
-        print(f"  {p['code']} {p['name']:<6} 综合分 {p['quant_score']:>7.2f}  {p['catalyst']}  参考区间 {p['trigger_condition']}  "
+        print(f"  {p['code']} {p['name']:<6} 综合分 {p['quant_score']:>7.2f} 完整度 {p.get('data_completeness')} {p['catalyst']}  参考区间 {p['trigger_condition']}  "
               f"止损 {p['stop_loss']}  目标 {p['target_price']}  | {p['reason'][:60]}")
 print(f"\n汇总：{len(summary)} 个交易日，每日入选 {summary}，>=3 只的天数 {sum(x >= 3 for x in summary)}")
 db.close()

@@ -72,3 +72,5 @@ Thumbs.db
 backups/
 .env*
 !.env.example
+
+backend/manual_io/

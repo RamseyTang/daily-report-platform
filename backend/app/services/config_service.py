@@ -201,7 +201,11 @@ def init_default_configs(db: Session):
 
 
 def get_config(db: Session, key: str) -> Optional[any]:
-    """获取配置值"""
+    """获取配置值（密钥类键优先读取 backend/.env 环境变量）"""
+    from app.services.env_secrets import env_secret
+    _env_value = env_secret(key)
+    if _env_value is not None:
+        return _env_value
     record = db.query(SystemConfig).filter_by(key=key).first()
     if record:
         return _normalize_config_value(key, json.loads(record.value))
@@ -228,6 +232,10 @@ def get_configs_by_category(db: Session, category: str, mask_secrets: bool = Fal
     for r in records:
         short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
         raw_value = _normalize_config_value(r.key, json.loads(r.value))
+        from app.services.env_secrets import env_secret
+        _env_value = env_secret(r.key)
+        if _env_value is not None:
+            raw_value = _env_value
         out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
         item = {
             "key": r.key,
@@ -254,6 +262,10 @@ def get_all_configs(db: Session, mask_secrets: bool = False) -> dict:
             result[cat] = {}
         short_key = r.key.split(".", 1)[1] if "." in r.key else r.key
         raw_value = _normalize_config_value(r.key, json.loads(r.value))
+        from app.services.env_secrets import env_secret
+        _env_value = env_secret(r.key)
+        if _env_value is not None:
+            raw_value = _env_value
         out_value = _mask_value(r.key, raw_value) if mask_secrets else raw_value
         item = {
             "key": r.key,
@@ -271,6 +283,10 @@ def update_config(db: Session, key: str, value) -> bool:
     """更新配置。密钥类字段若收到 MASKED 占位串则跳过（保留真值）。"""
     value = _normalize_config_value(key, value)
     if _is_secret(key) and isinstance(value, str) and value == MASKED:
+        return False
+    from app.services.env_secrets import is_env_managed
+    if is_env_managed(key) and value not in (None, ""):
+        logger.warning(f"[config] {key} 是密钥，已改为只在 backend/.env 中配置，拒绝写入数据库")
         return False
     record = db.query(SystemConfig).filter_by(key=key).first()
     if record:

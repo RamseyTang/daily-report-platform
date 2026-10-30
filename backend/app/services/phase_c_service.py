@@ -958,7 +958,13 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
 
     source_health, source_warnings = _review_source_health(db, review_date, run_id)
     warnings.extend(source_warnings)
-    if not (source_health.get("daily_kline_sync") or {}).get("ok"):
+    from app.services.data_gaps import data_gaps_downweight, review_data_completeness
+    _kline_ok = bool((source_health.get("daily_kline_sync") or {}).get("ok"))
+    if not _kline_ok and data_gaps_downweight(db):
+        warnings.append(
+            f"{review_date} 日K同步或因子预热不完整：按数据缺口降权（data_completeness），不阻断复盘"
+        )
+    elif not _kline_ok:
         issues.append(
             f"{review_date} 日K同步或收盘因子预热尚未形成完整终态，"
             "复盘会使用不完整的技术与执行证据"
@@ -995,6 +1001,7 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
         "covered_position_count": covered_positions,
         "missing_position_codes": missing_position_codes[:20],
         "source_health": source_health,
+        "data_completeness": review_data_completeness(source_health),
     }
 
 

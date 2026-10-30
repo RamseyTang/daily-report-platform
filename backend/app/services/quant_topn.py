@@ -4,10 +4,13 @@
 直接使用 StockRecommender.select_candidate_details 的综合排序分（新闻直连 + 行业共振 +
 相对强度 + 流动性 + 估值风险降权 + 结构化因子），只保留可交易性/风险排除项，
 每日取前 N 只生成结构化回踩触发规则，进入现有待触发池（模拟盘执行）。
-缺资金流/财务数据只降权（select_candidate_details 已对因子置信度降权），不阻断。
+
+数据缺口（资金流/财务/技术因子/日K）只降权：每只候选输出 data_completeness（0-1），
+调整分 = 原分 - gap_penalty × (1 - data_completeness)，不会因缺数据被排除。
 """
 from __future__ import annotations
 
+import json
 from typing import Dict, Iterable, List
 
 DEFAULTS = {
@@ -20,6 +23,7 @@ DEFAULTS = {
     "max_chase_pct": 3.0,
     "max_change_pct": 9.0,   # 当日涨幅 >=9% 视为追高/涨停买不进
     "min_score": 0.0,
+    "gap_penalty": 4.0,      # 数据完全缺失时最多扣的分
 }
 
 
@@ -29,6 +33,32 @@ def _num(v, default=0.0) -> float:
         return f if f == f else default
     except (TypeError, ValueError):
         return default
+
+
+def is_quant_mode(db) -> bool:
+    try:
+        from app.models.config import SystemConfig
+        row = db.query(SystemConfig).filter_by(key="admission.mode").first()
+        return bool(row and row.value and str(json.loads(row.value)).strip().lower() == "quant_topn")
+    except Exception:
+        return False
+
+
+def data_completeness(factor: Dict | None) -> Dict:
+    """候选数据完整度：技术/资金流/财务三项是否可用 + 因子置信度。"""
+    f = factor or {}
+    parts = {
+        "technical": f.get("technical_score") is not None,
+        "money_flow": f.get("money_flow_score") is not None,
+        "finance": f.get("quality_score") is not None,
+    }
+    ratio = sum(parts.values()) / len(parts)
+    conf = f.get("data_confidence")
+    if conf is not None:
+        ratio = (ratio + max(0.0, min(1.0, _num(conf) / 100.0))) / 2
+    if not f:
+        ratio = 0.0
+    return {"score": round(ratio, 3), "missing": [k for k, ok in parts.items() if not ok] if f else ["factors"]}
 
 
 def exclusion_reason(item: Dict, existing: set, max_change_pct: float) -> str:
@@ -54,18 +84,20 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
     low = round(price * (1 - cfg["entry_low_pct"] / 100), 2)
     high = round(price * (1 + cfg["entry_high_pct"] / 100), 2)
     guard = round(low * 0.99, 2)
+    stop = round(price * (1 - cfg["stop_loss_pct"] / 100), 2)
     reasons = "、".join(item.get("reasons") or [])
+    completeness = item.get("_completeness") or {"score": None, "missing": []}
     return {
         "code": item["code"],
         "name": info.get("name", ""),
         "sector": item.get("sector") or info.get("industry") or "",
-        "reason": f"量化TopN：综合分{round(_num(item.get('score')), 2)}（{reasons}）",
+        "reason": f"量化TopN：综合分{round(_num(item.get('_adj_score', item.get('score'))), 2)}（{reasons}）",
         "catalyst": "新闻直连" if item.get("event_bucket") == "company_event" else "行业新闻共振",
         "position_size": f"轻仓{int(cfg['position_pct'])}%",
         "position_pct": cfg["position_pct"],
         "holding_type": "短线1-2周",
         "target_price": round(price * (1 + cfg["target_pct"] / 100), 2),
-        "stop_loss": round(price * (1 - cfg["stop_loss_pct"] / 100), 2),
+        "stop_loss": stop,
         "trigger_condition": f"现价位于{low:.2f}-{high:.2f}元",
         "trigger_rule": {
             "trigger_type": "pullback",
@@ -77,22 +109,36 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
             "version": 1,
             "source": "quant_topn",
         },
-        "invalidate_condition": f"收盘跌破{round(price * (1 - cfg['stop_loss_pct'] / 100), 2)}元",  # 10日时间退出由持仓规则处理（Phase 3）
-        "quant_score": round(_num(item.get("score")), 3),
+        "invalidate_condition": f"收盘跌破{stop}元",  # 10日时间退出由持仓规则处理（Phase 3）
+        "quant_score": round(_num(item.get("_adj_score", item.get("score"))), 3),
+        "raw_score": round(_num(item.get("score")), 3),
+        "data_completeness": completeness.get("score"),
+        "data_missing": completeness.get("missing"),
         "event_bucket": item.get("event_bucket"),
         "admission_source": "quant_topn",
     }
 
 
-def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), config: Dict | None = None) -> Dict:
+def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), config: Dict | None = None,
+               factor_map: Dict[str, Dict] | None = None) -> Dict:
     cfg = dict(DEFAULTS)
     cfg.update({k: v for k, v in (config or {}).items() if v is not None})
     existing = {str(c) for c in existing_codes if c}
     excluded: Dict[str, int] = {}
     picks: List[Dict] = []
-    for item in sorted(details, key=lambda x: _num(x.get("score")), reverse=True):
+    scored = []
+    for item in details:
+        item = dict(item)
+        if factor_map is not None:
+            comp = data_completeness(factor_map.get(item.get("code")))
+            item["_completeness"] = comp
+            item["_adj_score"] = _num(item.get("score")) - float(cfg["gap_penalty"]) * (1 - comp["score"])
+        else:
+            item["_adj_score"] = _num(item.get("score"))
+        scored.append(item)
+    for item in sorted(scored, key=lambda x: x["_adj_score"], reverse=True):
         why = exclusion_reason(item, existing, float(cfg["max_change_pct"]))
-        if not why and _num(item.get("score")) < float(cfg["min_score"]):
+        if not why and item["_adj_score"] < float(cfg["min_score"]):
             why = "below_min_score"
         if why:
             excluded[why] = excluded.get(why, 0) + 1
@@ -101,9 +147,21 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
             picks.append(build_rec(item, cfg))
     return {
         "buy_recommendations": picks,
-        "market_view": "量化TopN模式：按新闻+行情综合分排序，模拟盘执行",
+        "market_view": "量化TopN模式：按新闻+行情综合分排序（数据缺口降权），模拟盘执行",
         "sector_focus": sorted({p["sector"] for p in picks if p.get("sector")}),
         "risk_warning": "规则化选股，非投资建议；实盘自动执行保持暂停",
         "admission_mode": "quant_topn",
         "admission_stats": {"considered": sum(excluded.values()) + len(picks), "picked": len(picks), "excluded": excluded},
     }
+
+
+def rule_report(analyzed_news: List[Dict]):
+    """量化模式下的综合报告（不调用 LLM）：summary/risks/operations。"""
+    def _score(n):
+        s = n.get("score")
+        return s if isinstance(s, (int, float)) else -1
+    top = sorted([n for n in analyzed_news or [] if isinstance(n, dict)], key=_score, reverse=True)[:5]
+    lines = "；".join(f"{str(n.get('title') or '')[:30]}({_score(n)})" for n in top)
+    summary = [{"title": "今日高分资讯", "content": lines or "无"}]
+    risks = [{"level": "中", "risk": "规则化报告未经 LLM 综合研判", "suggestion": "以模拟盘结果为准，非投资建议"}]
+    return summary, risks, []

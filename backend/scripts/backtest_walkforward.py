@@ -1,4 +1,4 @@
-"""Walk-forward 回测：quant_topn 排序 + 行业上限 + 统一短线离场规则。
+r"""Walk-forward 回测：quant_topn 排序 + 行业上限 + 统一短线离场规则。
 
 只读数据库，不联网、不调 LLM、不发通知。输出到 backend/reports/backtest/（已 gitignore）。
 用法（backend 目录）：

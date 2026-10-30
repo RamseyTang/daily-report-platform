@@ -916,7 +916,8 @@ def run_full_pipeline(
                     dedupe_active=True,
                 )
                 from app.services.manual_stage_freeze import bind_manual_news
-                bind_manual_news(stage_cache, task, run.id)
+                if _lean_input is None:  # 精简通道不再写冻结哈希收据
+                    bind_manual_news(stage_cache, task, run.id)
                 message = f"新闻采集完成，等待手动 AI 新闻打分（task#{task.id}）"
                 logger.info(f"[A2/8] {message}")
                 mark_run_manual_waiting(

@@ -2722,6 +2722,8 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
     if not isinstance(company_hints, dict):
         company_hints = {}
 
+    from app.services.manual_ai_lean import expand_lean_output
+    output = expand_lean_output(output, raw_news)
     items = output.get("items") if isinstance(output, dict) else output
     if not isinstance(items, list):
         raise ValueError("pipeline_scoring 输出必须是 list，或包含 items 的对象")
@@ -2760,6 +2762,8 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
 
     persist_blocks(db, task, analyzed, raw_news)
     db.commit()
+    # 精简通道：预筛掉的新闻以规则低分一并入库（不丢数据）
+    analyzed = analyzed + list(cache.get("prefilter_dropped", []) or [])
     cache.set("analyzed_news", analyzed)
     cache.set("phase_a_done", True)
     cache.set("news_scoring_health", scoring_health)

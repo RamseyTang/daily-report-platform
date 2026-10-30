@@ -836,8 +836,14 @@ def run_full_pipeline(
         # ── Step 1: 采集新闻 ──
         phase_a_done_before_news_refresh = stage_cache.has("phase_a_done")
         from app.services.manual_stage_freeze import validate_manual_news_binding, validate_manual_market_binding
-        validate_manual_news_binding(stage_cache, db=db, run_id=run_id)
-        validate_manual_market_binding(stage_cache, _market_data_date, run_id=run_id)
+        from app.services.process_gates import legacy_manual_gates_enabled
+        try:
+            validate_manual_news_binding(stage_cache, db=db, run_id=run_id)
+            validate_manual_market_binding(stage_cache, _market_data_date, run_id=run_id)
+        except Exception as _gate_exc:
+            if legacy_manual_gates_enabled(db):
+                raise
+            logger.warning(f"[gates] 旧人工冻结/收据校验未通过，已按 process.legacy_manual_gates=off 旁路: {_gate_exc}")
         if _is_news_stage_cache_stale(stage_cache):
             collected_at = stage_cache.get("raw_news_collected_at")
             try:
@@ -894,6 +900,9 @@ def run_full_pipeline(
                     create_task,
                     mark_run_manual_waiting,
                 )
+                # 精简手动通道：先预筛（≤300 条、紧凑字段），被筛掉的以规则低分保留在缓存
+                from app.services.manual_ai_lean import prepare_manual_scoring
+                raw_news, _lean_input = prepare_manual_scoring(db, run.id, raw_news, stage_cache)
                 task = create_task(
                     db,
                     TASK_PIPELINE_SCORING,
@@ -901,8 +910,9 @@ def run_full_pipeline(
                     input_ref={
                         "stage_cache_path": stage_cache.path,
                         "raw_news_count": len(raw_news),
+                        "lean": _lean_input is not None,
                     },
-                    input_json=build_pipeline_scoring_input(run.id, raw_news, db=db),
+                    input_json=_lean_input if _lean_input is not None else build_pipeline_scoring_input(run.id, raw_news, db=db),
                     dedupe_active=True,
                 )
                 from app.services.manual_stage_freeze import bind_manual_news
@@ -1046,7 +1056,9 @@ def run_full_pipeline(
             _pipeline_state.update(current_step="生成综合报告", progress=68)
             logger.info("[B3/8] 缓存命中：复用综合报告（summary/risks/operations）")
         else:
-            if pipeline_ai_mode == "manual":
+            from app.services.quant_topn import is_quant_mode as _is_quant_mode
+            _quant_mode = _is_quant_mode(db)
+            if pipeline_ai_mode == "manual" and not _quant_mode:
                 from app.services.manual_ai_service import (
                     TASK_PIPELINE_DECISION,
                     build_pipeline_decision_input,
@@ -1086,11 +1098,16 @@ def run_full_pipeline(
             logger.info("[B3/8] 生成综合报告（summary/risks/operations）...")
             # B1：实例级 cache。三次提取共享同一 analyzer 实例的内存 cache，
             # 不互染其它并发请求。
-            analyzer = ClaudeAnalyzer()
-            analyzer._disk_cache_path = ai_cache_path
-            summary = analyzer.generate_summary(analyzed_news, market_data)
-            risks = analyzer.generate_risks(analyzed_news, market_data)
-            operations = analyzer.generate_operation_table(analyzed_news)
+            if _quant_mode:
+                # 量化模式：综合报告用规则生成，不调用 LLM，也不创建人工决策任务
+                from app.services.quant_topn import rule_report
+                summary, risks, operations = rule_report(analyzed_news)
+            else:
+                analyzer = ClaudeAnalyzer()
+                analyzer._disk_cache_path = ai_cache_path
+                summary = analyzer.generate_summary(analyzed_news, market_data)
+                risks = analyzer.generate_risks(analyzed_news, market_data)
+                operations = analyzer.generate_operation_table(analyzed_news)
             _save_analysis(db, run_id, analyzed_news, summary, risks, operations)
             stage_cache.set("summary", summary)
             stage_cache.set("risks", risks)
@@ -1239,7 +1256,12 @@ def run_full_pipeline(
             _pipeline_state.update(candidate_data_health=candidate_data_health)
             logger.info(f"  [候选数据覆盖] {candidate_data_health}")
             review_result = {}
-            if open_positions:
+            from app.services.llm_guard import paid_llm_enabled as _paid_llm_enabled
+            from app.services.quant_topn import is_quant_mode as _is_quant_mode2
+            _llm_review_allowed = not (_is_quant_mode2(db) and not _paid_llm_enabled())
+            if open_positions and not _llm_review_allowed:
+                logger.info("  [持仓评估] 量化模式且付费 LLM 关闭：跳过 AI 持仓评估，由止损/待卖规则监控")
+            if open_positions and _llm_review_allowed:
                 review_result = recommender.review_positions(
                     review_input_positions, analyzed_news, snapshot,
                     retrospect_context=retrospect_ctx,
@@ -1337,7 +1359,7 @@ def run_full_pipeline(
                     _top_n = int(_get_cfg(db, "admission.top_n") or 5)
                 except (TypeError, ValueError):
                     _top_n = 5
-                rec_result = quant_topn(_details, existing_codes=_existing, config={"top_n": _top_n})
+                rec_result = quant_topn(_details, existing_codes=_existing, config={"top_n": _top_n}, factor_map=factor_map)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
             else:
                 rec_result = recommender.recommend_buys(

@@ -25,7 +25,8 @@ def trading_mode(db) -> str:
                 return str(json.loads(row.value) or "paper").strip().lower()
     except Exception:
         pass
-    return "paper"
+    # 未配置时默认 paper；测试环境可用 DRP_DEFAULT_TRADING_MODE=live 保持旧行为
+    return str(os.getenv("DRP_DEFAULT_TRADING_MODE", "paper")).strip().lower() or "paper"
 
 
 def is_paper(db) -> bool:

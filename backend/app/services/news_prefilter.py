@@ -26,7 +26,7 @@ SOURCE_WEIGHT = (
     ("tradingeasy", 0.5), ("finnhub", 0.3),
 )
 CODE_RE = re.compile(r"(?<![0-9])([036][0-9]{5})(?![0-9])")
-_NORM_RE = re.compile(r"[\s\W_0-9]+", re.UNICODE)
+_NORM_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
 def _norm(title: str) -> str:

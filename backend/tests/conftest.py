@@ -17,6 +17,9 @@ os.environ.setdefault("BASE_URL", "https://example.test/v1")
 os.environ.setdefault("MODEL_NAME", "test-model")
 os.environ["DAILY_KLINE_SYNC_ENABLED"] = "0"
 os.environ["RESEARCH_OBSERVER_ENABLED"] = "0"
+# takeover 安全开关：测试内保持旧行为（通知/实盘路径可测），真实网络由下方 fixture 阻断
+os.environ["DRP_NOTIFICATIONS_ENABLED"] = "1"
+os.environ["DRP_DEFAULT_TRADING_MODE"] = "live"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"daily_report_test_{os.getpid()}.db")
@@ -127,3 +130,14 @@ def db():
         yield s
     finally:
         s.close()
+
+
+@pytest.fixture(autouse=True)
+def _block_real_http_post(monkeypatch):
+    """测试中禁止任何真实 HTTP POST（如钉钉）；需要的测试会自行 mock 覆盖。"""
+    import requests
+
+    def _blocked(*args, **kwargs):
+        raise RuntimeError("real HTTP POST is blocked in tests")
+
+    monkeypatch.setattr(requests, "post", _blocked)

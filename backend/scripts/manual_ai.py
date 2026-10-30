@@ -3,9 +3,9 @@
   python scripts/manual_ai.py list                         列出待处理任务
   python scripts/manual_ai.py dump TASK_ID [OUT.json]      导出任务输入（默认 manual_io/task_<id>_input.json）
   python scripts/manual_ai.py check TASK_ID RESULT.json    只校验结果文件，不写库
-  python scripts/manual_ai.py submit TASK_ID RESULT.json   校验 + 提交 + 应用（不推送钉钉）
+  python scripts/manual_ai.py submit TASK_ID RESULT.json   校验 + 提交 + 应用（推送钉钉；--no-push 关闭）
   python scripts/manual_ai.py new-run [--from-run N]       用已有新闻缓存新建 run，生成打分任务（不联网采集）
-  python scripts/manual_ai.py continue RUN_ID              打分应用后继续 Phase B（行情+量化TopN，模拟盘）
+  python scripts/manual_ai.py continue RUN_ID              打分应用后继续 Phase B（行情+量化TopN，模拟盘；完成后推送日报）
 """
 import json
 import os
@@ -13,7 +13,12 @@ import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
-os.environ.pop("DRP_NOTIFICATIONS_ENABLED", None)   # 本工具永不发送通知
+# 钉钉推送由 backend/.env 的 DRP_NOTIFICATIONS_ENABLED=1 控制（2026-10-31 用户批准开启）；
+# 临时不推送：命令后加 --no-push，或运行前设置环境变量 DRP_NOTIFICATIONS_ENABLED=0
+NO_PUSH = "--no-push" in sys.argv
+if NO_PUSH:
+    sys.argv.remove("--no-push")
+    os.environ["DRP_NOTIFICATIONS_ENABLED"] = "0"
 os.environ.pop("DRP_PAID_LLM_ENABLED", None)        # 本工具永不调用付费 LLM
 
 from app.utils.legacy_bridge import init_legacy_path  # noqa: E402
@@ -79,7 +84,7 @@ def cmd_submit(db, task_id, path):
     from app.services.manual_ai_service import submit_task, apply_task
     output = cmd_check(db, task_id, path)
     submit_task(db, int(task_id), output)
-    result = apply_task(db, int(task_id), push_dingtalk=False)
+    result = apply_task(db, int(task_id), push_dingtalk=not NO_PUSH)
     brief = {k: result.get(k) for k in ("run_id", "status", "phase", "total_news", "high_value", "mid_value")} if isinstance(result, dict) else result
     print("已应用：", json.dumps(brief, ensure_ascii=False, default=str))
 

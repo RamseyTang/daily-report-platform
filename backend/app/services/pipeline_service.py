@@ -402,6 +402,20 @@ def _trigger_condition_from_rec(rec: dict) -> str:
     )
 
 
+
+def _live_advice_llm_skip_reason(db, pipeline_ai_mode: str = "") -> str:
+    """纸面/手动模式下直接跳过实盘 AI 建议的 LLM 请求，而不是靠付费开关报错拦截。"""
+    from app.services.config_service import get_config as _gc
+    from app.services.llm_guard import paid_llm_enabled
+    mode = str(_gc(db, "trading.mode") or "").strip().lower()
+    if mode == "paper":
+        return "trading.mode=paper"
+    if str(pipeline_ai_mode or "").strip().lower() == "manual":
+        return "pipeline_main=manual"
+    if not paid_llm_enabled():
+        return "付费 LLM 未开启"
+    return ""
+
 def _evidence_level_from_rec(rec: dict) -> str:
     if not isinstance(rec, dict):
         return ""
@@ -1664,6 +1678,8 @@ def run_full_pipeline(
                     }
                 else:
                     logger.info("[B6/7] 实盘账户未初始化，跳过 AI 建议")
+            elif _live_advice_llm_skip_reason(db, pipeline_ai_mode):
+                logger.info(f"[B6/7] 跳过实盘 AI 建议（不发起 LLM 请求）：{_live_advice_llm_skip_reason(db, pipeline_ai_mode)}")
             else:
                 from app.api.live_trading import generate_live_advice
                 live_advice = generate_live_advice(db, source="pipeline", run_id=run.id)

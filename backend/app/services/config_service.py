@@ -192,6 +192,18 @@ DEFAULT_CONFIGS = {
     "strategy.entry_valid_days": {"value": 3, "category": "strategy", "description": "限价单有效交易日数，过期作废"},
     "strategy.max_run5_pct": {"value": 15.0, "category": "strategy", "description": "5日涨幅超过则不推荐"},
     "strategy.max_atr_pct": {"value": 10.0, "category": "strategy", "description": "ATR(14)%超过则不推荐"},
+    # 顺势回撤（2026-10-30）：默认值 = 关闭（旧行为）；实际启用值写在 system_config，回滚见 rollback_config.py --tag p3
+    "strategy.entry_mode": {"value": "limit_k", "category": "strategy", "description": "入场方式：limit_k=收盘×(1-k%)；pullback_ma=MA×(1+buffer%)回撤限价"},
+    "strategy.pullback_ma": {"value": 10, "category": "strategy", "description": "回撤限价参考均线（10/20）"},
+    "strategy.pullback_buffer_pct": {"value": 1.0, "category": "strategy", "description": "回撤限价 = MA×(1+buffer%)"},
+    "strategy.require_trend": {"value": "off", "category": "strategy", "description": "要求 收盘>MA20>MA60 且 MA20 上行"},
+    "strategy.require_macd_nonneg": {"value": "off", "category": "strategy", "description": "要求 MACD 柱>=0"},
+    "strategy.max_run10_pct": {"value": 0.0, "category": "strategy", "description": "10日涨幅上限（0=不检查）"},
+    "strategy.max_dist_ma20_pct": {"value": 0.0, "category": "strategy", "description": "收盘高于MA20上限%（0=不检查）"},
+    "strategy.near_high_pct": {"value": 0.0, "category": "strategy", "description": "距20日高点不足该%视为追高（0=不检查）"},
+    "strategy.negative_news_veto_days": {"value": 0, "category": "strategy", "description": "近N个交易日个股利空一票否决（0=只看本次run）"},
+    "strategy.exit_on_ma20_break": {"value": "off", "category": "strategy", "description": "收盘跌破MA20或MA20拐头离场"},
+    "strategy.trail_enabled": {"value": "on", "category": "strategy", "description": "移动止盈开关"},
     "ai_mode.pipeline_main": {"value": "manual", "category": "ai_mode", "description": "主流程分析模式（manual；api 已永久停用）"},
     "ai_mode.live_advice": {"value": "manual", "category": "ai_mode", "description": "实盘运营建议模式（manual；api 已永久停用）"},
     "ai_mode.phase_c": {"value": "manual", "category": "ai_mode", "description": "收盘复盘模式（manual；api 已永久停用）"},
@@ -501,3 +513,4 @@ def get_effective_scoring_thresholds(db: Session, run_id: Optional[int] = None) 
             }
 
     return {**current, "source": "current_config_fallback"}
+

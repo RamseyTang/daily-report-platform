@@ -1169,8 +1169,19 @@ def run_full_pipeline(
             try:
                 from app.services.quant_topn import is_quant_mode as _iqm
                 if _iqm(db):
-                    from app.services.short_strategy import apply_exit_rules, load_strategy
-                    _exits = apply_exit_rules(tracker, snapshot, analyzed_news, load_strategy(db))
+                    from app.services.short_strategy import (apply_exit_rules, load_strategy, price_features,
+                                                             recent_negative_codes)
+                    _scfg = load_strategy(db)
+                    _feat, _xneg = {}, set()
+                    _open = tracker.get_open_positions()
+                    _asof = _market_data_date or run.run_date
+                    if _open and _scfg.get("exit_on_ma20_break"):
+                        _feat = price_features(db, [p.get("code") for p in _open], _asof, snapshot)
+                    if _open and int(_scfg.get("negative_news_veto_days") or 0) > 0:
+                        _xneg = recent_negative_codes(db, [(p.get("code"), p.get("name")) for p in _open], _asof, 1,
+                                                      _scfg["negative_news_min_score"])
+                    _exits = apply_exit_rules(tracker, snapshot, analyzed_news, _scfg, features=_feat,
+                                              extra_negative_codes=_xneg)
                     for _x in _exits:
                         logger.info(f"  [策略离场] {_x['name']}({_x['code']}) @{_x['price']}: {_x['reason']}")
             except Exception as e:
@@ -1394,19 +1405,26 @@ def run_full_pipeline(
                     _top_n = 5
                 from app.services.short_strategy import load_strategy as _ls
                 _st = _ls(db)
-                _qcfg = {"top_n": _top_n, "position_pct": _st["position_pct"], "stop_loss_pct": _st["stop_loss_pct"],
-                         "sector_cap": _st["sector_cap"], "max_hold_days": _st["max_hold_days"],
-                         "entry_k_pct": _st["entry_k_pct"], "entry_valid_days": _st["entry_valid_days"],
-                         "max_run5_pct": _st["max_run5_pct"], "max_atr_pct": _st["max_atr_pct"],
-                         "signal_date": str(_market_data_date or run.run_date or "")}
+                _qcfg = {**_st, "top_n": _top_n, "signal_date": str(_market_data_date or run.run_date or "")}
                 try:
                     from app.services.short_strategy import price_features as _pfeat
-                    _pf = _pfeat(db, [d.get("code") for d in _details], _market_data_date or run.run_date)
+                    _pf = _pfeat(db, [d.get("code") for d in _details], _market_data_date or run.run_date, snapshot)
                 except Exception as e:
                     logger.warning(f"  [量化TopN] 价格特征计算失败（不过滤）: {e}")
                     _pf = {}
+                _neg = set()
+                try:
+                    from app.services.short_strategy import negative_codes_from_news, recent_negative_codes
+                    _pairs = [(d.get("code"), (d.get("info") or {}).get("name", "")) for d in _details]
+                    _neg = negative_codes_from_news(analyzed_news, [{"code": c, "name": n} for c, n in _pairs],
+                                                    _st["negative_news_min_score"])
+                    if int(_st.get("negative_news_veto_days") or 0) > 0:
+                        _neg |= recent_negative_codes(db, _pairs, _market_data_date or run.run_date,
+                                                      int(_st["negative_news_veto_days"]), _st["negative_news_min_score"])
+                except Exception as e:
+                    logger.warning(f"  [量化TopN] 利空否决计算失败（不否决）: {e}")
                 rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map,
-                                        price_features=_pf)
+                                        price_features=_pf, negative_codes=_neg)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
             else:
                 rec_result = recommender.recommend_buys(
@@ -1437,6 +1455,19 @@ def run_full_pipeline(
                         logger.info(f"  [待买区归档] {len(archived)} 只超期未触发，已归档")
                 except Exception as e:
                     logger.warning(f"  [待买区归档] 失败（不影响流程）: {e}")
+                # 顺势回撤：收盘后按最新 MA 重算买入价；趋势破坏/利空 -> 取消（归档，可逆）
+                try:
+                    from app.services.short_strategy import refresh_pullback_watchlist
+                    _rf = refresh_pullback_watchlist(tracker, db, _market_data_date or run.run_date, snapshot,
+                                                     analyzed_news=analyzed_news)
+                    if _rf.get("archived"):
+                        sync_archived_tracker_candidates(db, _rf["archived"])
+                    for _a in _rf.get("archived", []):
+                        logger.info(f"  [回撤买单取消] {_a.get('name')}({_a.get('code')}): {_a.get('archive_reason')}")
+                    for _u in _rf.get("updated", []):
+                        logger.info(f"  [回撤买单重算] {_u['name']}({_u['code']}) 限价{_u['buy_price']} 有效至{_u['valid_until']}")
+                except Exception as e:
+                    logger.warning(f"  [回撤买单复核] 失败（不影响流程）: {e}")
 
                 logger.info("  [待买/待卖区] 交易日不再由流程直接激活，交给盘中待触发监控执行")
 
@@ -1602,6 +1633,13 @@ def run_full_pipeline(
                     evidence_level=_evidence_level_from_rec(rec),
                     strategy_version=tracker_position_strategy_version(run.strategy_version or ""),
                 )
+                if watch_item and rec.get("entry_mode") == "pullback_ma":
+                    # 待买池显式展示：回撤限价、有效期、止损、离场规则
+                    watch_item = tracker.update_watchlist_item(
+                        watch_item.get("id", ""), buy_price=rec.get("buy_price"), valid_until=rec.get("valid_until"),
+                        exit_plan=rec.get("exit_plan"), entry_mode="pullback_ma", entry_trigger_type="pullback",
+                        hard_stop_loss=rec.get("stop_loss"),
+                    ) or watch_item
                 if watch_item:
                     live_candidate = upsert_live_trigger_candidate(db, watch_item, run_id=run.id)
                     _mark_buy_candidate(
@@ -3254,3 +3292,5 @@ def _backfill_prices_into_review(review_result: dict, snapshot: dict, tracker):
             p = _resolve(hold.get("code", ""))
             if p > 0:
                 hold["current_price"] = p
+
+

@@ -1058,6 +1058,7 @@ class PositionTracker:
             "horizon", "planned_min_trading_days", "planned_max_trading_days",
             "review_interval_trading_days", "hard_stop_loss", "soft_stop_loss",
             "thesis_invalidation", "max_total_position_pct",
+            "buy_price", "valid_until", "exit_plan", "entry_mode",
         }
         for item in self._data.get("watchlist", []):
             if item.get("id") != item_id:
@@ -2445,3 +2446,4 @@ class PositionTracker:
                 f"累计{_nf(stats.get('total_return',0)):+.2f}%"
             )
         return "\n".join(lines) if lines else "暂无持仓记录"
+

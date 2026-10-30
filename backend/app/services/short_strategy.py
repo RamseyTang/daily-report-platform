@@ -6,7 +6,14 @@
 - 移动止盈：最高价曾较成本涨 8% 及以上后，收盘较最高价回撤 4% 及以上
 - 最长持有 10 个交易日
 - 利空新闻（本次 run 中评分 >= 6.5、情绪利空、点名该股）/ 卖出信号 -> 离场
-每次平仓都记录 exit_reason_category：stop_loss / trailing_take_profit / max_hold / negative_news。
+每次平仓都记录 exit_reason_category：stop_loss / trailing_take_profit / max_hold / negative_news / trend_break。
+
+2026-10-30 顺势回撤（entry_mode=pullback_ma，由 system_config 的 strategy.* 键开启；代码默认值保持旧行为，
+删除这些键即回滚，见 scripts/takeover/rollback_config.py --tag p3）：
+- 入场：收盘>MA20>MA60 且 MA20 高于 5 日前（不抄底）；MACD 柱>=0；防追高（5/10 日涨幅、偏离 MA20、
+  距 20 日高点、ATR%）；近 N 日个股利空（>=6.5）一票否决。新闻只做否决与排序，不单独构成买入理由。
+- 买入价 = MA10×(1+1%) 的回撤限价，有效 5 个交易日；每日收盘后按最新 MA10 重算，趋势破坏或出现利空即取消。
+- 离场：收盘较成本 -6% 止损；收盘跌破 MA20 或 MA20 拐头；新利空；持有 5 个交易日到期。不使用移动止盈。
 """
 from __future__ import annotations
 
@@ -27,6 +34,18 @@ STRATEGY_DEFAULTS = {
     "entry_valid_days": 3,           # 有效交易日数（信号次日起算），过期作废
     "max_run5_pct": 15.0,            # 5 日涨幅超过则不推荐
     "max_atr_pct": 10.0,             # ATR(14)/收盘 超过（约候选前10%）则不推荐
+    # ── 顺势回撤（2026-10-30）；以下默认值 = 关闭，保持旧行为 ──
+    "entry_mode": "limit_k",         # limit_k：收盘×(1-k%)；pullback_ma：MA×(1+buffer%)
+    "pullback_ma": 10,
+    "pullback_buffer_pct": 1.0,
+    "require_trend": False,          # 收盘>MA20>MA60 且 MA20 上行
+    "require_macd_nonneg": False,    # MACD 柱（DIF-DEA）>= 0
+    "max_run10_pct": 0.0,            # 0 = 不检查
+    "max_dist_ma20_pct": 0.0,        # 收盘高于 MA20 超过则不推荐；0 = 不检查
+    "near_high_pct": 0.0,            # 收盘距 20 日最高不足该百分比视为追高；0 = 不检查
+    "negative_news_veto_days": 0,    # 近 N 个交易日个股利空一票否决；0 = 只看本次 run
+    "exit_on_ma20_break": False,     # 收盘跌破 MA20 或 MA20 拐头 -> 离场
+    "trail_enabled": True,           # 移动止盈开关
 }
 STRATEGY_KEYS = {k: f"strategy.{k}" for k in STRATEGY_DEFAULTS}
 
@@ -35,6 +54,7 @@ EXIT_LABELS = {
     "trailing_take_profit": "移动止盈",
     "max_hold": "持有到期",
     "negative_news": "利空新闻/卖出信号",
+    "trend_break": "趋势破坏（破MA20）",
 }
 
 
@@ -56,7 +76,9 @@ def load_strategy(db=None) -> Dict:
             v = get_config(db, key)
             if v is None or v == "":
                 continue
-            if isinstance(STRATEGY_DEFAULTS[k], bool):
+            if isinstance(STRATEGY_DEFAULTS[k], str):
+                cfg[k] = str(v).strip()
+            elif isinstance(STRATEGY_DEFAULTS[k], bool):
                 cfg[k] = str(v).strip().lower() in ("1", "true", "on", "yes")
             elif isinstance(STRATEGY_DEFAULTS[k], int):
                 cfg[k] = int(_num(v, STRATEGY_DEFAULTS[k]))
@@ -110,8 +132,9 @@ def apply_sector_cap(items: Iterable[Dict], top_n: int, cap: int, key=sector_of)
 
 
 def exit_decision(entry: float, close: float, peak: float, days_held: int, *,
-                  negative_news: bool = False, cfg: Optional[Dict] = None) -> Optional[Dict]:
-    """按收盘价判断是否离场；按优先级 止损 > 移动止盈 > 利空 > 到期。"""
+                  negative_news: bool = False, cfg: Optional[Dict] = None,
+                  features: Optional[Dict] = None) -> Optional[Dict]:
+    """按收盘价判断是否离场；优先级 止损 > 移动止盈(若启用) > 利空 > 趋势破坏(若启用) > 到期。"""
     c = cfg or STRATEGY_DEFAULTS
     entry, close = _num(entry), _num(close)
     peak = max(_num(peak), close)
@@ -120,13 +143,19 @@ def exit_decision(entry: float, close: float, peak: float, days_held: int, *,
     ret = (close / entry - 1) * 100
     if ret <= -abs(c["stop_loss_pct"]) + 1e-9:
         return {"category": "stop_loss", "reason": f"硬止损：收盘较成本 {ret:.2f}%（阈值 -{c['stop_loss_pct']:g}%）"}
-    if (peak / entry - 1) * 100 >= c["trail_activate_pct"] - 1e-9:
+    if c.get("trail_enabled", True) and (peak / entry - 1) * 100 >= c["trail_activate_pct"] - 1e-9:
         dd = (close / peak - 1) * 100
         if dd <= -abs(c["trail_pullback_pct"]) + 1e-9:
             return {"category": "trailing_take_profit",
                     "reason": f"移动止盈：最高 +{(peak / entry - 1) * 100:.2f}% 后回撤 {dd:.2f}%"}
     if negative_news and c.get("exit_on_negative_news", True):
         return {"category": "negative_news", "reason": "利空新闻/卖出信号离场"}
+    f = features or {}
+    if c.get("exit_on_ma20_break") and f.get("ma20"):
+        if close < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"]):
+            return {"category": "trend_break",
+                    "reason": f"趋势破坏：收盘 {close:.2f} / MA20 {f['ma20']:.2f}"
+                              + ("（MA20 拐头向下）" if f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"] else "")}
     if int(days_held or 0) >= int(c["max_hold_days"]):
         return {"category": "max_hold", "reason": f"持有 {int(days_held)} 个交易日到期（上限 {int(c['max_hold_days'])}）"}
     return None
@@ -150,18 +179,20 @@ def negative_codes_from_news(analyzed_news: Iterable[Dict], positions: Iterable[
 
 
 def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[Dict] = None,
-                     sell_signal_codes: Iterable[str] = ()) -> List[Dict]:
+                     sell_signal_codes: Iterable[str] = (), features: Optional[Dict[str, Dict]] = None,
+                     extra_negative_codes: Iterable[str] = ()) -> List[Dict]:
     """模拟盘：按收盘价对所有持仓执行统一离场规则，直接平仓并记录原因。"""
     c = cfg or STRATEGY_DEFAULTS
     positions = tracker.get_open_positions()
-    neg = negative_codes_from_news(analyzed_news or [], positions, c["negative_news_min_score"]) | set(sell_signal_codes or [])
+    neg = (negative_codes_from_news(analyzed_news or [], positions, c["negative_news_min_score"])
+           | set(sell_signal_codes or []) | set(extra_negative_codes or []))
     closed = []
     for p in positions:
         code = str(p.get("code") or "")
         q = (snapshot or {}).get(code) or {}
         close = _num(q.get("price")) or _num(p.get("current_price"))
         d = exit_decision(p.get("entry_price"), close, p.get("highest_price"), p.get("days_held") or 0,
-                          negative_news=code in neg, cfg=c)
+                          negative_news=code in neg, cfg=c, features=(features or {}).get(code))
         if not d:
             continue
         res = tracker.close_position(p["id"], close, d["reason"], exit_reason_category=d["category"])
@@ -184,32 +215,198 @@ def add_trading_days(start, n: int):
     return d
 
 
-def price_features(db, codes: Iterable[str], as_of) -> Dict[str, Dict]:
-    """候选的 5 日涨幅 / ATR%（只用 <= as_of 的日 K，不复权优先）。"""
+def _ema(xs: List[float], n: int) -> List[float]:
+    a, out = 2 / (n + 1), []
+    for i, v in enumerate(xs):
+        out.append(v if i == 0 else a * v + (1 - a) * out[-1])
+    return out
+
+
+def compute_features(bars: List[tuple]) -> Optional[Dict]:
+    """bars: [(high, low, close), ...] 时间升序（最后一根 = 信号日）。只用传入数据，无前视。"""
+    if len(bars) < 6:
+        return None
+    closes = [b[2] for b in bars]
+    trs, prev = [], None
+    for h, l, cl in bars[-20:]:
+        trs.append(max(h - l, abs(h - prev), abs(l - prev)) if prev else h - l); prev = cl
+    atr = sum(trs[-14:]) / len(trs[-14:])
+    close = closes[-1]
+    ma = lambda n, end=None: (sum(closes[len(closes) - n - (end or 0):len(closes) - (end or 0)]) / n
+                              if len(closes) >= n + (end or 0) else None)
+    out = {"close": close, "run5": (close / closes[-6] - 1) * 100,
+           "run10": (close / closes[-11] - 1) * 100 if len(closes) >= 11 else None,
+           "atr_pct": atr / close * 100 if close else None,
+           "ma10": ma(10), "ma20": ma(20), "ma60": ma(60), "ma20_prev5": ma(20, 5),
+           "hh20": max(b[0] for b in bars[-20:])}
+    if len(closes) >= 35:
+        dif = [x - y for x, y in zip(_ema(closes, 12), _ema(closes, 26))]
+        out["macd_hist"] = dif[-1] - _ema(dif, 9)[-1]
+    else:
+        out["macd_hist"] = None
+    out["trend"] = bool(out["ma20"] and out["ma60"] and out["ma20_prev5"] and close > out["ma20"] > out["ma60"]
+                        and out["ma20"] > out["ma20_prev5"])
+    return out
+
+
+def price_features(db, codes: Iterable[str], as_of, snapshot: Optional[Dict] = None) -> Dict[str, Dict]:
+    """候选的 5/10 日涨幅、ATR%、MA10/20/60、MACD 柱、20 日高点（只用 <= as_of 的日 K，不复权优先）。
+    若 as_of 当日日 K 尚未入库而 snapshot 有收盘价，则以快照收盘补一根（高低价取收盘）。"""
     from sqlalchemy import text
     out: Dict[str, Dict] = {}
     pri = {"unadjusted": 0, "legacy_unknown": 1, "qfq": 2}
+    as_of = str(as_of)[:10]
     for code in {str(c) for c in codes if c}:
         rows = db.execute(text(
             "select date, high, low, close, adjustment_basis from stock_klines where code=:c and date<=:d "
-            "and is_active=1 order by date desc limit 60"), {"c": code, "d": str(as_of)}).fetchall()
+            "and is_active=1 order by date desc limit 150"), {"c": code, "d": as_of}).fetchall()
         by_d = {}
         for d, h, l, cl, b in rows:
+            if not cl:
+                continue
             if d not in by_d or pri.get(b, 9) < by_d[d][3]:
-                by_d[d] = (h, l, cl, pri.get(b, 9))
-        bars = [by_d[d] for d in sorted(by_d)][-20:]
-        if len(bars) < 6:
-            continue
-        trs, prev = [], None
-        for h, l, cl, _ in bars:
-            trs.append(max(h - l, abs(h - prev), abs(l - prev)) if prev else h - l); prev = cl
-        atr = sum(trs[-14:]) / len(trs[-14:])
-        close = bars[-1][2]
-        out[code] = {"run5": (close / bars[-6][2] - 1) * 100, "atr_pct": atr / close * 100 if close else None}
+                by_d[d] = (h or cl, l or cl, cl, pri.get(b, 9))
+        snap_px = _num(((snapshot or {}).get(code) or {}).get("price"))
+        if as_of not in by_d and snap_px > 0:
+            by_d[as_of] = (snap_px, snap_px, snap_px, 0)
+        bars = [by_d[d][:3] for d in sorted(by_d)][-120:]
+        f = compute_features(bars)
+        if f:
+            out[code] = f
     return out
 
+
+def entry_filter_reason(f: Optional[Dict], cfg: Optional[Dict] = None) -> str:
+    """顺势 + 防追高检查；返回排除原因（空串 = 通过）。"""
+    c = cfg or STRATEGY_DEFAULTS
+    if not f:
+        return "no_price_history" if c.get("require_trend") else ""
+    if f.get("run5") is not None and c.get("max_run5_pct") and f["run5"] > float(c["max_run5_pct"]):
+        return "run_up_5d"
+    if f.get("run10") is not None and c.get("max_run10_pct") and f["run10"] > float(c["max_run10_pct"]):
+        return "run_up_10d"
+    if f.get("atr_pct") is not None and c.get("max_atr_pct") and f["atr_pct"] > float(c["max_atr_pct"]):
+        return "high_volatility"
+    if c.get("require_trend") and not f.get("trend"):
+        return "not_uptrend"
+    if c.get("max_dist_ma20_pct") and f.get("ma20") and (f["close"] / f["ma20"] - 1) * 100 > float(c["max_dist_ma20_pct"]):
+        return "too_far_above_ma20"
+    if c.get("near_high_pct") and f.get("hh20") and f["close"] >= f["hh20"] * (1 - float(c["near_high_pct"]) / 100):
+        return "near_20d_high"
+    if c.get("require_macd_nonneg") and (f.get("macd_hist") is None or f["macd_hist"] < 0):
+        return "macd_negative"
+    return ""
+
+
+def pullback_buy_price(f: Dict, cfg: Optional[Dict] = None) -> float:
+    c = cfg or STRATEGY_DEFAULTS
+    ma = f.get(f"ma{int(c.get('pullback_ma') or 10)}") or f.get("ma10")
+    return round(_num(ma) * (1 + _num(c.get("pullback_buffer_pct"), 1.0) / 100), 2)
+
+
+def pullback_plan(f: Dict, cfg: Optional[Dict], signal_date, *, target_pct: float = 10.0) -> Dict:
+    """回撤限价单的全部字段（买入价 / 有效期 / 止损 / 目标 / 离场规则）。"""
+    c = cfg or STRATEGY_DEFAULTS
+    buy = pullback_buy_price(f, c)
+    low, guard = round(buy * 0.97, 2), round(buy * 0.98, 2)
+    stop = round(buy * (1 - _num(c["stop_loss_pct"]) / 100), 2)
+    valid_days = int(c.get("entry_valid_days") or 5)
+    valid_until = ""
+    try:
+        from datetime import date as _date
+        sd = _date.fromisoformat(str(signal_date)[:10])
+        valid_until = add_trading_days(sd, valid_days).isoformat()
+    except Exception:
+        pass
+    n = int(c.get("pullback_ma") or 10)
+    exit_rule = (f"收盘较买入价-{_num(c['stop_loss_pct']):g}%（{stop}元）止损；收盘跌破MA20或MA20拐头离场；"
+                 f"出现评分≥{_num(c['negative_news_min_score']):g}利空离场；最长持有{int(c['max_hold_days'])}个交易日；不设移动止盈")
+    return {
+        "buy_price": buy, "valid_until": valid_until, "stop_loss": stop, "hard_stop_loss": stop,
+        "target_price": round(buy * (1 + target_pct / 100), 2),
+        "candidate_valid_days": valid_days + 1, "max_active_days": valid_days + 1, "entry_valid_days": valid_days,
+        "entry_mode": "pullback_ma",
+        "trigger_condition": (f"回撤限价：现价回落至{buy:.2f}元及以下（MA{n}×{1 + _num(c.get('pullback_buffer_pct'), 1.0) / 100:g}），"
+                              f"有效至{valid_until or str(valid_days) + '个交易日'}"),
+        "trigger_rule": {
+            "trigger_type": "pullback", "price_min": low, "price_max": buy, "confirm_required": True,
+            "confirm_condition": f"连续15分钟不破{guard:.2f}元", "max_chase_pct": 3.0, "version": 2,
+            "source": "quant_topn_pullback_ma", "buy_price": buy, "valid_until": valid_until,
+        },
+        "invalidate_condition": f"收盘跌破MA20或MA20拐头、出现利空（≥{_num(c['negative_news_min_score']):g}）即取消；收盘跌破{stop}元止损",
+        "exit_plan": (f"回撤限价{buy:.2f}元买入（MA{n}×1.01，有效至{valid_until}，不追高）；{exit_rule}；"
+                      f"参考目标{round(buy * (1 + target_pct / 100), 2)}元（仅参考，不作止盈）"),
+    }
+
+
+def recent_negative_codes(db, items: Iterable[tuple], as_of, days: int, min_score: float = 6.5) -> set:
+    """近 days 个交易日（按日历约 days*7/5+2 天）内点名该股、评分>=min_score 的利空新闻。只读。"""
+    from datetime import date as _date, timedelta
+    from sqlalchemy import text
+    items = [(str(c), str(n or "")) for c, n in items if c]
+    if not items or int(days or 0) <= 0:
+        return set()
+    end = _date.fromisoformat(str(as_of)[:10])
+    start = end - timedelta(days=int(days) * 7 // 5 + 2)
+    rows = db.execute(text(
+        "select title, coalesce(brief,'') from analyzed_news where score>=:s and sentiment in ('利空','negative','bearish') "
+        "and substr(coalesce(pub_time, created_at),1,10) between :a and :b"),
+        {"s": float(min_score), "a": start.isoformat(), "b": end.isoformat()}).fetchall()
+    out = set()
+    for title, brief in rows:
+        text_ = f"{title or ''} {brief}"
+        for code, name in items:
+            if code in text_ or (len(name) >= 2 and name in text_):
+                out.add(code)
+    return out
+
+
+def refresh_pullback_watchlist(tracker, db, as_of, snapshot: Optional[Dict] = None, cfg: Optional[Dict] = None,
+                               analyzed_news=None) -> Dict[str, List[Dict]]:
+    """收盘后复核回撤买单：趋势破坏或出现利空 -> 归档（可逆，不删除）；否则按最新 MA 重算买入价/止损。
+    有效期按原推荐日计算，不因重算顺延。只处理新建仓候选。"""
+    c = cfg or load_strategy(db)
+    if c.get("entry_mode") != "pullback_ma":
+        return {"archived": [], "updated": []}
+    items = [w for w in tracker.get_watchlist()
+             if w.get("status") in ("watching", "price_deviated", "blocked") and not w.get("is_add_position")]
+    if not items:
+        return {"archived": [], "updated": []}
+    feats = price_features(db, [w.get("code") for w in items], as_of, snapshot)
+    pairs = [(w.get("code"), w.get("name")) for w in items]
+    neg = recent_negative_codes(db, pairs, as_of, max(1, int(c.get("negative_news_veto_days") or 1)),
+                                c["negative_news_min_score"])
+    neg |= negative_codes_from_news(analyzed_news or [], items, c["negative_news_min_score"])
+    archived, updated = [], []
+    for w in items:
+        code = str(w.get("code") or "")
+        f = feats.get(code)
+        reason = ""
+        if code in neg:
+            reason = f"回撤买单取消：近期出现评分≥{_num(c['negative_news_min_score']):g}的利空新闻"
+        elif f and f.get("ma20") and (f["close"] < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"])):
+            reason = f"回撤买单取消：趋势破坏（收盘{f['close']:.2f}，MA20 {f['ma20']:.2f}）"
+        elif f and c.get("require_trend") and not f.get("trend"):
+            reason = "回撤买单取消：不满足 收盘>MA20>MA60 且 MA20 上行"
+        if reason:
+            a = tracker.archive_watchlist_item(w.get("id", ""), reason, price=(f or {}).get("close") or 0.0)
+            if a:
+                archived.append(a)
+            continue
+        if not f or not f.get("ma10"):
+            continue
+        plan = pullback_plan(f, c, w.get("recommend_date") or w.get("added_date") or as_of)
+        fields = {k: plan[k] for k in ("trigger_condition", "trigger_rule", "stop_loss", "hard_stop_loss", "target_price",
+                                       "candidate_valid_days", "max_active_days", "invalidate_condition",
+                                       "buy_price", "valid_until", "exit_plan", "entry_mode")}
+        fields["entry_trigger_type"] = "pullback"
+        u = tracker.update_watchlist_item(w.get("id", ""), **fields)
+        if u:
+            updated.append({"code": code, "name": w.get("name", ""), **{k: plan[k] for k in ("buy_price", "valid_until", "stop_loss")}})
+    return {"archived": archived, "updated": updated}
 
 def max_positions_reached(open_positions: List[Dict], code: str, cfg: Optional[Dict] = None) -> bool:
     c = cfg or STRATEGY_DEFAULTS
     codes = {str(p.get("code") or "") for p in open_positions or []}
     return code not in codes and len(codes) >= int(c["max_positions"])
+

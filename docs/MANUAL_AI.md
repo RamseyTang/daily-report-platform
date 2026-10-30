@@ -27,7 +27,7 @@
    - 写入 analyzed_news（含被筛新闻）
    - 缓存 phase_a_done；run 状态 paused / after_news_scoring
    - 不推送钉钉
-6. `continue RUN_ID`：执行 Phase B（行情、因子、quant_topn Top5、模拟盘待触发池）
+6. `continue RUN_ID`：执行 Phase B（行情、因子、quant_topn Top5、模拟盘待触发池）。2026-10-30 起为顺势回撤：先复核旧待买单（按最新 MA10 重算限价，趋势破坏/利空归档），再按 趋势+MACD+防追高+利空否决 选候选，买入价=MA10×1.01、有效 5 个交易日；行情不在上升趋势时可能 0 只入池，属正常。命令不变
    - 不调用 LLM，不发钉钉
 
 API 等价：

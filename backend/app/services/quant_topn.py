@@ -31,6 +31,16 @@ DEFAULTS = {
     "max_run5_pct": 15.0,
     "max_atr_pct": 10.0,
     "signal_date": None,     # 信号日（行情日），用于计算 valid_until
+    # 顺势回撤（默认关闭 = 旧行为；由 strategy.* 配置开启，见 short_strategy）
+    "entry_mode": "limit_k",
+    "pullback_ma": 10,
+    "pullback_buffer_pct": 1.0,
+    "require_trend": False,
+    "require_macd_nonneg": False,
+    "max_run10_pct": 0.0,
+    "max_dist_ma20_pct": 0.0,
+    "near_high_pct": 0.0,
+    "negative_news_min_score": 6.5,
 }
 
 
@@ -88,6 +98,9 @@ def exclusion_reason(item: Dict, existing: set, max_change_pct: float) -> str:
 def build_rec(item: Dict, cfg: Dict) -> Dict:
     info = item.get("info") or {}
     price = _num(info.get("price"))
+    pf = item.get("_pf") or {}
+    if cfg.get("entry_mode") == "pullback_ma" and pf.get("ma10"):
+        return build_pullback_rec(item, cfg, pf)
     # 限价入场：买入价 P = 信号日收盘 × (1-k%)；只在价格回落到 P 及以下时成交，不立即买入
     buy = round(price * (1 - float(cfg["entry_k_pct"]) / 100), 2)
     low = round(buy * 0.97, 2)        # 跌穿 P 超过 3% 不再接（防急跌）
@@ -151,11 +164,53 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
     }
 
 
+def build_pullback_rec(item: Dict, cfg: Dict, pf: Dict) -> Dict:
+    """顺势回撤：买入价 = MA10×1.01 限价，有效 5 个交易日；新闻只做否决与排序。"""
+    from app.services.short_strategy import pullback_plan
+    info = item.get("info") or {}
+    plan = pullback_plan(pf, cfg, cfg.get("signal_date"), target_pct=float(cfg["target_pct"]))
+    reasons = "、".join(item.get("reasons") or [])
+    completeness = item.get("_completeness") or {"score": None, "missing": []}
+    tech = (f"收盘{pf['close']:.2f}>MA20 {pf['ma20']:.2f}>MA60 {pf['ma60']:.2f}，MA20上行，"
+            f"MACD柱{pf.get('macd_hist') or 0:+.3f}，5日{pf['run5']:+.1f}%")
+    return {
+        "code": item["code"],
+        "name": info.get("name", ""),
+        "sector": item.get("sector") or info.get("industry") or "",
+        "reason": f"顺势回撤：{tech}；新闻排序分{round(_num(item.get('_adj_score', item.get('score'))), 2)}（{reasons}）",
+        "catalyst": "新闻直连" if item.get("event_bucket") == "company_event" else "行业新闻共振",
+        "position_size": f"轻仓{int(cfg['position_pct'])}%",
+        "position_pct": cfg["position_pct"],
+        "holding_type": "短线≤5个交易日",
+        "target_price": plan["target_price"],
+        "stop_loss": plan["stop_loss"],
+        "buy_price": plan["buy_price"],
+        "valid_until": plan["valid_until"],
+        "entry_valid_days": plan["entry_valid_days"],
+        "candidate_valid_days": plan["candidate_valid_days"],
+        "max_active_days": plan["max_active_days"],
+        "entry_mode": "pullback_ma",
+        "trigger_condition": plan["trigger_condition"],
+        "trigger_rule": {**plan["trigger_rule"], "source": "quant_topn"},
+        "invalidate_condition": plan["invalidate_condition"],
+        "exit_plan": plan["exit_plan"],
+        "quant_score": round(_num(item.get("_adj_score", item.get("score"))), 3),
+        "raw_score": round(_num(item.get("score")), 3),
+        "data_completeness": completeness.get("score"),
+        "data_missing": completeness.get("missing"),
+        "event_bucket": item.get("event_bucket"),
+        "admission_source": "quant_topn",
+        "evidence_level": "S2" if item.get("event_bucket") == "company_event" else "S3",
+    }
+
+
 def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), config: Dict | None = None,
-               factor_map: Dict[str, Dict] | None = None, price_features: Dict[str, Dict] | None = None) -> Dict:
+               factor_map: Dict[str, Dict] | None = None, price_features: Dict[str, Dict] | None = None,
+               negative_codes: Iterable[str] = ()) -> Dict:
     cfg = dict(DEFAULTS)
     cfg.update({k: v for k, v in (config or {}).items() if v is not None})
     existing = {str(c) for c in existing_codes if c}
+    neg_codes = {str(c) for c in negative_codes or ()}
     excluded: Dict[str, int] = {}
     picks: List[Dict] = []
     eligible: List[Dict] = []
@@ -174,10 +229,12 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
         if not why and item["_adj_score"] < float(cfg["min_score"]):
             why = "below_min_score"
         pf = (price_features or {}).get(item.get("code")) or {}
-        if not why and pf.get("run5") is not None and cfg.get("max_run5_pct") and pf["run5"] > float(cfg["max_run5_pct"]):
-            why = "run_up_5d"
-        if not why and pf.get("atr_pct") is not None and cfg.get("max_atr_pct") and pf["atr_pct"] > float(cfg["max_atr_pct"]):
-            why = "high_volatility"
+        if not why and str(item.get("code")) in neg_codes:
+            why = "negative_news"
+        if not why:
+            from app.services.short_strategy import entry_filter_reason
+            why = entry_filter_reason(pf or None, cfg) if (pf or cfg.get("require_trend")) else ""
+        item["_pf"] = pf
         if why:
             excluded[why] = excluded.get(why, 0) + 1
             continue
@@ -189,7 +246,9 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
         excluded["sector_cap"] = len(capped)
     return {
         "buy_recommendations": picks,
-        "market_view": "量化TopN模式：按新闻+行情综合分排序（数据缺口降权），模拟盘执行",
+        "market_view": ("顺势回撤模式：趋势+防追高+MACD过滤，新闻只做否决与排序，MA10×1.01 限价、有效5日，模拟盘执行"
+                        if cfg.get("entry_mode") == "pullback_ma" else
+                        "量化TopN模式：按新闻+行情综合分排序（数据缺口降权），模拟盘执行"),
         "sector_focus": sorted({p["sector"] for p in picks if p.get("sector")}),
         "risk_warning": "规则化选股，非投资建议；实盘自动执行保持暂停",
         "admission_mode": "quant_topn",
@@ -207,3 +266,4 @@ def rule_report(analyzed_news: List[Dict]):
     summary = [{"title": "今日高分资讯", "content": lines or "无"}]
     risks = [{"level": "中", "risk": "规则化报告未经 LLM 综合研判", "suggestion": "以模拟盘结果为准，非投资建议"}]
     return summary, risks, []
+

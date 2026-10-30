@@ -1,4 +1,4 @@
-﻿r"""多周期（短/中/长）时点一致回测：新闻 + 指标，顺势回撤入场。
+r"""多周期（短/中/长）时点一致回测：新闻 + 指标，顺势回撤入场。
 
 只读数据库；不联网、不调 LLM、不发通知。输出 backend/reports/backtest/multihorizon_*（gitignore）。
 用法（backend 目录）：
@@ -78,8 +78,18 @@ def indicators(o, h, l, c):
     hh20 = rolling_max(h, 20)
     ma20_5 = np.insert(ma20, 0, [np.nan] * 5)[:len(c)]
     trend = (c > ma20) & (ma20 > ma60) & (ma20 > ma20_5)
+    dif = ema(c, 12) - ema(c, 26)
+    macd_hist = dif - ema(dif, 9)
     return dict(ma10=ma10, ma20=ma20, ma60=ma60, atrp=atrp, ret5=ret5, ret10=ret10, hh20=hh20,
-                ma20_5=ma20_5, trend=trend)
+                ma20_5=ma20_5, trend=trend, dif=dif, macd_hist=macd_hist)
+
+
+def ema(x, n):
+    out = np.empty(len(x))
+    a = 2 / (n + 1)
+    for i, v in enumerate(x):
+        out[i] = v if i == 0 else a * v + (1 - a) * out[i - 1]
+    return out
 
 
 def anti_chase_ok(ind, i, *, max_ret5=0.12, max_ret10=0.20, max_dist=0.12, max_atr=0.06):
@@ -193,7 +203,8 @@ def rolling_any_max(arr, lb):
 
 
 def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, horizon, stop, news_th, news_lb,
-                   start, end):
+                   start, end, macd=False, near_high=False, close_stop=False, cancel_ma20_down=False,
+                   trend_exit_close=False):
     ix, o, h, l, c, _ = S
     n = len(ix)
     use_news = variant in ("a", "c", "d")
@@ -212,6 +223,10 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
                 & (c / ind["ma20"] - 1 <= 0.12) & (ind["atrp"] <= 0.06)
             if not use_news:
                 mask &= h >= ind["hh20"] * 0.999
+            if macd:                # MACD 柱不为负（DIF >= DEA）
+                mask &= ind["macd_hist"] >= 0
+            if near_high:           # 收盘距 20 日最高 <3% 视为追高
+                mask &= c < ind["hh20"] * 0.97
     gap = window if entry == "pullback" else news_lb
     if not use_news:
         gap = 10
@@ -234,6 +249,8 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
                     break
                 if use_ind and not (c[j - 1] > ind["ma20"][j - 1] > ind["ma60"][j - 1]):
                     break            # 趋势已坏 → 放弃（不抄底）
+                if cancel_ma20_down and ind["ma20"][j - 1] < ind["ma20_5"][j - 1]:
+                    break
                 sig_high = max(sig_high, h[j - 1])
                 lvl = pullback_level(pb_kind, ind, j, sig_high)
                 if l[j] <= lvl and h[j] != l[j]:
@@ -252,13 +269,19 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
                 if pending:
                     exit_j, exit_p, why = j, o[j], pending
                     break
-                if l[j] <= stop_p:
+                if close_stop and c[j] <= stop_p:
+                    exit_j, exit_p, why = j, c[j], "stop"
+                    break
+                if not close_stop and l[j] <= stop_p:
                     exit_j, exit_p, why = j, min(o[j], stop_p), "stop"
+                    break
+                if trend_exit_close and (c[j] < ind["ma20"][j] or ind["ma20"][j] < ind["ma20_5"][j]):
+                    exit_j, exit_p, why = j, c[j], "trend_break"     # 模拟盘口径：收盘判定、收盘价离场
                     break
                 if j - fill_j + 1 >= horizon:
                     exit_j, exit_p, why = j, c[j], "time"
                     break
-            elif c[j] <= stop_p:
+            elif c[j] <= stop_p and not close_stop:
                 pending = "stop"         # T+1：当日不可卖
             if pending is None and (c[j] < ind["ma20"][j] or ind["ma20"][j] < ind["ma20_5"][j]):
                 pending = "trend_break"
@@ -312,6 +335,7 @@ def metrics(trades, signals, unfilled):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2025-01-01")
+    ap.add_argument("--final", action="store_true", help="只跑模拟盘最终规则（短线 d + MA10 回踩）及 MACD/近高过滤对照")
     args = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
@@ -335,6 +359,30 @@ def main():
             arrays[code] = (S, prepare(code, nm.get(code, ""), S, news_pos, news_neg))
     print("stocks", len(arrays), "cal", cal[0], cal[-1], len(cal), flush=True)
 
+    if args.final:
+        periods = {"IS": ("2026-04-01", "2026-06-30"), "OOS": ("2026-07-01", "2026-10-29")}
+        out = []
+        for th in (6.5, 8.0):
+            for macd, near_high, tclose in ((False, False, False), (True, False, False), (False, True, False),
+                                            (True, True, False), (True, True, True)):
+                if True:
+                    for pname, (s, e) in periods.items():
+                        T, sig, unf = [], 0, 0
+                        for code, (S, ind) in arrays.items():
+                            if not ind["pos"].any():
+                                continue
+                            t, a, u = simulate_stock(S, ind, cal_pos, bench, variant="d", entry="pullback", pb_kind="ma10",
+                                                     window=5, horizon=5, stop=0.06, news_th=th, news_lb=3, start=s,
+                                                     end=e, macd=macd, near_high=near_high, close_stop=True,
+                                                     cancel_ma20_down=True, trend_exit_close=tclose)
+                            T += t; sig += a; unf += u
+                        m = metrics(T, sig, unf)
+                        m.update(news_th=th, macd=macd, near_high=near_high, trend_exit_close=tclose, period=pname)
+                        out.append(m)
+                        print(json.dumps(m, ensure_ascii=False, default=float), flush=True)
+        json.dump(out, open(os.path.join(OUT, "multihorizon_final.json"), "w", encoding="utf-8"), ensure_ascii=False,
+                  indent=1, default=float)
+        return
     periods = {"IS": ("2026-04-01", "2026-06-30"), "OOS": ("2026-07-01", "2026-10-29")}
     ind_periods = {"IS": ("2025-04-01", "2025-12-31"), "OOS": ("2026-01-01", "2026-10-29")}
     grid = []
@@ -376,6 +424,10 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
 
 
 

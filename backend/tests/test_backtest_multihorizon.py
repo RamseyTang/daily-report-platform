@@ -1,4 +1,4 @@
-﻿import importlib.util, os
+import importlib.util, os
 import numpy as np
 
 _p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "backtest_multihorizon.py")

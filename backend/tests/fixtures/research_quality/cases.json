@@ -1,0 +1,12 @@
+{
+  "reviewer": "synthetic-design-labels-require-human-signoff",
+  "cases": [
+    {"id":"formal_policy","title":"Mortgage subsidy formalized","content":{"entity":"mortgage subsidy","status":"formal","source":"official notice","effective_date":"2026-09-29","negation":"not merely under study"}},
+    {"id":"old_repost","title":"Mortgage subsidy under study","content":{"entity":"mortgage subsidy","status":"old news repost","source":"media","event_date":"2026-09-23","published_date":"2026-09-30","negation":"not new formal policy"}},
+    {"id":"region_units","title":"Land deposit rules","content":{"Shanghai":{"amount":3,"unit":"percent"},"Beijing":{"amount":1,"unit":"percent"},"bond":{"amount":20,"unit":"CNY 100 million","status":"issued"},"registration":{"amount":50,"unit":"CNY 100 million","status":"registered, not issued"}}},
+    {"id":"cross_day","title":"Next morning review","content":{"market_date":"2026-09-29","analysis_date":"2026-09-30","price_time":"2026-09-29T16:14:44+08:00","source":"snapshot","price":5.84}},
+    {"id":"paused_live","title":"User paused live account","content":{"account_scope":"live","status":"user_paused","orders":[],"tracker_independent":true}},
+    {"id":"missing_data","title":"Market and financial gaps","content":{"market_data":null,"status":"missing","financial_period":"2026-Q1","financial_status":"stale","holding_news":"not found"}},
+    {"id":"negation","title":"Issuer has not issued new bonds","content":{"status":"not issued","source":"issuer","event_date":"2026-09-29"}}
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "research-pair-series-v1",
+  "pairs": [
+    {
+      "index": 0,
+      "status": "pending",
+      "missing": [
+        "bundle",
+        "labels",
+        "baseline",
+        "trial"
+      ]
+    },
+    {
+      "index": 1,
+      "status": "pending",
+      "missing": [
+        "bundle",
+        "labels",
+        "baseline",
+        "trial"
+      ]
+    },
+    {
+      "index": 2,
+      "status": "pending",
+      "missing": [
+        "bundle",
+        "labels",
+        "baseline",
+        "trial"
+      ]
+    }
+  ],
+  "passed_unique_inputs": 0,
+  "passed_market_dates": 0,
+  "usage_of_passed_pairs": null,
+  "token_delta_trial_minus_baseline": null,
+  "independent_forward_runs_verified": false,
+  "production_promotion": false,
+  "notice": "Counts do not prove independent forward runs, actual reading or billing savings. Usage is supplied evidence, not independently metered here."
+}

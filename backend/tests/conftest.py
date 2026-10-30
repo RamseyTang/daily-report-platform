@@ -4,6 +4,7 @@
 """
 
 import os
+import json
 import sys
 import tempfile
 import pytest
@@ -15,6 +16,7 @@ os.environ.setdefault("BEARER_TOKEN", "test-bearer")
 os.environ.setdefault("BASE_URL", "https://example.test/v1")
 os.environ.setdefault("MODEL_NAME", "test-model")
 os.environ["DAILY_KLINE_SYNC_ENABLED"] = "0"
+os.environ["RESEARCH_OBSERVER_ENABLED"] = "0"
 
 # 用临时目录 + 内存 sqlite，避免污染开发库
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"daily_report_test_{os.getpid()}.db")
@@ -64,6 +66,33 @@ def app_module():
 def isolate_runtime_coordination_files(monkeypatch, tmp_path):
     """Tests must not share state or host locks with a running development service."""
     from app.services import daily_kline_sync, trigger_monitor
+    from app.services import research_watch_daily
+    from app.services import live_account_lock
+    from app.services.pipeline import cache
+    from app.repositories import position_repo
+    import importlib
+
+    monkeypatch.setattr(research_watch_daily, "ROOT", tmp_path / "research_watch.sqlite3")
+    monkeypatch.setattr(live_account_lock, "_LOCK_FILE", str(tmp_path / "live_account.lock"))
+
+    monkeypatch.setattr(cache, "AI_CACHE_DIR", str(tmp_path / "ai_cache"))
+    monkeypatch.setattr(cache, "STAGE_CACHE_DIR", str(tmp_path / "stage_cache"))
+    trigger_monitor.init_legacy_path()
+    test_positions = tmp_path / "default_tracker" / "positions.json"
+    test_positions.parent.mkdir()
+    test_positions.write_text(json.dumps(position_repo._empty()), encoding="utf-8")
+    # Both import names exist in legacy callers; isolate their persistence paths.
+    for module_name in ("tracker.position_tracker", "legacy.tracker.position_tracker"):
+        module = importlib.import_module(module_name)
+        monkeypatch.setattr(module, "POSITIONS_FILE", str(test_positions))
+    original_positions_file = position_repo._positions_file
+    production_positions_file = original_positions_file()
+
+    def isolated_positions_file():
+        configured = original_positions_file()
+        return str(test_positions) if configured == production_positions_file else configured
+
+    monkeypatch.setattr(position_repo, "_positions_file", isolated_positions_file)
 
     with daily_kline_sync._state_lock:
         previous = dict(daily_kline_sync._state)

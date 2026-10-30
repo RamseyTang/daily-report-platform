@@ -17,8 +17,9 @@ class StockBasicInfo(BaseModel):
     pe: float = 0
     pb: float = 0
     mkt_cap: float = 0
-    high_52w: float = 0
-    low_52w: float = 0
+    high_52w: Optional[float] = None
+    low_52w: Optional[float] = None
+    range_52w_quality: str = "untrusted_source"
 
 
 class AIVerdict(BaseModel):

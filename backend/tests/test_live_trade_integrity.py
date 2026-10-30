@@ -33,7 +33,7 @@ def test_concurrent_advice_acceptance_executes_only_once(
 
     codes = ["CNC001"]
     _clear_live_state(db, codes)
-    db.add(LiveAccount(id=1, name="并发账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="并发账户", initial_capital=100000, cash_balance=100000))
     advice = LiveAdvice(
         account_id=1,
         actions_json=json.dumps([{

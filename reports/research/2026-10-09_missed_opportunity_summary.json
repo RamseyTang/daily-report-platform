@@ -1,0 +1,248 @@
+{
+  "source_sha256": "e76fc826a853e4c69f6284f4a4a5ca291298115380951899e6631286a688c711",
+  "cutoff": "2026-10-08",
+  "rows": 480,
+  "unique_codes": 358,
+  "nonforced_rows": 467,
+  "unique_nonforced_codes": 355,
+  "verified_reference_returns": 320,
+  "scope": "reference_only_not_executable_not_independent_samples",
+  "batches": [
+    {
+      "run_id": 141,
+      "market_date": "2026-09-18",
+      "frozen_at": "2026-09-18 16:17:23.306362",
+      "nonforced": 77,
+      "missing_money": 0,
+      "missing_profit": 2,
+      "windows": {
+        "1": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "3": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "5": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    },
+    {
+      "run_id": 142,
+      "market_date": "2026-09-22",
+      "frozen_at": "2026-09-23 08:46:39.395977",
+      "nonforced": 78,
+      "missing_money": 78,
+      "missing_profit": 68,
+      "windows": {
+        "1": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "3": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "5": {
+          "count": 78,
+          "positive": 14,
+          "mean_pct": -4.6183,
+          "median_pct": -3.8200000000000003,
+          "targets": [
+            "2026-09-30"
+          ]
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    },
+    {
+      "run_id": 144,
+      "market_date": "2026-09-24",
+      "frozen_at": "2026-09-25 15:36:58.112914",
+      "nonforced": 78,
+      "missing_money": 0,
+      "missing_profit": 0,
+      "windows": {
+        "1": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "3": {
+          "count": 78,
+          "positive": 33,
+          "mean_pct": -0.9636,
+          "median_pct": -1.205,
+          "targets": [
+            "2026-09-30"
+          ]
+        },
+        "5": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    },
+    {
+      "run_id": 145,
+      "market_date": "2026-09-29",
+      "frozen_at": "2026-09-30 08:46:52.947089",
+      "nonforced": 78,
+      "missing_money": 78,
+      "missing_profit": 63,
+      "windows": {
+        "1": {
+          "count": 78,
+          "positive": 43,
+          "mean_pct": -0.1,
+          "median_pct": 0.25,
+          "targets": [
+            "2026-09-30"
+          ]
+        },
+        "3": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "5": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    },
+    {
+      "run_id": 146,
+      "market_date": "2026-09-30",
+      "frozen_at": "2026-10-07 13:32:29.737544",
+      "nonforced": 78,
+      "missing_money": 0,
+      "missing_profit": 1,
+      "windows": {
+        "1": {
+          "count": 78,
+          "positive": 21,
+          "mean_pct": -1.7101,
+          "median_pct": -1.2349999999999999,
+          "targets": [
+            "2026-10-08"
+          ]
+        },
+        "3": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "5": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    },
+    {
+      "run_id": 147,
+      "market_date": "2026-10-08",
+      "frozen_at": "2026-10-08 16:53:35.056510",
+      "nonforced": 78,
+      "missing_money": 0,
+      "missing_profit": 0,
+      "windows": {
+        "1": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "3": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "5": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        },
+        "10": {
+          "count": 0,
+          "positive": 0,
+          "mean_pct": null,
+          "median_pct": null,
+          "targets": []
+        }
+      }
+    }
+  ]
+}

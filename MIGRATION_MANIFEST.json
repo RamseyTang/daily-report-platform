@@ -1,0 +1,54 @@
+{
+  "package_format_version": 1,
+  "created_at": "2026-08-31T17:07:58+08:00",
+  "source_root_name": "daily_reportplatform",
+  "source_git_head": "8be4d1e0de0c3064f9ee2720da68b60a57420626",
+  "source_git_branch": "main",
+  "working_tree_included": true,
+  "secrets_included": true,
+  "git_history_bundle": "daily_reportplatform.git.bundle",
+  "database": {
+    "database_backup_seconds": 189.66,
+    "database_quick_check": "ok",
+    "database_schema_version": 43,
+    "database_table_count": 29,
+    "database_bytes": 2531192832
+  },
+  "tracker_state": {
+    "json_valid": true,
+    "open_count": 9,
+    "watchlist_count": 0,
+    "pending_sell_count": 11,
+    "closed_count": 23
+  },
+  "key_file_sha256": {
+    "backend/.env": "dc25c2fd5346dd6b9bcff2dcff51cf556076f02f1b834a22b194dc5391c64bd9",
+    "backend/data/daily_report.db": "bcffd219e7e47f3b6401600ca251a1f104156c37dc1305ef2ba2a9bf325906bb",
+    "backend/legacy/data/positions.json": "4421a9857f7ce36f5b4564234729c6baf567764b8962ba5a690a529bed0a3285",
+    "daily_reportplatform.git.bundle": "dc2912eb4afabc7d1eeeab9db410dca904d060a56edf2953b1e7c32040a3dae5"
+  },
+  "excluded_platform_artifacts": [
+    ".git (preserved as Git bundle)",
+    "backend/.venv",
+    "frontend/node_modules",
+    "frontend/dist",
+    ".run",
+    ".DS_Store",
+    "__pycache__",
+    ".pytest_cache",
+    "*.pyc",
+    "*.pyo",
+    "*.pid",
+    "*.lock",
+    "SQLite WAL/SHM sidecars"
+  ],
+  "verification": {
+    "backend_full_pytest": "passed",
+    "frontend_production_build": "passed",
+    "python_compileall": "passed",
+    "git_diff_check": "passed",
+    "git_bundle_verify": "passed"
+  },
+  "file_count_before_manifest": 25273,
+  "total_bytes_before_manifest": 17272127492
+}

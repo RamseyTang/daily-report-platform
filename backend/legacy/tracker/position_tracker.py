@@ -9,10 +9,10 @@ tracker/position_tracker.py
 """
 
 import json
+import hashlib
 import logging
 import math
 import os
-import fcntl
 import tempfile
 import threading
 import uuid
@@ -21,6 +21,8 @@ from datetime import datetime
 from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+from app.utils.file_lock import lock_file, unlock_file
 
 try:
     from .holding_horizon import (
@@ -109,7 +111,7 @@ def _locked_state(method):
             lock_path = f"{POSITIONS_FILE}.lock"
             os.makedirs(os.path.dirname(POSITIONS_FILE) or ".", exist_ok=True)
             with open(lock_path, "a+", encoding="utf-8") as lock_handle:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                lock_file(lock_handle)
                 state.mutation_depth = 1
                 state.defer_save = True
                 state.save_requested = False
@@ -124,7 +126,7 @@ def _locked_state(method):
                     state.defer_save = False
                     state.save_requested = False
                     state.mutation_depth = 0
-                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                    unlock_file(lock_handle)
     return wrapped
 
 
@@ -195,14 +197,18 @@ def _is_next_quote_exit_condition(value: str) -> bool:
 class PositionTracker:
     """买卖推荐追踪 & 收益率计算"""
 
-    def __init__(self):
+    def __init__(self, *, normalize=True):
         self._thread_state = threading.local()
         self._data = {}
-        self._normalize_and_save()
+        if normalize:
+            self._normalize_and_save()
+        else:
+            self._data = self._load()
 
     @_locked_state
     def _normalize_and_save(self) -> None:
-        if self._normalize_horizon_data():
+        changed = self._normalize_horizon_data()
+        if changed or (not os.path.exists(POSITIONS_FILE) and os.path.exists(_last_good_file())):
             self._save()
 
     def _normalize_horizon_data(self) -> bool:
@@ -254,9 +260,7 @@ class PositionTracker:
         backup_path = _last_good_file()
         if os.path.exists(backup_path):
             data = _load_valid_state(backup_path)
-            # A missing primary file is recoverable only from a validated last-good copy.
-            _atomic_write_state(POSITIONS_FILE, data)
-            logger.warning("[追踪] positions.json 缺失，已从 last-good 备份恢复")
+            # Recovery publication belongs to a locked mutation, never a read/preview.
             return data
         return {"open": [], "watchlist": [], "pending_sells": [], "closed": [], "history_stats": {}}
 
@@ -1857,8 +1861,8 @@ class PositionTracker:
                     "rejection_reason": reason,
                 }
 
-        # 同一持仓已有同类待处理项时更新旧项，而不是跳过。
-        # 这样复盘/手动 AI 的最新风控线能覆盖旧条件，同时仍避免重复待卖项刷屏。
+        # Ordinary rule changes create a new lifetime; automatic stop synchronization
+        # keeps its existing dedicated lifecycle.
         for item in self._data["pending_sells"]:
             same_reduce_target = True
             if is_reduce:
@@ -1885,6 +1889,28 @@ class PositionTracker:
                     )
                 )
             ):
+                if kind != "auto_stop_loss" and not item.get("auto_stop_loss"):
+                    same_rule = (
+                        str(item.get("trigger_condition") or "") == trigger_condition
+                        and bool(item.get("execute_on_next_quote")) == execute_on_next_quote
+                        and int(item.get("max_active_days") or 21) == int(max_active_days or 21)
+                        and all(item.get(key) == exit_policy.get(key) for key in (
+                            "early_exit_guard", "required_close_confirmations", "exit_reason_category"))
+                    )
+                    if same_rule:
+                        return item
+                    now = datetime.now().isoformat(timespec="microseconds")
+                    old = deepcopy(item)
+                    new_id = f"pending_sell_{code}_{uuid.uuid4().hex}"
+                    old.update(status="superseded", archived_at=now, archived_date=today,
+                               replaced_by=new_id, archive_reason="New pending recommendation")
+                    self._data.setdefault("pending_sells_archive", []).append(old)
+                    for key in list(item):
+                        if key.startswith(("replacement_", "exit_guard_", "last_trigger")) or key in {
+                            "trigger_rule", "trigger_eval_note", "last_eval", "last_eval_json", "unparseable_notified"}:
+                            item.pop(key, None)
+                    item.update(id=new_id, replaces=old["id"], rule_version=int(old.get("rule_version") or 1) + 1,
+                                effective_at=now, added_at=now, added_date=today)
                 item.setdefault("added_at", datetime.now().isoformat(timespec="microseconds"))
                 if exit_price_f > 0:
                     item["exit_price"] = exit_price_f
@@ -1951,6 +1977,66 @@ class PositionTracker:
         return item
 
     @_locked_state
+    def replace_pending_sell(self, item_id, *, trigger_rule, reason, idempotency_key,
+                             expected_version=1, max_active_days=21, dry_run=True):
+        """Atomically replace an explicit non-stop rule; never execute a trade here."""
+        from tracker.pending_sell_rules import validate_price_rule
+
+        rule = validate_price_rule(trigger_rule)
+        if not str(reason or "").strip() or not str(idempotency_key or "").strip():
+            raise ValueError("Replacement reason and idempotency key are required")
+        if type(max_active_days) is not int or not 1 <= max_active_days <= 60:
+            raise ValueError("Validity must be 1..60 trading days")
+        payload = dict(item_id=item_id, trigger_rule=rule, reason=reason,
+                       expected_version=expected_version, max_active_days=max_active_days)
+        fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        all_items = self._data.get("pending_sells", []) + self._data.get("pending_sells_archive", [])
+        for existing in all_items:
+            if existing.get("replacement_key") == idempotency_key:
+                if existing.get("replacement_fingerprint") != fingerprint:
+                    raise ValueError("Idempotency key was used for another replacement")
+                return {"dry_run": dry_run, "replayed": True, "item": deepcopy(existing)}
+        old = next((p for p in self._data.get("pending_sells", [])
+                    if p.get("id") == item_id and p.get("status") == "pending"), None)
+        if not old or int(old.get("rule_version") or 1) != expected_version:
+            raise ValueError("Pending rule changed or is no longer active")
+        if old.get("auto_stop_loss") or old.get("trigger_kind") == "auto_stop_loss":
+            raise ValueError("Automatic stop rules cannot be replaced through this operation")
+        pos = next((p for p in self._data.get("open", []) if p.get("id") == old.get("position_id")), None)
+        if not pos or pos.get("code") != old.get("code"):
+            raise ValueError("Matching open tracker position is required")
+        current_pct = self._parse_position_pct(pos.get("position_size", ""))
+        if current_pct <= 0:
+            raise ValueError("Open tracker position has no remaining allocation")
+        if old.get("is_reduce"):
+            target = self._resolve_reduce_target_pct(old.get("reduce_to"), current_pct)
+            if target is None or target >= current_pct - 1e-9:
+                raise ValueError("Reduction target is no longer below the current position")
+        now = datetime.now().isoformat(timespec="microseconds")
+        new = deepcopy(old)
+        for key in list(new):
+            if key.startswith(("last_trigger", "stop_guard", "exit_guard", "replacement_")) or key in {
+                "unparseable_notified", "trigger_eval_note", "last_eval", "last_eval_json", "last_checked_at"}:
+                new.pop(key, None)
+        symbol = ">=" if rule["operator"] == "gte" else "<="
+        new.update(id=f"pending_sell_{old['code']}_{uuid.uuid4().hex}", rule_version=expected_version + 1,
+                   replaces=item_id, effective_at=now, added_at=now, added_date=now[:10],
+                   trigger_rule=rule, trigger_condition=f"price {symbol} {rule['value']:g}",
+                   max_active_days=max_active_days, candidate_valid_days=max_active_days,
+                   execute_on_next_quote=False, replacement_reason=reason,
+                   replacement_key=idempotency_key, replacement_fingerprint=fingerprint)
+        result = {"dry_run": dry_run, "replayed": False, "previous": deepcopy(old),
+                  "position_size": pos.get("position_size"), "item": deepcopy(new)}
+        if dry_run:
+            return result
+        old.update(status="superseded", archived_at=now, archived_date=now[:10],
+                   replaced_by=new["id"], archive_reason=reason)
+        self._data.setdefault("pending_sells_archive", []).append(old)
+        self._data["pending_sells"] = [p for p in self._data["pending_sells"] if p.get("id") != item_id] + [new]
+        self._save()
+        return result
+
+    @_locked_state
     def trigger_pending_sell_item(
         self,
         item_id: str,
@@ -1972,6 +2058,26 @@ class PositionTracker:
 
         if not target:
             return None
+
+        if target.get("effective_at"):
+            try:
+                effective = datetime.fromisoformat(target["effective_at"])
+                observed = datetime.fromisoformat(str(quote_at))
+            except (TypeError, ValueError):
+                return None
+            if effective.tzinfo or observed.tzinfo or observed < effective:
+                return None
+            if trading_days_between(target.get("added_date"), datetime.now().strftime("%Y-%m-%d")) >= int(target.get("candidate_valid_days") or 21):
+                return None
+        if "trigger_rule" in target:
+            from tracker.pending_sell_rules import validate_price_rule
+            try:
+                rule = validate_price_rule(target["trigger_rule"])
+            except (TypeError, ValueError):
+                return None
+            price = _nf(current_price)
+            if not math.isfinite(price) or price <= 0 or (price < rule["value"] if rule["operator"] == "gte" else price > rule["value"]):
+                return None
 
         pos_id = target.get("position_id", "")
         pos = next((p for p in self._data.get("open", []) if p.get("id") == pos_id), None)

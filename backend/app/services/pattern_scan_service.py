@@ -829,12 +829,14 @@ def _ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=N
     done_codes = local_codes | {c for c in checkpoint_codes if c in codes}
     pending_stocks = [s for s in stocks if s["code"] not in done_codes]
     listing_metadata = {}
-    if kwargs.get("allow_short_history", False):
+    if pending_stocks and kwargs.get("allow_short_history", False):
         try:
             init_legacy_path()
             from collectors.stock_universe import StockUniverse
 
-            listing_metadata = StockUniverse().get_listing_metadata_map()
+            listing_metadata = StockUniverse().get_listing_metadata_map(
+                required_codes=[stock["code"] for stock in pending_stocks],
+            )
         except Exception as exc:
             logger.warning("[kline] 上市日期主数据不可用，短历史不会自动激活: %s", exc)
     active_metadata = {
@@ -866,6 +868,7 @@ def _ensure_local_klines_for_scan(db: Session, progress_cb=None, stock_done_cb=N
         listing = listing_metadata.get(stock["code"], {})
         stock["_listing_date"] = listing.get("list_date", "")
         stock["_listing_verification_source"] = listing.get("source", "")
+        stock["_listing_metadata_observed_at"] = listing.get("observed_at", "")
     base_done = len(done_codes)
     inserted_rows = 0
     updated_rows = 0

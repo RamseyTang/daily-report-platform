@@ -6,11 +6,11 @@ app code from each re-implementing weekend/holiday fallback differently.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 import logging
 
 from app.utils.legacy_bridge import init_legacy_path
-from app.utils.time_utils import local_today
+from app.utils.time_utils import APP_TZ, local_today
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,22 @@ def latest_trading_day_on_or_before(day: date | None = None, *, max_lookback_day
             return candidate
         candidate -= timedelta(days=1)
     return target
+
+
+def pipeline_market_date(run_date: date, started_at: datetime | None = None) -> date:
+    """Freeze pre-auction research to the previous session without backdating the run.
+
+    Use the persisted start time, not resume time, so a continuation cannot mix
+    yesterday's cached indices with today's quotes. Quote authority still gates
+    every snapshot; a stale intraday quote must never use this as a fallback.
+    """
+    start = started_at
+    if start is not None and start.tzinfo is not None:
+        start = start.astimezone(APP_TZ).replace(tzinfo=None)
+    target = run_date
+    if start is not None and start.date() == run_date and start.time() < time(9, 15):
+        target -= timedelta(days=1)
+    return latest_trading_day_on_or_before(target)
 
 
 def trading_days_between_safe(start: date | None, end: date | None = None) -> int:

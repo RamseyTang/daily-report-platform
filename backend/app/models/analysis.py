@@ -1,7 +1,7 @@
 """分析运行和结果模型"""
 
 import json
-from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, Text, ForeignKey
+from sqlalchemy import Column, Integer, BigInteger, String, Date, Float, DateTime, Text, ForeignKey, UniqueConstraint
 from sqlalchemy.types import TypeEngine  # noqa: F401
 from app.database import Base
 from app.utils.time_utils import local_now
@@ -48,6 +48,7 @@ class AnalyzedNews(Base):
     pub_time = Column(DateTime)
     url = Column(Text)
     score = Column(Float, index=True)
+    scoring_metadata_json = Column(Text)  # Frozen index, terminal status and evidence/block binding.
     sector = Column(String(30))
     sentiment = Column(String(10))
     brief = Column(String(200))
@@ -60,6 +61,26 @@ class AnalyzedNews(Base):
     operation = Column(Text)
     risk = Column(Text)
     created_at = Column(DateTime, default=local_now)
+
+
+class ScoringReviewBlock(Base):
+    __tablename__ = "scoring_review_blocks"
+    __table_args__ = (UniqueConstraint("task_id", "news_index", "source_hash", name="uq_scoring_review_source"),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, ForeignKey("analysis_runs.id"), nullable=False, index=True)
+    task_id = Column(Integer, ForeignKey("manual_ai_tasks.id"), nullable=False)
+    input_hash = Column(String(64), nullable=False)
+    news_index = Column(Integer, nullable=False)
+    source_hash = Column(String(64), nullable=False)
+    source_json = Column(Text, nullable=False)
+    reason = Column(Text, nullable=False)
+    decision_block = Column(Text, nullable=False)
+    evidence_attempt_json = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="blocked", index=True)
+    resolved_by_task_id = Column(Integer, ForeignKey("manual_ai_tasks.id"))
+    resolution_json = Column(Text)
+    created_at = Column(DateTime, default=local_now)
+    resolved_at = Column(DateTime)
 
 
 class AISummary(Base):

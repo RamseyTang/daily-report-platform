@@ -7,7 +7,7 @@ def test_strategy_version_freezes_model_and_thresholds():
     version = compose_strategy_version("tracker-v2", "manual/codex", 9.0, 8.0)
 
     assert version == (
-        "tracker-v2|manual/codex|h9|m8|gross-v1|fees_slippage_excluded|"
+        "tracker-v2|manual/codex|h9|m8|net-v1|model_cost_bps_v1|"
         "matched_board_index_v1"
     )
 
@@ -17,7 +17,7 @@ def test_current_strategy_baseline_is_v2(app_module):
 
     assert settings.STRATEGY_VERSION == "tracker-v2"
     assert tracker_position_strategy_version() == (
-        "tracker-v2|gross-v1|fees_slippage_excluded|matched_board_index_v1"
+        "tracker-v2|net-v1|model_cost_bps_v1|matched_board_index_v1"
     )
 
 
@@ -36,9 +36,9 @@ def test_outcome_backfill_calculates_verified_benchmark_excess(app_module, db):
         DailyIndex.date.in_([start, end]),
     ).delete(synchronize_session=False)
     db.add_all([
-        DailyIndex(date=start, index_name="深证成指", price=100.0, change_pct=0.0),
-        DailyIndex(date=end, index_name="深证成指", price=102.0, change_pct=2.0),
-        StockSnapshot(date=end, code=code, name="基准测试", price=11.0),
+        DailyIndex(date=start, index_name="深证成指", price=100.0, change_pct=0.0, is_final=True, source="exchange_fixture"),
+        DailyIndex(date=end, index_name="深证成指", price=102.0, change_pct=2.0, is_final=True, source="exchange_fixture"),
+        StockSnapshot(date=end, code=code, name="基准测试", price=11.0, is_final=True, source="exchange_fixture"),
     ])
     outcome = RecommendationOutcome(
         code=code,
@@ -76,9 +76,9 @@ def test_outcome_backfill_rejects_anomalous_index_jump(app_module, db):
         DailyIndex.date.in_([start, end]),
     ).delete(synchronize_session=False)
     db.add_all([
-        DailyIndex(date=start, index_name="上证指数", price=100.0, change_pct=0.0),
-        DailyIndex(date=end, index_name="上证指数", price=130.0, change_pct=2.0),
-        StockSnapshot(date=end, code=code, name="异常基准", price=10.5),
+        DailyIndex(date=start, index_name="上证指数", price=100.0, change_pct=0.0, is_final=True, source="exchange_fixture"),
+        DailyIndex(date=end, index_name="上证指数", price=130.0, change_pct=2.0, is_final=True, source="exchange_fixture"),
+        StockSnapshot(date=end, code=code, name="异常基准", price=10.5, is_final=True, source="exchange_fixture"),
     ])
     outcome = RecommendationOutcome(
         code=code,

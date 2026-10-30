@@ -64,3 +64,11 @@ Thumbs.db
 
 # start.sh 写入的 PID 文件
 .run/
+
+# takeover safety
+*.db
+*.db.zip
+*.sqlite3
+backups/
+.env*
+!.env.example

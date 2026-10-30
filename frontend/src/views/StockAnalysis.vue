@@ -60,7 +60,7 @@
             <el-descriptions-item label="市盈率">{{ result.basic_info.pe }}</el-descriptions-item>
             <el-descriptions-item label="市净率">{{ result.basic_info.pb }}</el-descriptions-item>
             <el-descriptions-item label="总市值">{{ result.basic_info.mkt_cap }}亿</el-descriptions-item>
-            <el-descriptions-item label="52周区间">{{ result.basic_info.low_52w }} - {{ result.basic_info.high_52w }}</el-descriptions-item>
+            <el-descriptions-item label="52周区间">{{ result.basic_info.range_52w_quality === 'verified' && result.basic_info.low_52w > 0 && result.basic_info.high_52w >= result.basic_info.low_52w ? `${result.basic_info.low_52w} - ${result.basic_info.high_52w}` : '缺少可信区间' }}</el-descriptions-item>
             <el-descriptions-item label="行情时点" :span="2">{{ result.basic_info.quote_at || result.quote_at || '-' }}</el-descriptions-item>
             <el-descriptions-item label="行情交易日">{{ result.basic_info.market_snapshot_date || result.market_snapshot_date || '-' }}</el-descriptions-item>
             <el-descriptions-item label="价格来源">{{ result.basic_info.price_source || result.price_source || '-' }}</el-descriptions-item>

@@ -44,6 +44,7 @@ def test_cleanup_today_analysis_preserves_audit_and_cancels_active_manual_tasks(
 
 def test_reanalysis_failure_keeps_previous_completed_run_available(app_module, db, tmp_path, monkeypatch):
     from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
     from app.models.manual_ai import ManualAITask
     from app.models.snapshot import StockSnapshot
     from app.services.manual_ai_service import build_phase_c_input
@@ -70,6 +71,13 @@ def test_reanalysis_failure_keeps_previous_completed_run_available(app_module, d
         name="测试股",
         price=10.0,
         change_pct=1.0,
+        volume=100,
+        is_final=True,
+    ))
+    db.add(StockKline(
+        code="600000", name="测试股", date=review_date, year=review_date.year,
+        close=10.0, adjustment_basis="unadjusted",
+        source_dataset_version="test", is_active=True,
     ))
     db.commit()
     task_id = db.query(ManualAITask.id).filter_by(run_id=completed.id).scalar()

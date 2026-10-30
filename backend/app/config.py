@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    RESEARCH_COMPLETED_WORK_BUDGET: int = 12
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -45,12 +46,19 @@ class Settings(BaseSettings):
     # 策略基线版本。修改 prompt、决策规则或仓位框架时应显式递增；
     # 模型名和评分阈值会在 outcome 落库时追加，形成完整版本快照。
     STRATEGY_VERSION: str = "tracker-v2"
-    TRACKER_METRIC_VERSION: str = "gross-v1"
-    TRACKER_COST_POLICY: str = "fees_slippage_excluded"
+    TRACKER_METRIC_VERSION: str = "net-v1"
+    TRACKER_COST_POLICY: str = "model_cost_bps_v1"
     TRACKER_BENCHMARK_POLICY: str = "matched_board_index_v1"
 
+    # Forward model-portfolio assumptions. These are configurable research
+    # assumptions, not a claim about any broker's actual fee schedule.
+    TRACKER_COMMISSION_BPS: float = 3.0
+    TRACKER_SELL_TAX_BPS: float = 5.0
+    TRACKER_SLIPPAGE_BPS: float = 5.0
+
     # 实盘模拟风险诊断阈值，只告警、不自动交易。
-    LIVE_SINGLE_POSITION_WARNING_PCT: float = 60.0
+    LIVE_SINGLE_POSITION_WARNING_PCT: float = 30.0
+    LIVE_SINGLE_POSITION_BLOCK_BUY_PCT: float = 50.0
     LIVE_MIN_CASH_BUFFER_PCT: float = 5.0
 
     # 钉钉
@@ -71,6 +79,10 @@ class Settings(BaseSettings):
     DAILY_KLINE_SYNC_CHECK_SEC: int = 300
     DAILY_KLINE_SYNC_RETRY_SEC: int = 3600
     DAILY_KLINE_SYNC_WORKERS: int = 8
+
+    # Separate immutable research journal; never places orders or calls an LLM.
+    RESEARCH_OBSERVER_ENABLED: bool = False
+    RESEARCH_OBSERVER_INTERVAL_SEC: int = 300
 
     # 日 K 完成后复用最近阶段缓存的候选池预热资金流/财务因子。
     # 远程调用的硬截止仍由 FACTOR_REMOTE_BUDGET_SECONDS 统一控制。

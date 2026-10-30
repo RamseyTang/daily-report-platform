@@ -22,11 +22,12 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.config import tracker_position_strategy_version
+from legacy.collectors.range_52w import sanitize_52w
 from app.utils.legacy_bridge import init_legacy_path, patch_legacy_config
 from app.utils.log_handler import set_current_run_id
 from app.utils.quote_quality import is_trusted_quote_time_quality
 from app.utils.time_utils import local_now, local_now_iso, local_today
-from app.utils.trading_dates import latest_trading_day_on_or_before, market_snapshot_date_for_run
+from app.utils.trading_dates import latest_trading_day_on_or_before, market_snapshot_date_for_run, pipeline_market_date
 from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.position import Position
@@ -77,6 +78,9 @@ from app.services.trigger_execution_audit import run_trigger_execution_audit
 logger = logging.getLogger(__name__)
 
 
+from app.services.scoring_terminal import numeric_score
+
+
 def _strict_bool(value) -> bool:
     return value is True or str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -86,6 +90,7 @@ _NEWS_STAGE_DEPENDENT_KEYS = (
     "raw_news_window_start",
     "raw_news_window_end",
     "analyzed_news",
+    "news_scoring_health",
     "summary",
     "risks",
     "operations",
@@ -97,11 +102,16 @@ _NEWS_STAGE_DEPENDENT_KEYS = (
 
 
 def _news_collection_window(db: Session, run: AnalysisRun, now: datetime = None) -> tuple[datetime, datetime]:
-    """Return the incremental news window for a new pipeline run."""
+    """Anchor the incremental news window to a completed prior run."""
     window_end = now or local_now()
     previous_started_at = (
         db.query(AnalysisRun.started_at)
-          .filter(AnalysisRun.id != run.id, AnalysisRun.started_at.isnot(None))
+          .filter(
+              AnalysisRun.id < run.id,
+              AnalysisRun.status == "completed",
+              AnalysisRun.started_at.isnot(None),
+              AnalysisRun.started_at <= window_end,
+          )
           .order_by(desc(AnalysisRun.started_at))
           .limit(1)
           .scalar()
@@ -162,6 +172,17 @@ def _ensure_snapshot_persisted(db: Session, snapshot: dict, target_date: date | 
     )
 
 
+def _assert_realtime_collection_date(target_date: date) -> None:
+    """Do not collect live indices into a frozen historical session."""
+    now = local_now()
+    available_date = pipeline_market_date(now.date(), now)
+    if target_date != available_date:
+        raise RuntimeError(
+            f"冻结行情日期 {target_date} 与当前行情日期 {available_date} 不同；"
+            "缺少历史阶段缓存，不能使用实时行情补写历史记录"
+        )
+
+
 def _assert_snapshot_authority(snapshot: dict, target_date: date) -> None:
     """Reject a market-wide snapshot whose price time cannot support this run."""
     if not snapshot:
@@ -195,6 +216,10 @@ def _ensure_indices_persisted(db: Session, market_data: dict, target_date: date 
     """Stage cache hits must still have DB indices for dashboard/Phase C context."""
     if not market_data or not target_date:
         return
+    if market_data.get("_manual_input_provenance"):
+        from app.services.manual_stage_freeze import persist_frozen_indices
+        persist_frozen_indices(db, market_data, target_date)
+        return
     raw = (market_data or {}).get("indices", {}) or {}
     if not raw:
         return
@@ -220,7 +245,7 @@ def _snapshot_from_db(db: Session, target_date: date | None) -> dict:
         return {}
     rows = db.query(StockSnapshot).filter(StockSnapshot.date == target_date).all()
     return {
-        r.code: {
+        r.code: sanitize_52w({
             "name": r.name or "",
             "price": r.price or 0,
             "change_pct": r.change_pct or 0,
@@ -229,15 +254,15 @@ def _snapshot_from_db(db: Session, target_date: date | None) -> dict:
             "mkt_cap": r.mkt_cap or 0,
             "pe": r.pe or 0,
             "pb": r.pb or 0,
-            "high_52w": r.high_52w or 0,
-            "low_52w": r.low_52w or 0,
+            "high_52w": r.high_52w,
+            "low_52w": r.low_52w,
             "quote_at": r.quote_at.isoformat(timespec="seconds") if r.quote_at else "",
             "captured_at": r.captured_at.isoformat(timespec="seconds") if r.captured_at else "",
             "quote_source": r.source or "",
             "source": r.source or "",
             "market_phase": r.market_phase or "unknown",
             "is_final": bool(r.is_final),
-        }
+        })
         for r in rows if r.code
     }
 
@@ -267,7 +292,8 @@ def _analysis_from_db(db: Session, run_id: int) -> tuple[list, list, list, list]
         "source_count": n.source_count or 1,
         "pub_time": str(n.pub_time) if n.pub_time else "",
         "url": n.url or "",
-        "score": n.score or 0,
+        "score": n.score,
+        **json.loads(n.scoring_metadata_json or "{}"),
         "sector": n.sector or "",
         "sentiment": n.sentiment or "",
         "brief": n.brief or "",
@@ -419,6 +445,8 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
     这一步只处理“已有 watchlist 项”，新增 buy 仍走原 buy_recommendations。
     archive 会同步关闭对应 pending outcome；downgrade/keep/upgrade 只更新审计字段和规则。
     """
+    from app.services.scoring_terminal import reject_exposure_upgrade
+    reject_exposure_upgrade(db, {"rec_result": rec_result})
     reviews = _candidate_review_list(rec_result)
     if not reviews:
         return 0
@@ -431,11 +459,13 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
     updated = 0
     watchlist = tracker.get_watchlist()
     by_id = {str(w.get("id") or ""): w for w in watchlist if w.get("id")}
-    active_by_code = {
-        str(w.get("code") or ""): w
-        for w in watchlist
-        if w.get("status") in ("watching", "price_deviated") and w.get("code")
-    }
+    active_by_code = {}
+    for item in watchlist:
+        if item.get("status") in ("watching", "price_deviated", "blocked") and item.get("code"):
+            active_by_code.setdefault(str(item["code"]), []).append(item)
+    review_results = []
+    rec_result["candidate_review_results"] = review_results
+    reviewed_ids = set()
     for review in reviews:
         item_id = str(
             review.get("watchlist_item_id")
@@ -445,19 +475,48 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
         )
         code = str(review.get("code") or "").strip()
         item = by_id.get(item_id) if item_id else None
-        if item is None and code:
-            item = active_by_code.get(code)
-        if item is None:
+        resolution_error = ""
+        if item_id:
+            if item is None:
+                resolution_error = "candidate_id_not_found"
+            elif code and str(item.get("code")) != code:
+                resolution_error = "candidate_id_code_mismatch"
+            elif item.get("status") not in ("watching", "price_deviated", "blocked"):
+                resolution_error = "candidate_not_active"
+        elif code:
+            matches = active_by_code.get(code, [])
+            if len(matches) == 1:
+                item = matches[0]
+            else:
+                resolution_error = "candidate_code_ambiguous_use_id" if matches else "candidate_code_not_found"
+        else:
+            resolution_error = "candidate_identity_required"
+        if resolution_error:
+            review_results.append({"code": code, "watchlist_item_id": item_id,
+                                   "status": "not_applied", "reason": resolution_error})
+            logger.warning("[候选池复核] %s: %s", code or item_id, resolution_error)
             continue
 
         item_id = str(item.get("id") or "")
         code = str(item.get("code") or code)
+        if item_id in reviewed_ids:
+            review_results.append({"code": code, "watchlist_item_id": item_id,
+                                   "status": "not_applied", "reason": "duplicate_candidate_review"})
+            continue
+        reviewed_ids.add(item_id)
         action = str(
             review.get("review_action")
             or review.get("action")
             or review.get("lifecycle_action")
             or "keep"
-        ).lower()
+        ).strip().lower()
+        if action not in {
+            "keep", "upgrade", "promote", "raise", "downgrade", "deprioritize", "lower",
+            "block", "blocked", "archive", "archived", "dismiss", "dismissed", "cancel", "cancelled",
+        }:
+            review_results.append({"code": code, "watchlist_item_id": item_id,
+                                   "status": "not_applied", "reason": "unknown_candidate_review_action"})
+            continue
         reason = str(review.get("reason") or review.get("lifecycle_reason") or review.get("note") or "")
         if action in ("archive", "archived", "dismiss", "dismissed", "cancel", "cancelled"):
             archived = tracker.archive_watchlist_item(item_id, reason or "综合决策复核归档")
@@ -558,7 +617,7 @@ def _apply_candidate_lifecycle_reviews(db: Session, tracker, rec_result: dict, *
 
         if lifecycle_status != "blocked":
             active_sibling = next((
-                sibling for sibling in watchlist
+                sibling for sibling in tracker.get_watchlist()
                 if sibling is not item
                 and str(sibling.get("id") or "") != item_id
                 and sibling.get("status") in ("watching", "price_deviated")
@@ -647,6 +706,9 @@ def _is_news_stage_cache_stale(
     """
     if not stage_cache.has("raw_news"):
         return False
+    from app.services.manual_stage_freeze import validate_manual_news_binding
+    if validate_manual_news_binding(stage_cache):
+        return False
     if ttl_seconds is None:
         ttl_seconds = _news_stage_cache_ttl_seconds()
     if ttl_seconds < 0:
@@ -734,12 +796,12 @@ def run_full_pipeline(
     # 跨 0 点运行时，才不会把昨天发起的分析记成今天的持仓/推荐/报告。
     _run_date = run.run_date or local_today()
     _run_date_str = _run_date.strftime("%Y-%m-%d")
-    _market_data_date = latest_trading_day_on_or_before(_run_date)
+    _market_data_date = pipeline_market_date(_run_date, run.started_at)
     if _set_run_market_snapshot_date(run, _market_data_date):
         db.commit()
     if _market_data_date != _run_date:
         logger.info(
-            f"[calendar] run_date={_run_date} 是非交易日，行情/指数落库日期使用最近交易日 {_market_data_date}"
+            f"[calendar] run_date={_run_date} 为盘前或非交易日研究，行情/指数日期使用 {_market_data_date}"
         )
     try:
         from app.services.manual_ai_service import get_ai_mode
@@ -773,6 +835,9 @@ def run_full_pipeline(
         # ════════════════════════ Phase A：早盘新闻段 ════════════════════════
         # ── Step 1: 采集新闻 ──
         phase_a_done_before_news_refresh = stage_cache.has("phase_a_done")
+        from app.services.manual_stage_freeze import validate_manual_news_binding, validate_manual_market_binding
+        validate_manual_news_binding(stage_cache, db=db, run_id=run_id)
+        validate_manual_market_binding(stage_cache, _market_data_date, run_id=run_id)
         if _is_news_stage_cache_stale(stage_cache):
             collected_at = stage_cache.get("raw_news_collected_at")
             try:
@@ -840,6 +905,8 @@ def run_full_pipeline(
                     input_json=build_pipeline_scoring_input(run.id, raw_news, db=db),
                     dedupe_active=True,
                 )
+                from app.services.manual_stage_freeze import bind_manual_news
+                bind_manual_news(stage_cache, task, run.id)
                 message = f"新闻采集完成，等待手动 AI 新闻打分（task#{task.id}）"
                 logger.info(f"[A2/8] {message}")
                 mark_run_manual_waiting(
@@ -871,13 +938,22 @@ def run_full_pipeline(
         if phase_a_done_before_news_refresh and not stage_cache.has("phase_a_done"):
             stage_cache.set("phase_a_done", True)
 
-        # 读取已 patch 后的实际阈值（用户在配置页修改后这里立即生效）
-        try:
-            from config import HIGH_VALUE_THRESHOLD as _HVT, MID_VALUE_THRESHOLD as _MVT
-        except Exception:
-            _HVT, _MVT = 8.0, 6.5
-        high_value = [n for n in analyzed_news if n.get("score", 0) >= _HVT]
-        mid_value = [n for n in analyzed_news if _MVT <= n.get("score", 0) < _HVT]
+        # This run keeps the scoring policy frozen when it was created.
+        from app.services.run_scoring_policy import thresholds_for_run
+        _HVT, _MVT = thresholds_for_run(db, run)
+        high_value = [n for n in analyzed_news if numeric_score(n) is not None and numeric_score(n) >= _HVT]
+        mid_value = [n for n in analyzed_news if numeric_score(n) is not None and _MVT <= numeric_score(n) < _HVT]
+        from app.services.scoring_health import build_scoring_health
+
+        scoring_health = build_scoring_health(
+            db, run, analyzed_news,
+            high_threshold=float(_HVT),
+            mid_threshold=float(_MVT),
+            raw_news=raw_news,
+            previous_health=stage_cache.get("news_scoring_health"),
+        )
+        stage_cache.set("news_scoring_health", scoring_health)
+        record_operational_health("news_scoring", scoring_health, run_id=run.id)
         logger.info(f"  高价值(≥{_HVT}): {len(high_value)} 条 | 中价值(≥{_MVT}): {len(mid_value)} 条")
 
         # ── Phase A 结束 → 暂停（等用户点"继续 Phase B"再做行情/推荐） ──
@@ -922,8 +998,10 @@ def run_full_pipeline(
         else:
             _pipeline_state.update(current_step="采集行情与宏观数据", progress=55)
             logger.info("[B1/8] 采集行情与宏观数据...")
+            _assert_realtime_collection_date(_market_data_date)
             market_data = AkshareCollector().collect()
             macro_data = MacroCollector().collect(target_date=_run_date)
+            _assert_realtime_collection_date(_market_data_date)
             _save_indices(db, market_data, target_date=_market_data_date)
             stage_cache.set("market_data", market_data)
             stage_cache.set("macro_data", macro_data)
@@ -940,6 +1018,7 @@ def run_full_pipeline(
         else:
             _pipeline_state.update(current_step="采集全量A股快照", progress=60)
             logger.info("[B2/8] 采集全量A股行情快照...")
+            _assert_realtime_collection_date(_market_data_date)
             snapshot = StockUniverse().get_market_snapshot(use_cache=True)
             logger.info(f"  行情快照: {len(snapshot)} 只")
             _assert_snapshot_authority(snapshot, _market_data_date)
@@ -989,6 +1068,9 @@ def run_full_pipeline(
                     "task_type": TASK_PIPELINE_DECISION,
                     "phase": "after_market_snapshot",
                 }
+            from app.services.scoring_terminal import exposure_block_reason
+            if exposure_block_reason(db, analyzed_news):
+                raise ValueError("Unresolved scoring evidence requires manual research decision; automatic report/exposure upgrades blocked")
             _pipeline_state.update(current_step="生成综合报告", progress=65)
             logger.info("[B3/8] 生成综合报告（summary/risks/operations）...")
             # B1：实例级 cache。三次提取共享同一 analyzer 实例的内存 cache，
@@ -1111,7 +1193,10 @@ def run_full_pipeline(
                     forced_codes=forced_codes,
                 )
                 # 诊断口径是最终候选池，不把仅用于持仓分析的额外代码计入覆盖率。
-                enrichment_meta.update(_enrichment_summary(factor_map, candidate_codes))
+                enrichment_meta.update(_enrichment_summary(
+                    factor_map, candidate_codes,
+                    build_errors=enrichment_meta.get("factor_build_errors"),
+                ))
                 logger.info(
                     "  [因子层] 已构建 %s 只股票的结构化因子，排序=%s（远程完整 %s/%s）",
                     len(factor_map), ranking_meta["ranking_mode"],
@@ -1655,6 +1740,8 @@ def apply_manual_pipeline_decision(
     StageCache 中，人工提交 summary/risks/operations/review/rec 后，仍由
     服务端执行价格回填、待触发池、持仓同步、outcome 和钉钉推送。
     """
+    from app.services.historical_research_contract import reject_historical_execution_payload
+    reject_historical_execution_payload(payload)
     init_legacy_path()
     from utils.trading_calendar import is_trading_day, next_trading_day
     from tracker.position_tracker import PositionTracker
@@ -1693,6 +1780,8 @@ def apply_manual_pipeline_decision(
             logger.warning(f"[manual-ai] stage_cache 缺少 snapshot，已从 DB 恢复 {len(snapshot)} 条")
     if not analyzed_news:
         raise ValueError("缺少 analyzed_news，请先完成手动新闻评分")
+    from app.services.scoring_terminal import reject_exposure_upgrade
+    reject_exposure_upgrade(db, payload, analyzed_news)
     if not snapshot:
         raise ValueError("缺少 snapshot，请先让流程跑到行情快照阶段")
     _ensure_indices_persisted(db, market_data, market_data_date)
@@ -2006,16 +2095,10 @@ def apply_manual_pipeline_decision(
     stage_cache.set("review_result", review_result)
     stage_cache.set("review_input_positions", review_input_positions)
 
-    high_th = 8.0
-    mid_th = 6.5
-    try:
-        from app.services.config_service import get_config
-        high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
-        mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
-    except Exception:
-        pass
-    high_value = [n for n in analyzed_news if float(n.get("score") or 0) >= high_th]
-    mid_value = [n for n in analyzed_news if mid_th <= float(n.get("score") or 0) < high_th]
+    from app.services.run_scoring_policy import thresholds_for_run
+    high_th, mid_th = thresholds_for_run(db, run)
+    high_value = [n for n in analyzed_news if numeric_score(n) is not None and numeric_score(n) >= high_th]
+    mid_value = [n for n in analyzed_news if numeric_score(n) is not None and mid_th <= numeric_score(n) < high_th]
 
     tracking_positions, new_tracking_positions = _build_tracking_context(
         review_input_positions,
@@ -2173,6 +2256,7 @@ def apply_manual_pipeline_decision(
         "high_value": len(high_value),
         "mid_value": len(mid_value),
         "buy_count": len(rec_result.get("buy_recommendations", []) or []),
+        "candidate_review_results": rec_result.get("candidate_review_results", []),
         "live_advice": live_advice,
     }
 
@@ -2240,15 +2324,10 @@ def finalize_manual_pipeline_after_live_advice(
         if snapshot:
             logger.warning(f"[manual-ai] 收尾 stage_cache 缺少 snapshot，已从 DB 恢复 {len(snapshot)} 条")
 
-    high_th = 8.0
-    mid_th = 6.5
-    try:
-        high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
-        mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
-    except Exception:
-        pass
-    high_value = [n for n in analyzed_news if float(n.get("score") or 0) >= high_th]
-    mid_value = [n for n in analyzed_news if mid_th <= float(n.get("score") or 0) < high_th]
+    from app.services.run_scoring_policy import thresholds_for_run
+    high_th, mid_th = thresholds_for_run(db, run)
+    high_value = [n for n in analyzed_news if numeric_score(n) is not None and numeric_score(n) >= high_th]
+    mid_value = [n for n in analyzed_news if numeric_score(n) is not None and mid_th <= numeric_score(n) < high_th]
 
     tracker = PositionTracker()
     _restore_db_positions_into_tracker(db, tracker)

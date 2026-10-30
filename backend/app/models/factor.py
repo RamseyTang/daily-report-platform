@@ -65,3 +65,12 @@ class StockFactor(Base):
     updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
     __table_args__ = (UniqueConstraint("date", "code", name="uix_factor_date_code"),)
+
+
+class FactorSourceReceipt(Base):
+    """Actual acquisition attempts; never evidence of availability at an earlier decision."""
+    __tablename__ = "factor_source_receipts"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    target_date = Column(Date, nullable=False, index=True)
+    collected_at = Column(DateTime, nullable=False, default=local_now)
+    payload_json = Column(Text, nullable=False)

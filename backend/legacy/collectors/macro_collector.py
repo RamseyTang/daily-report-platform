@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from calendar import monthrange
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Dict, Any, Callable
 
 _LEGACY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -102,14 +102,18 @@ class MacroCollector:
         record.update({
             "period": period,
             "available_at": available_at.isoformat(timespec="seconds") if available_at else "",
-            "released_at": str(record.get("released_at") or (
-                available_at.isoformat(timespec="seconds") if available_at else ""
-            )),
+            "released_at": str(record.get("released_at") or "")
+            if record.get("availability_source") != "inferred_release_schedule" else "",
             "availability_source": record.get("availability_source") or "inferred_release_schedule",
             "fetched_at": fetched_at,
             "source": record.get("source") or "akshare",
             "cached": cached,
         })
+        record["report_period"] = (
+            _month_from_text(period).strftime("%Y-%m") if _month_from_text(period) else ""
+        )
+        record["as_of"] = fetched_at
+        record["freshness"] = macro_freshness(key, record, target_date)
         return record
 
     @staticmethod
@@ -208,6 +212,44 @@ class MacroCollector:
         except Exception as e:
             logger.warning("  LPR 获取失败，标记为缺失: %s", e)
             return {}
+
+
+def macro_freshness(key: str, value: Dict[str, Any], as_of: date) -> Dict[str, Any]:
+    """Assess period coverage independently of fetch success or release estimates.
+
+    Previous-complete-month is a monitoring policy, not an official release
+    calendar. A lag can mean pending publication and must remain visible.
+    """
+    period = _month_from_text(value.get("report_period") or value.get("period") or value.get("date"))
+    expected = (as_of.replace(day=1) - timedelta(days=1)).replace(day=1)
+    fetched = _parse_datetime(value.get("as_of") or value.get("fetched_at"))
+    reasons = []
+    if period is None:
+        reasons.append("report_period_unknown")
+    elif period > as_of.replace(day=1):
+        reasons.append("report_period_future")
+    elif period < expected:
+        reasons.append("report_period_behind")
+    if not value.get("source"):
+        reasons.append("source_unknown")
+    if fetched is None:
+        reasons.append("source_as_of_unknown")
+    elif fetched.date() > as_of:
+        reasons.append("source_as_of_future")
+    elif (as_of - fetched.date()).days > 7:
+        reasons.append("source_observation_stale")
+    if value.get("cached"):
+        reasons.append("cached_fallback")
+    return {
+        "status": "warning" if reasons else "ok",
+        "reasons": reasons,
+        "report_period": period.strftime("%Y-%m") if period else "",
+        "expected_report_period": expected.strftime("%Y-%m"),
+        "checked_as_of": as_of.isoformat(),
+        "source": value.get("source") or "",
+        "as_of": value.get("as_of") or value.get("fetched_at") or "",
+        "policy": "previous_complete_month_and_source_age_7d",
+    }
 
 
 def _latest_month_row(df):

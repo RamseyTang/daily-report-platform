@@ -103,5 +103,7 @@ class RecommendationOutcome(Base):
 
     # ── 元数据 ──
     last_calc_at = Column(DateTime)                   # 最近一次回填时间
+    measurement_meta_json = Column(Text)             # fixed-session-final-v2 evidence / repair lineage
+    backfill_retry_at = Column(DateTime, index=True) # bounded durable retry, independent of recommendation age
     note         = Column(Text)                       # 异常说明（如 entry_price=0、缺快照等）
     created_at   = Column(DateTime, default=local_now)

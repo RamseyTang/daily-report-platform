@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from copy import deepcopy
 from typing import Any
 
 from sqlalchemy.orm import Session
+from sqlalchemy import and_, or_
 
 from app.models.analysis import AnalysisRun
 from app.models.live_trading import LiveQuoteSample
@@ -30,6 +31,7 @@ from app.services.trigger_monitor import (
     _latest_factor,
     _monitor_interval_sec,
     _normalize_condition_text,
+    _pending_sell_condition_hit,
     _same_trading_session,
     _volume_ratio,
     evaluate_trigger_candidate,
@@ -40,7 +42,7 @@ from app.utils.time_utils import local_now
 
 logger = logging.getLogger(__name__)
 
-TRIGGER_AUDIT_SCHEMA_VERSION = 3
+TRIGGER_AUDIT_SCHEMA_VERSION = 5
 MARKET_CLOSE = time(15, 0)
 MORNING_OPEN = time(9, 30)
 MORNING_CLOSE = time(11, 30)
@@ -94,7 +96,7 @@ def _is_opening_expiry_archive(item: dict[str, Any], audit_date: date) -> bool:
 
 
 def _candidate_in_scope(item: dict[str, Any], audit_date: date) -> bool:
-    added = _as_date(item.get("added_date") or item.get("recommend_date"))
+    added = _as_date(item.get("effective_at") or item.get("added_date") or item.get("recommend_date"))
     archived = _as_date(item.get("archived_date"))
     return bool(added and added <= audit_date and (not archived or archived >= audit_date))
 
@@ -132,6 +134,17 @@ def _candidate_window(item: dict[str, Any], audit_date: date) -> tuple[datetime,
         if not archived_at or archived_at.date() != audit_date:
             return start, end, "候选当日归档但缺少可审计 archived_at"
         end = min(end, _inclusive_archive_end(item.get("archived_at")) or archived_at)
+    if item.get("effective_at"):
+        effective_at = _as_datetime(item["effective_at"])
+        if not effective_at:
+            return start, end, "规则缺少可审计的生效时间"
+        start = max(start, effective_at)
+    if item.get("status") == "superseded":
+        archived_at = _as_datetime(item.get("archived_at"))
+        if not archived_at:
+            return start, end, "替换规则缺少精确失效时间"
+        # Replacement lifetimes are half-open, unlike legacy second-only archives.
+        end = min(end, archived_at - timedelta(microseconds=1))
     if end < start:
         return start, end, "候选生命周期时间窗无效"
     return start, end, ""
@@ -315,7 +328,10 @@ def _empty_counts() -> dict[str, int]:
         "condition_not_met": 0,
         "not_eligible_today": 0,
         "triggered_but_not_executed": 0,
+        "executed_without_confirmed_trigger": 0,
         "evidence_insufficient": 0,
+        "rule_expired": 0,
+        "rule_unparseable": 0,
     }
 
 
@@ -360,6 +376,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
         if not item_id or not executed_at or not position_id or not code:
             continue
         mapping.setdefault(item_id, []).append({
+            "item_id": item_id,
             "time": executed_at,
             "position_id": position_id,
             "code": code,
@@ -368,6 +385,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "committed_at": committed_at,
             "market_time_source": market_time_source,
             "legacy_time_only": market_time is None,
+            "price": event.get("price"),
         })
 
     for item in state.get("pending_sells_archive", []):
@@ -380,6 +398,7 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
         if not item_id or not executed_at or not position_id or not code:
             continue
         mapping.setdefault(item_id, []).append({
+            "item_id": item_id,
             "time": executed_at,
             "position_id": position_id,
             "code": code,
@@ -388,6 +407,48 @@ def _sell_execution_evidence(state: dict[str, Any]) -> dict[str, list[dict[str, 
             "legacy_time_only": True,
         })
     return mapping
+
+
+def _matching_sell_execution_evidence(
+    item: dict[str, Any], rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep only exact pending-sell/position/code evidence for this item."""
+    item_id = str(item.get("id") or "")
+    position_id = str(item.get("position_id") or "")
+    code = str(item.get("code") or "")
+    return [
+        row for row in rows
+        if str(row.get("item_id") or "") == item_id
+        and str(row.get("position_id") or "") == position_id
+        and str(row.get("code") or "") == code
+    ]
+
+
+def _sell_outbox_key(row: dict[str, Any]) -> str:
+    committed_at = row.get("committed_at")
+    return "|".join((
+        str(row.get("item_id") or ""),
+        str(row.get("position_id") or ""),
+        str(row.get("code") or ""),
+        row.get("time").isoformat() if isinstance(row.get("time"), datetime) else "",
+        committed_at.isoformat() if isinstance(committed_at, datetime) else "",
+    ))
+
+
+def _same_day_committed_sell_execution(
+    item: dict[str, Any], audit_date: date, rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """A durable, exact outbox record is completion evidence even without samples."""
+    for row in _matching_sell_execution_evidence(item, rows):
+        if str(row.get("source") or "") != "execution_outbox":
+            continue
+        committed_at = row.get("committed_at")
+        execution_time = row.get("time")
+        if not isinstance(committed_at, datetime) or not isinstance(execution_time, datetime):
+            continue
+        if execution_time.date() == audit_date or committed_at.date() == audit_date:
+            return row
+    return None
 
 
 def _tracker_sell_items(
@@ -411,8 +472,11 @@ def _tracker_sell_items(
         if archived_date:
             item["archived_date"] = archived_date.isoformat()
             if not item.get("archived_at"):
+                matching_evidence = _matching_sell_execution_evidence(
+                    item, evidence.get(item_id, []),
+                )
                 exact = [
-                    row["time"] for row in evidence.get(item_id, [])
+                    row["time"] for row in matching_evidence
                     if row.get("time") and row["time"].date() == archived_date
                 ]
                 if exact:
@@ -470,6 +534,17 @@ def _evaluate_sell_sample(
 ) -> dict[str, Any]:
     """Historical equivalent of pending-sell evaluation using the sample timestamp."""
     sample_time = sample.sampled_at
+    version_boundary = bool(item.get("effective_at") or (
+        item.get("status") == "superseded" and _as_date(item.get("archived_at")) == audit_date))
+    if version_boundary:
+        sample_time = _as_datetime(getattr(sample, "quote_at", None))
+        if sample_time is None:
+            return {"action": "pending", "reason": "缺少上游报价时间，无法核对规则生效边界"}
+        start, end, error = _candidate_window(item, audit_date)
+        if error or not start <= sample_time <= end:
+            return {"action": "pending", "reason": "缺少规则生命周期内的有效报价证据"}
+        if not start <= sample.sampled_at <= end:
+            return {"action": "pending", "reason": "缺少规则有效期内已采集的报价证据，跨版本迟到报价不能证明可执行"}
     price = _f(sample.price)
     quote = {
         "price": price,
@@ -478,8 +553,10 @@ def _evaluate_sell_sample(
     }
     base = {"action": "pending", "reason": ""}
     max_days = int(_f(item.get("candidate_valid_days") or item.get("max_active_days"), 21) or 21)
-    if max_days > 0 and _age_days(item.get("added_date"), as_of_date=audit_date) >= max_days:
-        return {**base, "reason": f"超过待卖有效期 {max_days} 个交易日，需人工复核"}
+    if item.get("effective_at"):
+        effective_at = _as_datetime(item["effective_at"])
+        if not effective_at or sample_time < effective_at:
+            return {**base, "rule_status": "not_effective", "reason": "缺少规则生效后的可信行情时间"}
 
     if _is_auto_stop_loss_item(item):
         stop_price = _f(item.get("exit_price") or item.get("stop_loss"))
@@ -517,24 +594,17 @@ def _evaluate_sell_sample(
             "reason": f"自动止损触发：现价 {price:.2f} <= 止损 {stop_price:.2f}，{reason}",
         }
 
+    if max_days > 0 and _age_days(item.get("added_date"), as_of_date=audit_date) >= max_days:
+        return {**base, "rule_status": "expired", "reason": f"超过待卖有效期 {max_days} 个交易日，需人工复核"}
+
     if item.get("execute_on_next_quote"):
         return {**base, "action": "trigger", "reason": f"下一有效行情退出：现价 {price:.2f}"}
 
-    condition = _normalize_condition_text(
-        item.get("trigger_condition") or _default_pending_sell_condition(item)
+    hit, reason, parsed = _pending_sell_condition_hit(
+        item, quote, volume_ratio=volume_ratio, factor=factor,
     )
-    if not condition:
-        return {**base, "reason": "缺少参考卖价/触发条件，暂不自动卖出"}
-    issue = machine_condition_issue(condition, mode="trigger")
-    if issue:
-        return {**base, "reason": f"待卖条件不可安全自动判定：{issue}"}
-    hit, reason, parsed = _condition_hit(
-        condition,
-        quote,
-        volume_ratio=volume_ratio,
-        factor=factor,
-        mode="trigger",
-    )
+    if not parsed:
+        return {**base, "rule_status": "unparseable", "reason": reason}
     if not hit:
         return {**base, "reason": f"待卖未触发：{reason}" if parsed else reason}
     if not item.get("early_exit_guard"):
@@ -564,19 +634,25 @@ def _audit_tracker_sells(
     evidence = _sell_execution_evidence(state)
     rows: list[dict[str, Any]] = []
     counts = _empty_counts()
+    audited_outbox_keys: set[str] = set()
     day_start = datetime.combine(audit_date, time.min)
     day_end = datetime.combine(audit_date, time.max)
 
     for item in _tracker_sell_items(audit_date, state, evidence):
         item_id = str(item.get("id") or "")
         code = str(item.get("code") or "")
+        item_evidence = _matching_sell_execution_evidence(item, evidence.get(item_id, []))
+        committed_execution = _same_day_committed_sell_execution(
+            item, audit_date, item_evidence,
+        )
         sample_start, sample_end, window_error = _candidate_window(item, audit_date)
         trigger = None
         late_execution = None
         evidence_issues: list[str] = []
         conclusive_seen = False
+        rule_problem = None
         invalid_window_execution = _outside_trading_session_execution(
-            evidence.get(item_id, []), audit_date,
+            item_evidence, audit_date,
         )
         if invalid_window_execution:
             late_execution = invalid_window_execution
@@ -584,7 +660,7 @@ def _audit_tracker_sells(
             state_name = "executed_outside_eligible_window"
             samples = []
         elif _not_eligible_today(item, audit_date):
-            late_execution = _same_day_exact_execution(evidence.get(item_id, []), audit_date)
+            late_execution = _same_day_exact_execution(item_evidence, audit_date)
             if late_execution:
                 reason = "待卖项在收盘后创建但当日仍发生成交，违反非交易窗口约束"
                 state_name = "executed_outside_eligible_window"
@@ -604,12 +680,45 @@ def _audit_tracker_sells(
             )
             state_name = "evidence_insufficient"
             samples = []
+        elif committed_execution and not (sample_start <= committed_execution["time"] <= sample_end):
+            state_name = "executed_outside_eligible_window"
+            reason = "成交报价时间不在该规则版本的有效区间内"
+            late_execution = committed_execution
+            samples = []
+        elif committed_execution and not _is_auto_stop_loss_item(item) and _age_days(
+            item.get("added_date"), as_of_date=audit_date,
+        ) >= int(_f(item.get("candidate_valid_days") or item.get("max_active_days"), 21) or 21):
+            state_name = "executed_outside_eligible_window"
+            reason = "待卖规则已过期但仍存在成交"
+            late_execution = committed_execution
+            samples = []
+        elif committed_execution and item.get("effective_at") and not item.get("early_exit_guard"):
+            hit, proof, parsed = _pending_sell_condition_hit(item, {"price": committed_execution.get("price")})
+            late_execution = committed_execution
+            samples = []
+            if committed_execution.get("legacy_time_only") or not parsed or item.get("early_exit_guard"):
+                state_name, reason = "evidence_insufficient", "成交事实存在，但缺少完整触发保护条件证据"
+            elif not hit:
+                state_name, reason = "executed_without_confirmed_trigger", "成交价格未满足该版本结构化条件"
+            else:
+                state_name, reason = "triggered_and_executed", proof
+                audited_outbox_keys.add(_sell_outbox_key(committed_execution))
+        elif committed_execution and not (item.get("effective_at") and item.get("early_exit_guard")):
+            state_name = "triggered_and_executed"
+            reason = "已由 execution_outbox 的待卖项、持仓、股票和提交时间精确关联成交"
+            late_execution = committed_execution
+            audited_outbox_keys.add(_sell_outbox_key(committed_execution))
+            samples = []
         else:
             samples = (
                 db.query(LiveQuoteSample)
                 .filter(LiveQuoteSample.code == code)
-                .filter(LiveQuoteSample.sampled_at >= max(day_start, sample_start))
-                .filter(LiveQuoteSample.sampled_at <= min(day_end, sample_end))
+                .filter(or_(
+                    and_(LiveQuoteSample.sampled_at >= max(day_start, sample_start),
+                         LiveQuoteSample.sampled_at <= min(day_end, sample_end)),
+                    and_(LiveQuoteSample.quote_at >= max(day_start, sample_start),
+                         LiveQuoteSample.quote_at <= min(day_end, sample_end)),
+                ))
                 .order_by(LiveQuoteSample.sampled_at.asc(), LiveQuoteSample.id.asc())
                 .all()
             )
@@ -633,13 +742,16 @@ def _audit_tracker_sells(
                 )
                 if decision.get("action") == "trigger":
                     trigger = {
-                        "time": sample_time.isoformat(),
+                        "time": (getattr(sample, "quote_at", None) or sample_time).isoformat(),
                         "price": sample.price,
                         "volume_ratio": round(volume_ratio, 4),
                         "reason": decision.get("reason", ""),
                     }
                     break
                 decision_reason = str(decision.get("reason") or "")
+                if decision.get("rule_status") in {"expired", "unparseable"}:
+                    rule_problem = ("rule_" + decision["rule_status"], decision_reason)
+                    continue
                 if any(token in decision_reason for token in ("缺少", "样本不足", "无法机器", "不可安全")):
                     evidence_issues.append(decision_reason)
                 else:
@@ -648,11 +760,13 @@ def _audit_tracker_sells(
             if trigger:
                 trigger_time = _as_datetime(trigger["time"])
                 executed, ambiguous_execution, incomplete_execution_evidence = (
-                    _sell_execution_after_trigger(item, trigger_time, audit_date, evidence)
+                    _sell_execution_after_trigger(item, trigger_time, audit_date, {item_id: item_evidence})
                     if trigger_time else (False, False, False)
                 )
                 if executed:
                     state_name, reason = "triggered_and_executed", trigger["reason"]
+                    if committed_execution:
+                        audited_outbox_keys.add(_sell_outbox_key(committed_execution))
                 elif ambiguous_execution:
                     state_name, reason = (
                         "evidence_insufficient",
@@ -673,8 +787,12 @@ def _audit_tracker_sells(
                         "triggered_but_not_executed",
                         f"{trigger['reason']}；未找到同一待卖项、持仓和股票在触发后且审计截止前的执行证据",
                     )
+            elif rule_problem:
+                state_name, reason = rule_problem
             elif not samples:
                 state_name, reason = "evidence_insufficient", "当日没有分钟行情样本"
+            elif evidence_issues:
+                state_name, reason = "evidence_insufficient", evidence_issues[-1]
             elif conclusive_seen:
                 state_name, reason = "condition_not_met", "当日已有完整样本，但未满足待卖执行规则"
             else:
@@ -693,19 +811,43 @@ def _audit_tracker_sells(
             "is_reduce": bool(item.get("is_reduce")),
         })
 
+    outbox_rows = [
+        row
+        for item_rows in evidence.values()
+        for row in item_rows
+        if str(row.get("source") or "") == "execution_outbox"
+        and isinstance(row.get("time"), datetime)
+        and row["time"].date() == audit_date
+        and isinstance(row.get("committed_at"), datetime)
+    ]
+    outbox_keys = {_sell_outbox_key(row) for row in outbox_rows}
+    outbox_consistency = {
+        "execution_outbox_count": len(outbox_keys),
+        "outbox_triggered_and_executed_count": len(audited_outbox_keys),
+        "triggered_and_executed_count": counts["triggered_and_executed"],
+        "consistent": outbox_keys == audited_outbox_keys,
+        "unreconciled_outbox_count": len(outbox_keys - audited_outbox_keys),
+    }
     status = (
-        "error" if counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
-        else "warning" if counts["evidence_insufficient"]
+        "error" if counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"] or counts["executed_without_confirmed_trigger"]
+        or not outbox_consistency["consistent"]
+        else "warning" if counts["evidence_insufficient"] or counts["rule_expired"] or counts["rule_unparseable"]
         else "ok"
     )
     return {
         "scope": "tracker_sell", "audit_date": str(audit_date), "status": status,
         "counts": counts, "items": rows,
+        "outbox_consistency": outbox_consistency,
         "repair_required": bool(
             counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+            or counts["executed_without_confirmed_trigger"]
+            or counts["rule_expired"] or counts["rule_unparseable"]
+            or not outbox_consistency["consistent"]
         ),
-        "message": "检测到待卖项在非交易窗口成交" if counts["executed_outside_eligible_window"] else
+        "message": "待卖 execution_outbox 与审计成功数量不一致" if not outbox_consistency["consistent"] else
+                   "检测到待卖项在非交易窗口成交" if counts["executed_outside_eligible_window"] else
                    "检测到待卖条件满足但 tracker 未执行" if status == "error" else
+                   "待卖规则已过期或不可解析，需人工修复" if counts["rule_expired"] or counts["rule_unparseable"] else
                    "部分待卖项缺少足够分钟或成交证据" if status == "warning" else
                    "tracker 待卖触发与执行一致",
     }
@@ -827,6 +969,9 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
             else:
                 conclusive_seen = True
 
+        execution_without_trigger = _same_day_exact_execution(
+            execution_evidence.get(item_id, []), audit_date,
+        )
         if trigger:
             trigger_time = _as_datetime(trigger["time"])
             execution_cutoff = min(end, sample_end)
@@ -853,6 +998,16 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
                     "triggered_but_not_executed",
                     f"{trigger['reason']}；未找到同一待买项和股票在触发后且审计截止前的执行证据",
                 )
+        elif execution_without_trigger:
+            state = "executed_without_confirmed_trigger"
+            reason = (
+                "候选当日已有精确成交证据，但审计未能复现完整触发条件；"
+                + (
+                    evidence_issues[-1]
+                    if evidence_issues else
+                    "当日样本未证明触发规则成立"
+                )
+            )
         elif not samples:
             state, reason = "evidence_insufficient", "当日没有分钟行情样本"
         elif conclusive_seen:
@@ -868,6 +1023,7 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
             "scope": "tracker", "watchlist_item_id": item_id, "code": code,
             "name": str(item.get("name") or ""), "state": state, "reason": reason,
             "trigger": trigger,
+            "execution_evidence": execution_without_trigger if state == "executed_without_confirmed_trigger" else None,
         })
 
     # Legacy versions can remove a successful candidate without preserving its
@@ -944,14 +1100,20 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
 
     buy_status = (
         "error"
-        if counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+        if (
+            counts["triggered_but_not_executed"]
+            or counts["executed_outside_eligible_window"]
+            or counts["executed_without_confirmed_trigger"]
+        )
         else "warning" if counts["evidence_insufficient"] else "ok"
     )
     buy_report = {
         "scope": "tracker_buy", "audit_date": str(audit_date), "status": buy_status,
         "counts": counts, "items": rows,
         "repair_required": bool(
-            counts["triggered_but_not_executed"] or counts["executed_outside_eligible_window"]
+            counts["triggered_but_not_executed"]
+            or counts["executed_outside_eligible_window"]
+            or counts["executed_without_confirmed_trigger"]
         ),
     }
     sell_report = _audit_tracker_sells(db, audit_date, tracker_state)
@@ -972,7 +1134,8 @@ def audit_tracker_trigger_execution(db: Session, audit_date: date) -> dict[str, 
         "repair_required": bool(
             buy_report["repair_required"] or sell_report["repair_required"]
         ),
-        "message": "检测到 tracker 在非交易窗口成交" if (
+        "message": "检测到 tracker 未确认触发条件却已成交" if counts["executed_without_confirmed_trigger"] else
+                   "检测到 tracker 在非交易窗口成交" if (
             counts["executed_outside_eligible_window"]
             or sell_report["counts"]["executed_outside_eligible_window"]
         ) else

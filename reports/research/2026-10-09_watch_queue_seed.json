@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "illustrative_only": true,
+  "as_of": "2026-10-09T00:00:00+08:00",
+  "supplement_budget": 3,
+  "candidates": [
+    {
+      "id": "review-300450-20261009", "code": "300450", "name": "先导智能",
+      "thesis": "经营改善与新合同贡献分别验证", "why_not_buy": "缺新会话价格与估值风险收益核验，历史涨幅不是可成交收益",
+      "source_ref": "2026-10-09_missed_opportunity_review.md;run146", "base_score": 69.6,
+      "decision_at": "2026-10-09T00:00:00+08:00", "review_due_at": "2026-10-09T18:00:00+08:00", "expires_at": "2026-10-16T18:00:00+08:00",
+      "review_condition": "复核新会话报价、资金变化及原件中的合同收入与回款对应关系",
+      "invalidation_condition": "合同延期、毛利及经营现金质量恶化",
+      "checks": [{"field": "current_price_and_valuation", "required": true, "status": "missing"}, {"field": "contract_incremental_cash", "required": true, "status": "missing"}], "events": []
+    },
+    {
+      "id": "review-002487-20261009", "code": "002487", "name": "大金重工",
+      "thesis": "出口交付与现金改善需独立研究，不由新闻热度代替",
+      "why_not_buy": "旧报价RSI偏高，尚无当前估值与价格条件验证",
+      "source_ref": "2026-10-09_missed_opportunity_review.md;run145", "base_score": 69.5,
+      "decision_at": "2026-10-09T00:00:00+08:00", "review_due_at": "2026-10-09T18:00:00+08:00", "expires_at": "2026-10-16T18:00:00+08:00",
+      "review_condition": "核交付验收、付款节奏、资本开支与新价格",
+      "invalidation_condition": "项目延期或付款回升侵蚀现金，价格透支增长",
+      "checks": [{"field": "current_price_and_valuation", "required": true, "status": "missing"}, {"field": "delivery_cash_quality", "required": true, "status": "missing"}], "events": []
+    },
+    {
+      "id": "review-600276-20261009", "code": "600276", "name": "恒瑞医药",
+      "thesis": "数据阻塞和论点否决分开记录", "why_not_buy": "授权条件、财务和资金尚需补证，不以默认50分替代",
+      "source_ref": "2026-10-09_missed_opportunity_review.md;run145", "base_score": 62.9,
+      "decision_at": "2026-10-09T00:00:00+08:00", "review_due_at": "2026-10-09T18:00:00+08:00", "expires_at": "2026-10-16T18:00:00+08:00",
+      "review_condition": "补授权原文、首付款状态、持续盈利和新价格",
+      "invalidation_condition": "条款或研发结果削弱收益，估值无法支持风险",
+      "checks": [{"field": "finance_and_license", "required": true, "status": "missing"}, {"field": "money_flow", "required": false, "status": "missing"}], "events": []
+    },
+    {
+      "id": "review-600938-20261009", "code": "600938", "name": "中国海油",
+      "thesis": "强因子但低新闻排名的前瞻研究对照", "why_not_buy": "尚未完成油价敏感度、估值和新价格核验",
+      "source_ref": "2026-10-09_missed_opportunity_review.md;run147", "base_score": 86.8,
+      "decision_at": "2026-10-09T00:00:00+08:00", "review_due_at": "2026-10-09T18:00:00+08:00", "expires_at": "2026-10-16T18:00:00+08:00",
+      "review_condition": "核实现油价、成本、资本开支、分红与当前估值",
+      "invalidation_condition": "油价下降、成本上升或分红现金保障减弱",
+      "checks": [{"field": "oil_sensitivity_and_valuation", "required": true, "status": "missing"}, {"field": "current_quote", "required": true, "status": "missing"}], "events": []
+    }
+  ]
+}

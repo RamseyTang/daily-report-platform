@@ -3,7 +3,9 @@
 import json
 from collections import Counter, defaultdict
 from statistics import median
+from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, asc
 
@@ -13,6 +15,7 @@ from app.models.position import Position
 from app.models.kline import StockKline
 from app.models.snapshot import StockSnapshot
 from app.services.market_data import newest_price, snapshot_price_info_map
+from app.services.tracker_accounting_coverage import build_accounting_coverage
 from app.schemas.common import ApiResponse
 from app.repositories import position_repo
 from app.utils.auth import require_admin
@@ -20,9 +23,32 @@ from app.utils.auth import require_admin
 router = APIRouter(prefix="/api/positions", tags=["Positions"])
 
 
-def _require_tracker_state(db: Session, operation: str) -> None:
+class PendingSellReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trigger_rule: dict
+    reason: str = Field(min_length=1, max_length=1000)
+    idempotency_key: str = Field(min_length=1, max_length=160)
+    expected_version: int = Field(default=1, ge=1)
+    max_active_days: int = Field(default=21, ge=1, le=60)
+    dry_run: bool = True
+
+
+@router.post("/pending-sells/{item_id}/replace", dependencies=[Depends(require_admin)])
+def replace_pending_sell(item_id: str, body: PendingSellReplacement, db: Session = Depends(get_db)):
+    _require_tracker_state(db, "版本化替换追踪待卖规则")
+    from app.utils.legacy_bridge import init_legacy_path
+    init_legacy_path()
+    from tracker.position_tracker import PositionTracker
     try:
-        position_repo.require_tracker_state_ready(db, operation=operation)
+        result = PositionTracker(normalize=False).replace_pending_sell(item_id, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return ApiResponse(data=result)
+
+
+def _require_tracker_state(db: Session, operation: str) -> dict:
+    try:
+        return position_repo.require_tracker_state_ready(db, operation=operation)
     except (
         position_repo.PositionStateCorruptionError,
         position_repo.PositionStateRecoveryRequiredError,
@@ -377,7 +403,10 @@ def get_watchlist(db: Session = Depends(get_db)):
 
 
 @router.get("/pending-sells")
-def get_pending_sells(db: Session = Depends(get_db)):
+def get_pending_sells(
+    db: Session = Depends(get_db),
+    expiry_warning_days: Annotated[int, Query(ge=0, le=60, description="Read-only warning when remaining trading days <= this value; default 1")] = 1,
+):
     """获取待卖区（卖出/减仓建议，等待盘中分钟监控触发执行）"""
     _require_tracker_state(db, "读取持仓追踪待卖区")
     items = position_repo.list_pending_sells(only_pending=True)
@@ -396,6 +425,12 @@ def get_pending_sells(db: Session = Depends(get_db)):
         )
         current_price = selected_price.get("price")
         current_price_at = selected_price.get("as_of") or ""
+        from app.services.trigger_monitor import evaluate_pending_sell_candidate
+        rule_state = evaluate_pending_sell_candidate(s, {"price": current_price, "ts": current_price_at})
+        from app.services.pending_sell_lifecycle import pending_sell_lifecycle
+        lifecycle = pending_sell_lifecycle(
+            s, {"price": current_price, "ts": current_price_at}, warning_days=expiry_warning_days,
+        )
         result.append({
             "id": s.get("id"),
             "position_id": s.get("position_id"),
@@ -413,6 +448,12 @@ def get_pending_sells(db: Session = Depends(get_db)):
             "last_trigger_price": s.get("last_trigger_price"),
             "last_trigger_change_pct": s.get("last_trigger_change_pct"),
             "trigger_condition": s.get("trigger_condition", ""),
+            "trigger_rule": s.get("trigger_rule"),
+            "rule_version": s.get("rule_version", 1),
+            "effective_at": s.get("effective_at"),
+            "rule_status": rule_state.get("rule_status", "not_met"),
+            "rule_status_reason": rule_state.get("reason", ""),
+            "rule_lifecycle": lifecycle,
             "trigger_eval_note": s.get("trigger_eval_note", ""),
             "max_active_days": s.get("max_active_days") or 21,
             "candidate_valid_days": s.get("candidate_valid_days") or s.get("max_active_days") or 21,
@@ -442,7 +483,7 @@ def get_pending_sells(db: Session = Depends(get_db)):
 def get_stats(db: Session = Depends(get_db)):
     """获取持仓统计"""
     open_count = db.query(Position).filter(Position.status == "open").count()
-    _require_tracker_state(db, "读取持仓追踪统计")
+    tracker_state = _require_tracker_state(db, "读取持仓追踪统计")
     closed_positions = db.query(Position).filter(Position.status == "closed").all()
     closed_count = len(closed_positions)
 
@@ -559,6 +600,9 @@ def get_stats(db: Session = Depends(get_db)):
         "low_confidence_count": low_confidence_count,
         "performance_groups": performance_groups,
         "aggregate_scope": "all_historical_positions_including_legacy",
+        "accounting_coverage": build_accounting_coverage(
+            open_positions, closed_positions, tracker_state, expected_strategy_version,
+        ),
         "version_cohorts": version_cohorts,
         "risk_budget": performance_groups["all"],
         "trade_attribution": trade_attribution,

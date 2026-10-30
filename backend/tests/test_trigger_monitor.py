@@ -7,11 +7,16 @@ from unittest.mock import patch
 import pytest
 
 
+MINUTE_TEST_NOW = datetime(2026, 8, 28, 10, 0).timestamp()
+
+
 @pytest.fixture(autouse=True)
-def _assume_trading_day(monkeypatch):
+def _assume_trading_day(monkeypatch, request):
     from app.services import trigger_monitor
 
     monkeypatch.setattr(trigger_monitor, "is_trading_day_safe", lambda day=None: True)
+    if request.node.name != "test_notification_target_resolution_does_not_construct_notifier":
+        monkeypatch.setattr(trigger_monitor, "_configured_notification_targets", lambda *_: [])
     monkeypatch.setattr(
         trigger_monitor,
         "verified_trading_day",
@@ -92,7 +97,7 @@ def test_candidate_expiry_uses_trading_days(app_module, monkeypatch):
     assert "5 个交易日" in decision["reason"]
 
 
-def test_evidence_tagged_candidate_blocks_when_volume_baseline_is_missing(app_module):
+def test_evidence_tagged_candidate_waits_when_volume_baseline_is_missing(app_module):
     from app.services.trigger_monitor import evaluate_trigger_candidate
 
     item = _watch_item(evidence_level="S2")
@@ -108,7 +113,9 @@ def test_evidence_tagged_candidate_blocks_when_volume_baseline_is_missing(app_mo
     )
 
     assert blocked["action"] == "pending"
-    assert blocked["lifecycle_status"] == "blocked"
+    assert blocked["lifecycle_status"] == "watching"
+    assert blocked["retryable"] is True
+    assert blocked["wait_reason"] == "volume_baseline_missing"
     assert "缺少成交量基准" in blocked["reason"]
     assert triggered["action"] == "trigger"
 
@@ -382,7 +389,7 @@ def test_structured_all_of_honors_volume_lower_bound(app_module):
 def test_pullback_minute_hold_confirmation_uses_local_quote_history(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     item = _watch_item(
@@ -429,7 +436,7 @@ def test_pullback_minute_hold_confirmation_uses_persisted_quote_samples(app_modu
     from app.models.live_trading import LiveQuoteSample
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     db.query(LiveQuoteSample).delete()
@@ -470,7 +477,7 @@ def test_quote_history_replay_does_not_read_future_samples(app_module, db):
     from app.models.live_trading import LiveQuoteSample
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     db.query(LiveQuoteSample).delete()
     db.add_all([
         LiveQuoteSample(code="000001", price=10.1, sampled_at=datetime.fromtimestamp(now - 60)),
@@ -486,7 +493,7 @@ def test_quote_history_replay_does_not_read_future_samples(app_module, db):
 def test_text_pullback_minute_hold_confirmation_requires_structured_rule(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     item = _watch_item(
@@ -528,6 +535,7 @@ def test_text_pullback_minute_hold_confirmation_requires_structured_rule(app_mod
     ("放量突破10.50元，保持15分钟不跌回10.50元", "连续15分钟不破10.50"),
     ("放量站上10.50元后保持15分钟", "连续15分钟站稳10.50"),
     ("突破10.50元并保持15分钟", "连续15分钟站稳10.50"),
+    ("连续15分钟现价不低于60.50元", "连续15分钟站稳60.50"),
 ])
 def test_normalize_trigger_rule_supports_bounded_minute_phrases(
     app_module, trigger_condition, expected,
@@ -620,10 +628,44 @@ def test_candidate_rejects_unknown_minute_phrase(app_module):
     assert "无法规范化的分钟确认" in candidate_automation_issue(item, item["trigger_rule"])
 
 
+def test_minute_price_floor_requires_full_same_session_trajectory(app_module):
+    from app.services import trigger_monitor
+
+    start = datetime(2026, 8, 28, 9, 30).timestamp()
+    item = _watch_item(
+        code="300857",
+        ref_price=60.5,
+        target_price=70.0,
+        stop_loss=55.0,
+        trigger_condition="连续15分钟现价不低于60.50元",
+        trigger_rule={
+            "trigger_type": "breakout",
+            "breakout_price": 60.5,
+            "confirm_condition": "连续15分钟现价不低于60.50元",
+        },
+    )
+
+    early = trigger_monitor.evaluate_trigger_candidate(
+        item, {"price": 60.5, "change_pct": 0.0}, now_ts=start,
+        history_rows=[(start, 60.5)],
+    )
+    assert early["action"] == "pending"
+    assert "已观察 0 / 15 分钟" in early["reason"]
+
+    confirmed_at = start + 15 * 60
+    history_rows = [(start + offset * 60, 60.5) for offset in range(16)]
+    confirmed = trigger_monitor.evaluate_trigger_candidate(
+        item, {"price": 60.5, "change_pct": 0.0}, now_ts=confirmed_at,
+        history_rows=history_rows,
+    )
+    assert confirmed["action"] == "trigger"
+    assert "15分钟最低价" in confirmed["reason"]
+
+
 def test_minute_hold_accepts_real_polling_jitter_and_rejects_gaps(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     rule = {
@@ -658,7 +700,7 @@ def test_minute_hold_accepts_real_polling_jitter_and_rejects_gaps(app_module, mo
 def test_minute_hold_checks_explicit_floor_and_reclaim_price(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["000001"] = [
@@ -688,7 +730,7 @@ def test_minute_hold_checks_explicit_floor_and_reclaim_price(app_module, monkeyp
 def test_breakout_minute_hold_uses_breakout_not_stop_as_floor(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["000001"] = [
@@ -717,7 +759,7 @@ def test_breakout_minute_hold_uses_breakout_not_stop_as_floor(app_module, monkey
 def test_pullback_reclaim_can_trigger_after_price_moves_above_zone(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["600111"] = [
@@ -753,7 +795,7 @@ def test_pullback_reclaim_can_trigger_after_price_moves_above_zone(app_module, m
 def test_pullback_reclaim_requires_observed_touch_of_zone(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["600111"] = [
@@ -788,7 +830,7 @@ def test_pullback_reclaim_requires_observed_touch_of_zone(app_module, monkeypatc
 def test_pullback_any_of_does_not_leak_reclaim_permission_to_other_branch(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     item = _watch_item(
@@ -817,7 +859,7 @@ def test_pullback_any_of_does_not_leak_reclaim_permission_to_other_branch(app_mo
 def test_structured_all_of_reuses_minute_confirmation(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["000001"] = [
@@ -975,7 +1017,7 @@ def test_quote_fetch_keeps_per_symbol_stale_rejection_reason(app_module, monkeyp
 def test_minute_confirmation_with_external_context_requires_manual_confirmation(app_module, monkeypatch):
     from app.services import trigger_monitor
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["000001"] = [
@@ -1401,7 +1443,7 @@ def test_typed_confirmation_parsing_does_not_confuse_metrics_events_or_prices(ap
     assert not_falling["action"] == "pending"
     assert falling["action"] == "archive"
 
-    now = 100000.0
+    now = MINUTE_TEST_NOW
     monkeypatch.setattr(trigger_monitor.time, "time", lambda: now)
     trigger_monitor._QUOTE_HISTORY.clear()
     trigger_monitor._QUOTE_HISTORY["000001"] = [
@@ -1796,7 +1838,7 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     from app.services import trigger_monitor
     from app.utils.legacy_bridge import init_legacy_path
 
-    item = _watch_item()
+    item = _watch_item(evidence_level="S1", )
     positions_file = tmp_path / "positions.json"
     positions_file.write_text(json.dumps({
         "open": [],
@@ -1833,7 +1875,7 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     db.query(LiveAccount).delete()
     db.query(RecommendationOutcome).delete()
     db.query(Position).filter(Position.code == "000001").delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.flush()
     live_candidate = trigger_monitor.upsert_live_trigger_candidate(db, item, run_id=123)
     db.add(RecommendationOutcome(
@@ -1849,6 +1891,7 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
         live_candidate_id=live_candidate.id,
     ))
     db.commit()
+    monkeypatch.setattr(trigger_monitor, "_volume_ratio", lambda *_: 1.2)
 
     result = trigger_monitor.run_trigger_monitor_once(
         db,
@@ -2004,13 +2047,13 @@ def test_run_once_lock_prevents_overlapping_execution(app_module, db):
 
 
 def test_run_once_file_lock_prevents_cross_process_overlap(app_module, db, tmp_path, monkeypatch):
-    import fcntl
     from app.services import trigger_monitor
+    from app.utils.file_lock import lock_file
 
     lock_path = tmp_path / "trigger-monitor.lock"
     monkeypatch.setattr(trigger_monitor, "_PROCESS_LOCK_FILE", str(lock_path))
     with lock_path.open("a+") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(handle, blocking=False)
         result = trigger_monitor.run_trigger_monitor_once(
             db, require_trading_hours=False, quotes={},
         )
@@ -2378,7 +2421,7 @@ def test_run_once_archives_invalid_candidate_without_live_trade(app_module, db, 
     from app.services import trigger_monitor
     from app.utils.legacy_bridge import init_legacy_path
 
-    item = _watch_item()
+    item = _watch_item(evidence_level="S1", )
     positions_file = tmp_path / "positions.json"
     positions_file.write_text(json.dumps({
         "open": [],
@@ -2401,7 +2444,7 @@ def test_run_once_archives_invalid_candidate_without_live_trade(app_module, db, 
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveAccount).delete()
     db.query(RecommendationOutcome).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.flush()
     live_candidate = trigger_monitor.upsert_live_trigger_candidate(db, item, run_id=123)
     db.add(RecommendationOutcome(
@@ -2795,10 +2838,10 @@ def test_upsert_live_trigger_candidate_persists_rule_and_lifecycle(app_module, d
 
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.commit()
 
-    item = _watch_item(
+    item = _watch_item(evidence_level="S1",
         trigger_rule={
             "trigger_type": "pullback",
             "price_min": 10.0,
@@ -2904,7 +2947,7 @@ def test_candidate_lifecycle_review_downgrade_syncs_live_candidate(app_module, d
 
     class FakeTracker:
         def __init__(self):
-            self.items = [_watch_item()]
+            self.items = [_watch_item(evidence_level="S1", )]
 
         def get_watchlist(self):
             return self.items
@@ -2923,7 +2966,7 @@ def test_candidate_lifecycle_review_downgrade_syncs_live_candidate(app_module, d
 
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.commit()
 
     tracker = FakeTracker()
@@ -2985,7 +3028,7 @@ def test_candidate_lifecycle_review_downgrade_syncs_live_candidate(app_module, d
             "confirm_condition": "连续5分钟站稳10.80",
         },
     }]}
-    tracker.items.append(_watch_item(id="watch_000001_sibling", status="watching"))
+    tracker.items.append(_watch_item(evidence_level="S1", id="watch_000001_sibling", status="watching"))
     conflict = _apply_candidate_lifecycle_reviews(
         db,
         tracker,
@@ -3206,7 +3249,7 @@ def test_tracker_add_does_not_create_first_live_position(app_module, db, tmp_pat
         "highest_price": 10.0, "unrealized_pnl": 0.0, "days_held": 0,
         "last_updated": today, "status": "open", "add_position_notes": [],
     }
-    add_item = _watch_item(
+    add_item = _watch_item(evidence_level="S1",
         id="watch_tracker_add_only", code="000105", name="独立账户股",
         is_add_position=True, target_position_id="tracker_only_position",
         ref_price=10.0, target_price=13.0, stop_loss=9.0, position_size="2%",
@@ -3226,10 +3269,11 @@ def test_tracker_add_does_not_create_first_live_position(app_module, db, tmp_pat
     db.query(LiveTrade).delete()
     db.query(LiveHolding).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.flush()
     candidate = trigger_monitor.upsert_live_trigger_candidate(db, add_item, run_id=1)
     db.commit()
+    monkeypatch.setattr(trigger_monitor, "_volume_ratio", lambda *_: 1.2)
 
     result = trigger_monitor.run_trigger_monitor_once(
         db, require_trading_hours=False,
@@ -3265,14 +3309,15 @@ def test_live_add_semantics_survive_tracker_candidate_loss(app_module, db, tmp_p
     db.query(LiveTrade).delete()
     db.query(LiveHolding).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
     db.flush()
-    item = _watch_item(
+    item = _watch_item(evidence_level="S1",
         id="lost_tracker_add", code="000109", name="加仓恢复测试",
         is_add_position=True, target_position_id="missing_tracker_position",
     )
     candidate = trigger_monitor.upsert_live_trigger_candidate(db, item, run_id=1)
     db.commit()
+    monkeypatch.setattr(trigger_monitor, "_volume_ratio", lambda *_: 1.2)
 
     assert candidate.is_add_position is True
     result = trigger_monitor.run_trigger_monitor_once(
@@ -3307,8 +3352,8 @@ def test_unknown_legacy_live_position_semantics_fail_closed(app_module, db, tmp_
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveTrade).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
-    candidate = LiveTriggerCandidate(
+    db.add(LiveAccount(auto_execution_paused=False, id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    candidate = LiveTriggerCandidate(evidence_level="S1", execution_constraints_version=1, execution_constraints_json=json.dumps({"id": "fixture-context"}),
         account_id=1, tracker_item_id="legacy_missing_item", code="000115",
         name="旧候选", ref_price=10, target_price=12, stop_loss=9,
         position_size="3%", is_add_position=False, position_semantics_known=False,
@@ -3524,8 +3569,12 @@ def test_pending_sell_rejects_ambiguous_reduce_and_dedupes_same_target(
     )
 
     assert rejected["status"] == "rejected"
-    assert first["id"] == second["id"]
-    assert first["added_at"] == second["added_at"]
+    assert first["id"] != second["id"]
+    assert second["replaces"] == first["id"]
+    assert second["rule_version"] == 2
+    archived = tracker._data["pending_sells_archive"][-1]
+    assert archived["id"] == first["id"]
+    assert archived["exit_price"] == 16.80
     reduce_items = [item for item in tracker.get_pending_sells() if item.get("is_reduce")]
     assert len(reduce_items) == 1
     assert reduce_items[0]["exit_price"] == 16.85
@@ -3748,11 +3797,11 @@ def test_candidate_from_previous_account_epoch_cannot_trade(
     db.query(LiveTrade).delete()
     db.query(LiveAccount).delete()
     current_epoch = local_now()
-    db.add(LiveAccount(
+    db.add(LiveAccount(auto_execution_paused=False,
         id=1, name="重置后账户", initial_capital=100000, cash_balance=100000,
         created_at=current_epoch,
     ))
-    candidate = LiveTriggerCandidate(
+    candidate = LiveTriggerCandidate(evidence_level="S1", execution_constraints_version=1, execution_constraints_json=json.dumps({"id": "fixture-context"}),
         account_id=1, tracker_item_id="previous-account-epoch", code="000122",
         name="旧代次候选", ref_price=10, target_price=12, stop_loss=9,
         position_size="3%", position_semantics_known=True,
@@ -3767,6 +3816,7 @@ def test_candidate_from_previous_account_epoch_cannot_trade(
     db.add(candidate)
     db.commit()
 
+    monkeypatch.setattr(trigger_monitor, "_volume_ratio", lambda *_: 1.2)
     result = trigger_monitor.run_trigger_monitor_once(
         db, require_trading_hours=False,
         quotes={"000122": {"price": 10.8, "change_pct": 2, "volume": 100000}},
@@ -3828,7 +3878,7 @@ def test_live_auto_buy_respects_core_and_t_cap(app_module, db):
     db.query(LiveHolding).delete()
     db.query(LiveAccount).delete()
     epoch = local_now()
-    db.add(LiveAccount(
+    db.add(LiveAccount(auto_execution_paused=False,
         id=1, name="自动上限", initial_capital=100000, cash_balance=99800,
         strategy_code="000124", core_quantity=100, max_t_quantity=100,
         created_at=epoch,
@@ -3837,7 +3887,7 @@ def test_live_auto_buy_respects_core_and_t_cap(app_module, db):
         account_id=1, code="000124", name="自动上限",
         quantity=200, avg_cost=1.0, current_price=1.0,
     ))
-    candidate = LiveTriggerCandidate(
+    candidate = LiveTriggerCandidate(evidence_level="S1", execution_constraints_version=1, execution_constraints_json=json.dumps({"id": "fixture-context"}),
         account_id=1, tracker_item_id="auto-cap", code="000124", name="自动上限",
         ref_price=1.0, target_price=1.2, stop_loss=0.9, position_size="3%",
         account_epoch=epoch, status="pending", lifecycle_status="watching",

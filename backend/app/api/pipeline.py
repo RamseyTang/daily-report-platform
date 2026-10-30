@@ -1,7 +1,6 @@
 """Pipeline 控制 API"""
 
 import json
-import fcntl
 import threading
 import logging
 from datetime import datetime, date
@@ -34,11 +33,25 @@ from app.services.config_service import (
 )
 from app.schemas.common import ApiResponse
 from app.utils.auth import require_admin
+from app.utils.file_lock import lock_file, unlock_file
 from app.utils.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/pipeline", tags=["Pipeline"])
+
+
+@router.post("/{run_id}/freeze-manual-input", dependencies=[Depends(require_admin)])
+def freeze_manual_pipeline_input(run_id: int, db: Session = Depends(get_db)):
+    from app.services.manual_stage_freeze import freeze_manual_input, ManualFreezeConflict
+    try:
+        return ApiResponse(data=freeze_manual_input(db, run_id))
+    except ManualFreezeConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except RuntimeError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
 # 单飞锁：同一时刻只允许一个 pipeline 在跑。
 # trigger/resume 用 acquire(blocking=False) 抢锁；线程 finally 里释放。
@@ -54,7 +67,7 @@ def _acquire_pipeline_lock() -> bool:
     _PIPELINE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     handle = open(_PIPELINE_LOCK_PATH, "a+")
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(handle, blocking=False)
     except BlockingIOError:
         handle.close()
         _pipeline_lock.release()
@@ -68,7 +81,7 @@ def _release_pipeline_lock() -> None:
     handle, _pipeline_file_handle = _pipeline_file_handle, None
     if handle is not None:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            unlock_file(handle)
         finally:
             handle.close()
     if _pipeline_lock.locked():
@@ -80,10 +93,10 @@ def _pipeline_lock_held_by_other_process() -> bool:
     handle = open(_PIPELINE_LOCK_PATH, "a+")
     try:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(handle, blocking=False)
         except BlockingIOError:
             return True
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        unlock_file(handle)
         return False
     finally:
         handle.close()

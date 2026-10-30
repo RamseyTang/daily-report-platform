@@ -16,6 +16,7 @@ from app.utils.time_utils import local_now, local_today
 from app.utils.trading_dates import latest_trading_day_on_or_before
 from app.models.stock_analysis import StockAnalysis
 from app.models.analysis import AnalyzedNews
+from legacy.collectors.range_52w import sanitize_52w
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +189,9 @@ class StockAnalysisService:
             factor_map[code] = _row_to_dict(factor_row)
 
         quote_at = snapshot_row.quote_at
+        range_info = sanitize_52w({"source": snapshot_row.source,
+                                   "high_52w": snapshot_row.high_52w,
+                                   "low_52w": snapshot_row.low_52w})
         basic_info = {
             "code": code,
             "name": snapshot_row.name or "",
@@ -200,8 +204,9 @@ class StockAnalysisService:
                 if snapshot_row.mkt_cap and snapshot_row.mkt_cap > 1e6
                 else snapshot_row.mkt_cap
             ),
-            "high_52w": snapshot_row.high_52w,
-            "low_52w": snapshot_row.low_52w,
+            "high_52w": range_info["high_52w"],
+            "low_52w": range_info["low_52w"],
+            "range_52w_quality": range_info["range_52w_quality"],
             "market_snapshot_date": str(snapshot_date),
             "quote_at": quote_at.isoformat(timespec="seconds") if quote_at else "",
             "price_source": snapshot_row.source or "",
@@ -336,8 +341,8 @@ class StockAnalysisService:
             pe=basic_info["pe"],
             pb=basic_info["pb"],
             mkt_cap=basic_info["mkt_cap"],
-            high_52w=basic_info["high_52w"],
-            low_52w=basic_info["low_52w"],
+            high_52w=basic_info["high_52w"] if basic_info["high_52w"] is not None else "缺少可信数据",
+            low_52w=basic_info["low_52w"] if basic_info["low_52w"] is not None else "缺少可信数据",
             factor_text=self._factor_text(factor_map.get(code)),
             history_context=history_context,
             related_news_text=news_text,
@@ -382,6 +387,8 @@ class StockAnalysisService:
         universe = StockUniverse()
         snapshot = universe.get_market_snapshot(use_cache=True)
         stock_data = snapshot.get(code, {})
+        if stock_data:
+            stock_data = sanitize_52w(stock_data)
 
         if not stock_data:
             logger.warning(f"未找到股票 {code} 的快照数据")
@@ -401,8 +408,9 @@ class StockAnalysisService:
             "pe": stock_data.get("pe", 0),
             "pb": stock_data.get("pb", 0),
             "mkt_cap": round(stock_data.get("mkt_cap", 0) / 1e8, 2) if stock_data.get("mkt_cap", 0) > 1e6 else stock_data.get("mkt_cap", 0),
-            "high_52w": stock_data.get("high_52w", 0),
-            "low_52w": stock_data.get("low_52w", 0),
+            "high_52w": stock_data.get("high_52w"),
+            "low_52w": stock_data.get("low_52w"),
+            "range_52w_quality": stock_data.get("range_52w_quality"),
             "market_snapshot_date": str(factor_date),
             "quote_at": observed_at.isoformat(timespec="seconds"),
             "price_source": stock_data.get("quote_source") or stock_data.get("source") or "stock_universe",

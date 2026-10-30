@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,11 @@ from app.models.snapshot import StockSnapshot
 from app.repositories import position_repo
 from app.schemas.common import ApiResponse
 from app.services.config_service import get_notification_config_dict
-from app.services.daily_kline_sync import get_daily_kline_sync_status
+from app.services.daily_kline_sync import (
+    get_daily_kline_sync_status, _expected_target_date, _after_run_time,
+    _warmup_codes_from_cache, _candidate_pool_hash,
+)
+from app.utils.trading_dates import latest_trading_day_on_or_before
 from app.services.market_data import snapshot_price_info_map
 from app.services.operational_health import load_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
@@ -78,6 +82,52 @@ def _latest_stage_cache(db: Session) -> tuple[AnalysisRun | None, dict[str, Any]
     return run, StageCache(_stage_cache_path(run.id)).data
 
 
+def _factor_warmup_health(warmup, *, expected_date, run_id, candidate_hash, source_market_date):
+    """A completed attempt is not proof of current pool coverage."""
+    details = dict(warmup)
+    status = str(warmup.get("status") or "unknown")
+    requested = int(warmup.get("requested_count") or 0)
+    complete = int(warmup.get("remote_complete") or 0)
+    job_completed = status in {"completed", "already_completed"}
+    identity_known = bool(run_id and candidate_hash and source_market_date
+                          and warmup.get("source_run_id") and warmup.get("candidate_pool_hash"))
+    identity_matches = bool(
+        identity_known
+        and str(warmup.get("target_date") or "")[:10] == expected_date
+        and str(warmup.get("source_market_date") or "")[:10] == expected_date
+        and source_market_date == expected_date
+        and str(warmup.get("source_run_id")) == str(run_id)
+        and warmup.get("source_stage_cache") == f"stages_run_{run_id}.pkl"
+        and warmup.get("candidate_pool_hash") == candidate_hash
+    )
+    coverage_complete = bool(
+        requested and complete >= requested
+        and int(warmup.get("money_flow_complete") or 0) >= requested
+        and int(warmup.get("finance_complete") or 0) >= requested
+    )
+    details.update(
+        expected_market_date=expected_date, expected_source_run_id=run_id,
+        expected_candidate_pool_hash=candidate_hash,
+        job_completed=job_completed, coverage_complete=coverage_complete,
+        identity_status="matched" if identity_matches else "stale" if identity_known else "unknown",
+        current_coverage_complete=bool(identity_matches and job_completed and coverage_complete),
+    )
+    if status == "disabled":
+        health, message = "disabled", "收盘候选因子预热已关闭"
+    elif job_completed and not identity_matches:
+        health, message = ("warning" if identity_known else "unknown"), "预热回执日期、来源流程或候选池未匹配当前预期行情日"
+    elif job_completed:
+        health = "ok" if coverage_complete else "warning"
+        message = "收盘候选因子预热覆盖完整" if coverage_complete else "收盘候选因子预热任务已结束，远程覆盖不完整"
+    elif status in {"failed", "retry_wait"}:
+        health, message = "warning", "收盘候选因子预热失败或等待重试"
+    else:
+        health, message = "unknown", "收盘候选因子预热尚无当前可验证覆盖"
+    return _item("factor_warmup", "行情", "收盘候选因子预热", health, message,
+                 observed=complete, expected=requested or None, details=details,
+                 last_error=warmup.get("error", ""))
+
+
 def _as_local_datetime(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
@@ -90,7 +140,11 @@ def _as_local_datetime(value: Any) -> datetime | None:
     return parsed
 
 
-def _is_current_blocked_candidate(row: LiveTriggerCandidate, now: datetime) -> bool:
+def _is_current_blocked_candidate(
+    row: LiveTriggerCandidate,
+    now: datetime,
+    account_created_at: datetime | None = None,
+) -> bool:
     """Keep only blocked candidates that can still be acted on in the warning count."""
     status = str(row.status or "")
     lifecycle_status = str(row.lifecycle_status or "")
@@ -98,6 +152,13 @@ def _is_current_blocked_candidate(row: LiveTriggerCandidate, now: datetime) -> b
         return False
     if getattr(row, "archived_at", None) or getattr(row, "live_trade_id", None):
         return False
+    candidate_epoch = getattr(row, "account_epoch", None)
+    created_at = getattr(row, "created_at", None)
+    if account_created_at is not None:
+        if candidate_epoch is not None and candidate_epoch != account_created_at:
+            return False
+        if candidate_epoch is None and created_at is not None and created_at < account_created_at:
+            return False
     # Expiry alone is not a terminal transition. Until archive/execution is
     # persisted, a blocked row remains actionable cleanup debt.
     return True
@@ -326,6 +387,44 @@ def diagnostics(db: Session = Depends(get_db)):
         },
     ))
 
+    scoring_record = persisted_health.get("news_scoring") or {}
+    scoring_health = cache.get("news_scoring_health") or scoring_record.get("value") or {}
+    scoring_status = str(scoring_health.get("status") or "unknown")
+    checks.append(_item(
+        "news_scoring", "分析", "新闻评分分布", scoring_status,
+        "新闻评分分布与同阈值历史基线一致"
+        if scoring_status == "ok" else
+        "新闻评分占比显著偏离同阈值历史基线，需抽样复核"
+        if scoring_status == "warning" else
+        "最近流程没有评分分布健康记录",
+        observed=scoring_health.get("rates"),
+        expected=scoring_health.get("baseline"),
+        details={
+            **scoring_health,
+            "recorded_at": scoring_record.get("recorded_at", ""),
+            "run_id": scoring_record.get("run_id"),
+        },
+    ))
+
+    holder_news_record = persisted_health.get("holder_news") or {}
+    holder_news = cache.get("holder_news_coverage") or holder_news_record.get("value") or {}
+    holder_news_status = "ok" if holder_news else "unknown"
+    checks.append(_item(
+        "holder_news", "分析", "持仓直接消息覆盖", holder_news_status,
+        (
+            f"{holder_news.get('holding_count', 0)} 只持仓中 "
+            f"{holder_news.get('covered_holding_count', 0)} 只有本轮直接消息"
+            if holder_news else "最近流程没有持仓直接消息覆盖记录"
+        ),
+        observed=holder_news.get("covered_holding_count"),
+        expected=holder_news.get("holding_count"),
+        details={
+            **holder_news,
+            "recorded_at": holder_news_record.get("recorded_at", ""),
+            "run_id": holder_news_record.get("run_id"),
+        },
+    ))
+
     market_record = persisted_health.get("market_data") or {}
     market_recorded = "market_data" in cache or bool(market_record.get("value"))
     market_data = cache.get("market_data") or market_record.get("value") or {}
@@ -395,19 +494,30 @@ def diagnostics(db: Session = Depends(get_db)):
 
     macro_missing = [key for key in ("cpi", "ppi", "pmi", "lpr") if not _valid_macro_value(key)]
     macro_cached = [key for key, value in macro.items() if isinstance(value, dict) and value.get("cached")]
+    from legacy.collectors.macro_collector import macro_freshness
+    macro_freshness_details = {
+        key: macro_freshness(key, macro.get(key) or {}, now.date())
+        for key in ("cpi", "ppi", "pmi", "lpr")
+        if isinstance(macro.get(key) or {}, dict)
+    }
+    macro_freshness_warnings = [
+        key for key, value in macro_freshness_details.items() if value["status"] != "ok"
+    ]
     macro_status = (
         "unknown" if not macro_recorded
         else "error" if len(macro_missing) == 4
-        else "warning" if macro_missing or macro_cached
+        else "warning" if macro_missing or macro_cached or macro_freshness_warnings
         else "ok"
     )
     checks.append(_item(
         "macro", "数据源", "宏观数据", macro_status,
-        "最近流程没有宏观健康记录" if macro_status == "unknown" else "宏观数据完整且来自实时采集" if macro_status == "ok" else f"缺失 {len(macro_missing)} 项，缓存回退 {len(macro_cached)} 项",
+        "最近流程没有宏观健康记录" if macro_status == "unknown" else "宏观数据完整且通过期数与来源鲜度检查" if macro_status == "ok" else f"缺失 {len(macro_missing)} 项，缓存回退 {len(macro_cached)} 项，鲜度待核实 {len(macro_freshness_warnings)} 项",
         observed=macro, expected=["cpi", "ppi", "pmi", "lpr"],
         details={
             "missing": macro_missing,
             "cached": macro_cached,
+            "freshness": macro_freshness_details,
+            "freshness_warnings": macro_freshness_warnings,
             "recorded_at": macro_record.get("recorded_at", ""),
             "run_id": macro_record.get("run_id"),
         },
@@ -434,12 +544,13 @@ def diagnostics(db: Session = Depends(get_db)):
 
     kline = get_daily_kline_sync_status()
     kline_status = (
+        "unknown" if kline.get("status") == "waiting_close" else
         "error" if kline.get("last_error") else "warning"
         if not kline.get("coverage_known", True) or kline.get("stale") or kline.get("missing") else "ok"
     )
     checks.append(_item(
         "kline_sync", "行情", "日 K 增量同步", kline_status,
-        "日 K 同步正常" if kline_status == "ok" else (
+        "日 K 等待收盘后同步" if kline.get("status") == "waiting_close" else "日 K 同步正常" if kline_status == "ok" else (
             "日 K 同步缺少可信覆盖率分母" if not kline.get("coverage_known", True)
             else "日 K 同步有缺口或报错"
         ),
@@ -447,27 +558,17 @@ def diagnostics(db: Session = Depends(get_db)):
         last_error=kline.get("last_error", ""),
     ))
 
-    warmup = kline.get("factor_warmup") or {}
-    warmup_status = str(warmup.get("status") or "unknown")
-    requested = int(warmup.get("requested_count") or 0)
-    remote_complete = int(warmup.get("remote_complete") or 0)
-    if warmup_status in {"completed", "already_completed"}:
-        factor_warmup_status = "ok" if not requested or remote_complete >= requested else "warning"
-        factor_warmup_message = "收盘候选因子预热完成" if factor_warmup_status == "ok" else "收盘候选因子预热完成，但远程覆盖不完整"
-    elif warmup_status == "disabled":
-        factor_warmup_status, factor_warmup_message = "disabled", "收盘候选因子预热已关闭"
-    elif warmup_status in {"failed", "retry_wait"}:
-        factor_warmup_status, factor_warmup_message = "warning", "收盘候选因子预热失败或等待重试"
-    elif warmup_status == "skipped_no_candidates":
-        factor_warmup_status, factor_warmup_message = "unknown", "没有可用于收盘因子预热的阶段候选"
-    else:
-        factor_warmup_status, factor_warmup_message = "unknown", "收盘候选因子预热尚未运行"
-    checks.append(_item(
-        "factor_warmup", "行情", "收盘候选因子预热", factor_warmup_status,
-        factor_warmup_message,
-        observed=remote_complete, expected=requested or None,
-        details=warmup,
-        last_error=warmup.get("error", ""),
+    expected_market = _expected_target_date()
+    if not _after_run_time(settings.DAILY_KLINE_SYNC_AFTER, expected_market):
+        expected_market = latest_trading_day_on_or_before(expected_market - timedelta(days=1))
+    expected_codes, selection = _warmup_codes_from_cache(
+        db, cache, settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES,
+    )
+    checks.append(_factor_warmup_health(
+        kline.get("factor_warmup") or {}, expected_date=str(expected_market),
+        run_id=run.id if run else None,
+        candidate_hash=_candidate_pool_hash(expected_codes) if expected_codes and not selection.get("selection_error") else "",
+        source_market_date=str(cache.get("market_data_date") or "")[:10],
     ))
 
     monitor = get_monitor_status()
@@ -564,8 +665,14 @@ def diagnostics(db: Session = Depends(get_db)):
             for scope, counts in scope_counts.items()
             if isinstance(counts, dict)
         }
+        unconfirmed_execution_by_scope = {
+            str(scope): int((counts or {}).get("executed_without_confirmed_trigger") or 0)
+            for scope, counts in scope_counts.items()
+            if isinstance(counts, dict)
+        }
         missed_execution = sum(missed_by_scope.values())
         invalid_window_execution = sum(invalid_window_by_scope.values())
+        unconfirmed_execution = sum(unconfirmed_execution_by_scope.values())
     else:
         missed_execution = int(
             (trigger_audit.get("counts") or {}).get("triggered_but_not_executed") or 0
@@ -575,7 +682,11 @@ def diagnostics(db: Session = Depends(get_db)):
             (trigger_audit.get("counts") or {}).get("executed_outside_eligible_window") or 0
         )
         invalid_window_by_scope = {"tracker_buy": invalid_window_execution}
-    execution_violations = missed_execution + invalid_window_execution
+        unconfirmed_execution = int(
+            (trigger_audit.get("counts") or {}).get("executed_without_confirmed_trigger") or 0
+        )
+        unconfirmed_execution_by_scope = {"tracker_buy": unconfirmed_execution}
+    execution_violations = missed_execution + invalid_window_execution + unconfirmed_execution
     audit_message = str(trigger_audit.get("message") or "")
     checks.append(_item(
         "trigger_execution_audit", "交易", "tracker 触发执行一致性", trigger_audit_status,
@@ -598,6 +709,7 @@ def diagnostics(db: Session = Depends(get_db)):
             "expected_audit_schema_version": TRIGGER_AUDIT_SCHEMA_VERSION,
             "missed_execution_by_scope": missed_by_scope,
             "invalid_window_execution_by_scope": invalid_window_by_scope,
+            "unconfirmed_execution_by_scope": unconfirmed_execution_by_scope,
         },
     ))
 
@@ -605,18 +717,27 @@ def diagnostics(db: Session = Depends(get_db)):
         LiveTriggerCandidate.status == "pending"
     ).all()
     active_count = sum(1 for row in pending_candidates if is_live_candidate_active(row))
+    account_epochs = {
+        row.id: row.created_at
+        for row in db.query(LiveAccount).all()
+    }
     blocked_pending = sum(
-        1 for row in pending_candidates if _is_current_blocked_candidate(row, now)
+        1 for row in pending_candidates
+        if _is_current_blocked_candidate(row, now, account_epochs.get(row.account_id))
     )
     stale_count = sum(
         1 for row in pending_candidates
-        if not is_live_candidate_active(row) and not _is_current_blocked_candidate(row, now)
+        if not is_live_candidate_active(row)
+        and not _is_current_blocked_candidate(row, now, account_epochs.get(row.account_id))
         and str(row.lifecycle_status or "") != "blocked"
     )
     blocked_live_rows = db.query(LiveTriggerCandidate).filter(
         LiveTriggerCandidate.status == "blocked"
     ).all()
-    blocked_live = sum(1 for row in blocked_live_rows if _is_current_blocked_candidate(row, now))
+    blocked_live = sum(
+        1 for row in blocked_live_rows
+        if _is_current_blocked_candidate(row, now, account_epochs.get(row.account_id))
+    )
     tracker_state_error = ""
     try:
         tracker_state = position_repo.require_tracker_state_ready(
@@ -674,7 +795,7 @@ def diagnostics(db: Session = Depends(get_db)):
     terminal_pending_blocked = sum(
         1 for row in pending_candidates
         if str(row.lifecycle_status or "") == "blocked"
-        and not _is_current_blocked_candidate(row, now)
+        and not _is_current_blocked_candidate(row, now, account_epochs.get(row.account_id))
     )
     terminal_counts["blocked_history"] = (
         max(0, terminal_counts["blocked"] - blocked_live)

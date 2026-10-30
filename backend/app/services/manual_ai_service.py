@@ -29,17 +29,20 @@ from app.services.config_service import get_ai_mode_config_dict, get_config
 from app.services.operational_health import record_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
 from app.services.data_health import classify_candidate_data_health
+from app.services.scoring_terminal import digest as scoring_digest
 from app.utils.time_utils import local_now, local_now_iso, local_today
 
 logger = logging.getLogger(__name__)
 
 TASK_PIPELINE_SCORING = "pipeline_scoring"
+TASK_SCORING_RESOLUTION = "scoring_resolution"
 TASK_PIPELINE_DECISION = "pipeline_decision"
 TASK_LIVE_ADVICE = "live_advice"
 TASK_PHASE_C = "phase_c"
 TASK_STOCK_ANALYSIS = "stock_analysis"
 
 VALID_TASK_TYPES = {
+    TASK_SCORING_RESOLUTION,
     TASK_PIPELINE_SCORING,
     TASK_PIPELINE_DECISION,
     TASK_LIVE_ADVICE,
@@ -68,7 +71,7 @@ class ManualTaskApplyingError(ManualTaskStateConflictError):
     """The task was claimed by another apply request and has side effects in flight."""
 
 SERENITY_MANUAL_GUIDE = {
-    "principle": "Serenity 口径：先证明真实瓶颈/催化存在，再判断 A 股映射、可交易性、反证和执行节奏；不要把新闻热度直接等同于买入理由。",
+    "principle": "按成长、周期、资产修复、事件驱动等适用方法验证投资论点，再独立判断估值/价格计划和执行确认；不要求每家公司都存在产业链瓶颈，也不把新闻热度当买入理由。",
     "evidence_ladder": [
         "S1 官方公告/交易所文件/财报/监管文件",
         "S2 公司确认/权威媒体/产业链可交叉验证数据",
@@ -76,11 +79,13 @@ SERENITY_MANUAL_GUIDE = {
     ],
     "checklist": [
         "证据等级是什么，是否有第二来源或可验证事实",
-        "真实瓶颈是什么：供需缺口、订单、价格、政策、技术突破或产能约束",
+        "选择适用研究类型并核关键证据：成长质量、周期供需、资产现金修复或事件兑现；产业链瓶颈只是其中一种，不强凑全部因素",
         "A 股受益路径是否清楚：谁直接受益，谁只是概念沾边",
         "价格与交易条件是否支持：不追高，明确触发/失效/止损",
         "反证条件是否写清：什么发生时说明这条 thesis 错了",
         "复盘时按 thesis 归因：理解错、映射错、时机错、执行错、市场系统性因素",
+        "关键证据不足与辅助因子缺失分开；资金流缺失不是全局禁买，但不得用默认分冒充实测证据",
+        "论点和估值计划成立后可以创建等待未来触发的条件候选；实际成交仍需有效snapshot、分钟/量能及所有原有门禁，不要求创建时已触发",
     ],
 }
 
@@ -221,6 +226,12 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
                 "action_price_rule": "不要输出成交价；系统会用最新 snapshot 填充和校验。",
                 "live_only_rule": "live-only 风险管理动作必须明确说明不计入 tracker 推荐成败。",
             },
+            "risk_guard": {
+                "single_position_warning_pct": settings.LIVE_SINGLE_POSITION_WARNING_PCT,
+                "single_position_block_buy_pct": settings.LIVE_SINGLE_POSITION_BLOCK_BUY_PCT,
+                "min_cash_buffer_pct": settings.LIVE_MIN_CASH_BUFFER_PCT,
+                "rule": "命中红色集中度或现金护栏时，不得新增 live buy；hold/sell/reduce 仍可输出。",
+            },
         },
         TASK_PHASE_C: {
             "required_order": [
@@ -238,6 +249,12 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
                 ],
                 "failure_type_values": ["新闻理解", "A股映射", "时机", "执行", "市场系统性", "数据口径"],
             },
+            "feedback_evaluation_contract": {
+                "source_types": ["tomorrow_focus", "lesson"],
+                "tomorrow_focus_statuses": ["fulfilled", "partial", "missed", "pending", "not_observable"],
+                "lesson_statuses": ["corrected", "partial", "repeated", "pending", "not_observable"],
+                "rule": "逐条评估 state_audit.previous_retrospect.sections；只引用本轮客观证据。",
+            },
         },
         TASK_STOCK_ANALYSIS: {
             "required_order": [
@@ -252,7 +269,7 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
         },
         TASK_PIPELINE_SCORING: {
             "required_order": [
-                "1. 先判证据等级和真实瓶颈",
+                "1. 先判证据等级和适用的成长/周期/资产修复/事件论点",
                 "2. 再判 A 股映射",
                 "3. 最后给分和可交易性",
             ],
@@ -297,6 +314,8 @@ def _live_account_audit(db: Session) -> dict:
             return {}
         payload = _account_payload(db, acc)
         account = payload.get("account") or {}
+        from app.services.live_risk_guard import build_live_risk_guard
+        risk_guard = build_live_risk_guard(account, payload.get("holdings") or [])
         return {
             "account_id": acc.id,
             "name": acc.name,
@@ -309,6 +328,7 @@ def _live_account_audit(db: Session) -> dict:
             "strategy_profile": account.get("strategy_profile", ""),
             "updated_at": str(acc.updated_at) if acc.updated_at else "",
             "holdings": payload.get("holdings") or [],
+            "risk_guard": risk_guard,
             "snapshot": payload.get("snapshot") or {},
             "price_sync": payload.get("price_sync") or {},
         }
@@ -645,7 +665,10 @@ def build_manual_state_audit(
     已成交动作、收盘后待刷新候选误读成当前问题。
     """
     run = db.query(AnalysisRun).filter(AnalysisRun.id == run_id).first() if run_id else None
-    audit_anchor_date = run.run_date if run and run.run_date else local_today()
+    audit_anchor_date = (
+        (run.market_snapshot_date or run.run_date) if task_type == TASK_PHASE_C and run
+        else run.run_date if run and run.run_date else local_today()
+    )
     live_account = _live_account_audit(db)
     tracker_state = _tracker_state_audit(db)
     latest_advice = _latest_live_advice_audit(db, run_id)
@@ -730,7 +753,6 @@ def _audit_fingerprint(audit: dict) -> str:
                     bucket,
                     row.get("status"),
                     row.get("ref_price"),
-                    row.get("last_price"),
                     row.get("target_price"),
                     row.get("stop_loss"),
                     row.get("is_add_position"),
@@ -770,13 +792,11 @@ def _audit_fingerprint(audit: dict) -> str:
     previous_retrospect = audit.get("previous_retrospect") or {}
     payload = {
         "cash": account.get("cash_balance"),
-        "total": account.get("total_value"),
         "holdings": [
             (
                 h.get("code"),
                 h.get("quantity"),
                 h.get("avg_cost"),
-                h.get("current_price"),
             )
             for h in account.get("holdings") or []
             if isinstance(h, dict)
@@ -805,7 +825,7 @@ def _audit_fingerprint(audit: dict) -> str:
             "open": [
                 (
                     p.get("id"), p.get("code"), p.get("entry_price"),
-                    p.get("current_price"), p.get("target_price"), p.get("stop_loss"),
+                    p.get("target_price"), p.get("stop_loss"),
                     p.get("position_size"), p.get("holding_type"), p.get("horizon"),
                     p.get("planned_min_trading_days"), p.get("planned_max_trading_days"),
                     p.get("hard_stop_loss"), p.get("soft_stop_loss"),
@@ -818,7 +838,7 @@ def _audit_fingerprint(audit: dict) -> str:
                 (
                     w.get("id"), w.get("code"), w.get("status"),
                     w.get("lifecycle_status"), w.get("lifecycle_reason"),
-                    w.get("ref_price"), w.get("current_price"),
+                    w.get("ref_price"),
                     w.get("target_price"), w.get("stop_loss"),
                     w.get("position_size"), w.get("trigger_condition"),
                     w.get("invalidate_condition"), w.get("trigger_rule") or {},
@@ -833,13 +853,12 @@ def _audit_fingerprint(audit: dict) -> str:
             "pending_sells": [
                 (
                     s.get("id"), s.get("position_id"), s.get("code"), s.get("exit_price"),
-                    s.get("current_price"), s.get("status"), s.get("urgency"),
+                    s.get("status"), s.get("urgency"),
                     s.get("is_reduce"), s.get("reduce_to"), s.get("trigger_condition"),
                     s.get("execute_on_next_quote"), s.get("exit_reason_category"),
                     s.get("early_exit_guard"), s.get("required_close_confirmations"),
                     s.get("exit_guard_confirm_dates") or [],
                     s.get("actual_trading_days"), s.get("planned_min_trading_days"),
-                    s.get("trigger_eval_note"), s.get("last_eval") or {},
                     s.get("exit_reason"),
                 )
                 for s in tracker.get("pending_sells") or []
@@ -891,22 +910,85 @@ def _ensure_task_audit_fresh_for_apply(db: Session, task: ManualAITask) -> None:
     )
 
 
-def task_to_dict(task: ManualAITask, include_payload: bool = True) -> dict:
+def task_recovery_state(task: ManualAITask) -> dict:
+    """Presentation hint only; actual recovery still claims the DB lease."""
+    allowed, reason = False, 'not_recoverable_state'
+    if task.status in {'applying', 'finalizing'}:
+        lease = task.applying_at or task.submitted_at or task.created_at
+        if task.status == 'applying' and task.result_ref:
+            reason = 'business_result_present_requires_operator_review'
+        elif task.status == 'finalizing' and task.error_msg:
+            allowed, reason = True, 'finalization_failed'
+        elif lease and lease > local_now() - timedelta(seconds=APPLY_LEASE_SECONDS):
+            reason = 'active_lease'
+        else:
+            allowed, reason = True, 'lease_expired'
+    return {'allowed': allowed, 'reason': reason, 'push_dingtalk': False}
+
+
+def recover_task(db: Session, task_id: int) -> dict:
+    task = db.get(ManualAITask, task_id)
+    if not task or not task_recovery_state(task)['allowed']:
+        raise ManualTaskStateConflictError('任务尚不能恢复，请刷新任务状态或等待现有租约结束')
+    return apply_task(db, task_id, push_dingtalk=False)
+
+
+def _persist_research_sync_result(db: Session, task_id: int, observed: str | None, updated: dict) -> dict:
+    """A delayed conflict/error cannot overwrite another request's sync success."""
+    changed = db.query(ManualAITask).filter(
+        ManualAITask.id == task_id, ManualAITask.status == 'applied',
+        ManualAITask.result_ref == observed if observed is not None else ManualAITask.result_ref.is_(None),
+    ).update({ManualAITask.result_ref: _json_dumps(updated)}, synchronize_session=False)
+    db.commit()
+    db.expire_all()
+    if changed:
+        return updated
+    current = db.get(ManualAITask, task_id)
+    return _json_loads(current.result_ref, updated) if current else updated
+
+
+def reconcile_task_research(db: Session, task_id: int, body: dict) -> dict:
+    task = db.get(ManualAITask, task_id)
+    if not task or task.status != 'applied' or task.task_type != TASK_PIPELINE_DECISION:
+        raise ManualTaskStateConflictError('仅已入库的决策任务可单独同步研究回执')
+    frozen = (_json_loads(task.input_json, {}) or {}).get('research_watch') or {}
+    observed = task.result_ref
+    stored = _json_loads(observed, {}) or {}
+    if (stored.get('research_watch_sync') or {}).get('status') in {'synced', 'skipped'}:
+        return stored
+    from app.services.research_watch_store import apply_daily_receipts
+    revision = body.get('expected_revision')
+    if type(revision) is not int or revision < 1:
+        raise ValueError('expected_revision_required')
+    sync = apply_daily_receipts(_json_loads(task.output_json, {}) or {}, frozen,
+        request_id=f'manual-ai:{task_id}:research-reconcile:{revision}',
+        reconcile_revision=revision, reconcile_reason=body.get('reason'))
+    updated = dict(stored, research_watch_sync=sync)
+    return _persist_research_sync_result(db, task_id, observed, updated)
+
+
+def task_to_dict(task: ManualAITask, include_payload: bool = True, *, compact: bool = False) -> dict:
     data = {
         "id": task.id,
         "task_type": task.task_type,
         "run_id": task.run_id,
         "status": task.status,
-        "input_ref": _json_loads(task.input_ref, task.input_ref),
-        "result_ref": _json_loads(task.result_ref, task.result_ref),
         "applying_at": str(task.applying_at) if task.applying_at else "",
         "notification_state": task.notification_state or "pending",
+        "recovery": task_recovery_state(task),
         "schema_version": task.schema_version,
         "error_msg": task.error_msg or "",
         "created_at": str(task.created_at) if task.created_at else "",
         "submitted_at": str(task.submitted_at) if task.submitted_at else "",
         "applied_at": str(task.applied_at) if task.applied_at else "",
     }
+    if compact:
+        data["error_msg"] = data["error_msg"][:500]
+        data["error_truncated"] = len(task.error_msg or "") > 500
+        data["detail_url"] = f"/api/manual-ai/tasks/{task.id}"
+        return data
+    data["input_ref"] = _json_loads(task.input_ref, task.input_ref)
+    data["result_ref"] = _json_loads(task.result_ref, task.result_ref)
     if include_payload:
         data["input_json"] = _json_loads(task.input_json, {})
         data["output_json"] = _json_loads(task.output_json, None)
@@ -1040,6 +1122,7 @@ def list_tasks(
     status: str = "",
     task_type: str = "",
     limit: int = 50,
+    compact: bool = False,
 ) -> list[dict]:
     q = db.query(ManualAITask)
     if status:
@@ -1047,13 +1130,17 @@ def list_tasks(
     if task_type:
         q = q.filter(ManualAITask.task_type == task_type)
     rows = q.order_by(desc(ManualAITask.id)).limit(max(1, min(limit, 200))).all()
-    return [task_to_dict(t, include_payload=False) for t in rows]
+    return [task_to_dict(t, include_payload=False, compact=compact) for t in rows]
 
 
 def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     task = db.get(ManualAITask, task_id)
     if not task:
         raise ValueError("任务不存在")
+    if task.task_type in {TASK_PIPELINE_DECISION, TASK_LIVE_ADVICE, TASK_PHASE_C}:
+        from app.services.historical_research_contract import reject_historical_execution_payload
+        reject_historical_execution_payload(output)
+        reject_historical_execution_payload(task.input_json)
     _validate_task_run_for_write(db, task)
 
     parsed = _parse_output(output)
@@ -1093,7 +1180,8 @@ def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict
     if not task_lock.acquire(blocking=False):
         raise ManualTaskApplyingError("任务正在应用，请勿重复请求")
     try:
-        return _apply_task_claimed(db, task_id, push_dingtalk=push_dingtalk)
+        result = _apply_task_claimed(db, task_id, push_dingtalk=push_dingtalk)
+        return _sync_applied_research_review(db, task_id, result)
     finally:
         task_lock.release()
         with _APPLY_LOCKS_GUARD:
@@ -1101,7 +1189,65 @@ def apply_task(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict
                 _APPLY_LOCKS.pop(task_id, None)
 
 
+def _sync_applied_research_review(db: Session, task_id: int, result: dict) -> dict:
+    """Reconcile journal work after durable business success, never rerun business.
+
+    Only newly frozen closure contexts opt in. A failed/conflicting journal write
+    is visible and retryable by applying the already-applied task; it must never
+    turn a committed pipeline decision into a failed business task.
+    """
+    observed = None
+    try:
+        task = db.get(ManualAITask, task_id)
+        if not task or task.status != "applied" or task.task_type != TASK_PIPELINE_DECISION:
+            return result
+        frozen = (_json_loads(task.input_json, {}) or {}).get("research_watch") or {}
+        if frozen.get("closure_version") != 1:
+            return result
+        observed = task.result_ref
+        stored = _json_loads(observed, {}) or {}
+        if (stored.get("research_watch_sync") or {}).get("status") in {"synced", "skipped"}:
+            return stored
+        from app.services.research_watch_store import apply_daily_receipts
+        sync = apply_daily_receipts(
+            _json_loads(task.output_json, {}) or {}, frozen,
+            request_id=f"manual-ai:{task_id}:research-watch",
+        )
+        if sync.get("status") == "failed" and "revision" not in sync:
+            try:
+                from app.services.research_watch_daily import build_daily_watch_context
+                context = build_daily_watch_context()
+                if context.get("available"):
+                    sync = dict(sync, revision=context["revision"])
+            except Exception:
+                pass
+        updated = dict(result, research_watch_sync=sync)
+        return _persist_research_sync_result(db, task_id, observed, updated)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("[research-watch] task#%s post-apply sync pending: %s", task_id, type(exc).__name__)
+        sync = {"status": "failed", "reason": "journal_sync_pending"}
+        try:
+            from app.services.research_watch_daily import build_daily_watch_context
+            context = build_daily_watch_context()
+            if context.get("available"):
+                sync["revision"] = context["revision"]
+        except Exception:
+            pass
+        updated = dict(result, research_watch_sync=sync)
+        try:
+            return _persist_research_sync_result(db, task_id, observed, updated)
+        except Exception:
+            db.rollback()
+        return updated
+
+
 def _apply_task_claimed(db: Session, task_id: int, *, push_dingtalk: bool = True) -> dict:
+    observed = db.get(ManualAITask, task_id)
+    if observed is not None and observed.task_type in {TASK_PIPELINE_DECISION, TASK_LIVE_ADVICE, TASK_PHASE_C}:
+        from app.services.historical_research_contract import reject_historical_execution_payload
+        reject_historical_execution_payload(observed.input_json)
+        reject_historical_execution_payload(observed.output_json)
     task, token, resume_finalizing = _claim_task_apply(db, task_id)
     if task.status == "applied":
         result = _json_loads(task.result_ref, None)
@@ -1135,7 +1281,10 @@ def _apply_task_claimed(db: Session, task_id: int, *, push_dingtalk: bool = True
             })
             preview = "；".join(str(x.get("message") or x.get("type")) for x in red_lights[:3])
             raise ValueError(f"手动输出触发红灯检查：{preview}")
-        if task.task_type == TASK_PIPELINE_SCORING:
+        if task.task_type == TASK_SCORING_RESOLUTION:
+            from app.services.scoring_terminal import apply_resolution
+            result = apply_resolution(db, task, output)
+        elif task.task_type == TASK_PIPELINE_SCORING:
             result = _apply_pipeline_scoring(db, task, output)
         elif task.task_type == TASK_PIPELINE_DECISION:
             result = _apply_pipeline_decision(db, task, output, push_dingtalk=False)
@@ -1194,7 +1343,7 @@ def _task_result_or_conflict(task: ManualAITask | None) -> tuple[ManualAITask, s
 
 def _claim_task_apply(db: Session, task_id: int) -> tuple[ManualAITask, str, bool]:
     """Claim a task with a lease token; stale owners cannot write back."""
-    task = db.get(ManualAITask, task_id)
+    task = db.query(ManualAITask).populate_existing().filter(ManualAITask.id == task_id).first()
     if not task:
         raise ValueError("任务不存在")
     _validate_task_run_for_write(db, task)
@@ -1231,6 +1380,10 @@ def _claim_task_apply(db: Session, task_id: int) -> tuple[ManualAITask, str, boo
             ManualAITask.id == task_id,
             ManualAITask.status == task.status,
             ManualAITask.apply_token == task.apply_token if task.apply_token else ManualAITask.apply_token.is_(None),
+            # A heartbeat renews this timestamp without rotating the owner token.
+            # Compare what was observed so renewal between SELECT and CAS wins.
+            ManualAITask.applying_at == task.applying_at if task.applying_at else ManualAITask.applying_at.is_(None),
+            ManualAITask.error_msg == task.error_msg if task.error_msg is not None else ManualAITask.error_msg.is_(None),
         ]
         next_status = task.status
     else:
@@ -1323,9 +1476,10 @@ def _token_update(
         )
         .update(values, synchronize_session=False)
     )
-    db.commit()
     if not updated:
+        db.rollback()
         raise ManualTaskApplyingError("任务已被其他请求接管，当前请求不能回写")
+    db.commit()
 
 
 def _start_apply_heartbeat(task_id: int, token: str):
@@ -1622,7 +1776,8 @@ def mark_run_manual_waiting(
     set_current_run_id(None)
 
 
-def _scoring_task_config(db: Optional[Session]) -> dict:
+def _scoring_task_config(db: Optional[Session], run: AnalysisRun | None = None) -> dict:
+    from app.services.run_scoring_policy import thresholds_for_run
     """手动评分任务展示/应用共用的阈值快照，避免 UI 和落库口径漂移。"""
 
     def _cfg_float(key: str, fallback: float) -> float:
@@ -1633,8 +1788,7 @@ def _scoring_task_config(db: Optional[Session]) -> dict:
         except (TypeError, ValueError):
             return fallback
 
-    high_th = _cfg_float("scoring.high_value_threshold", 8.0)
-    mid_th = _cfg_float("scoring.mid_value_threshold", 6.5)
+    high_th, mid_th = thresholds_for_run(db, run)
     return {
         "thresholds": {
             "high_value_threshold": high_th,
@@ -1663,6 +1817,7 @@ def _scoring_task_config(db: Optional[Session]) -> dict:
 
 
 def _scoring_thresholds_from_task(task: ManualAITask, db: Session) -> tuple[float, float]:
+    from app.services.run_scoring_policy import thresholds_for_run
     input_json = _json_loads(task.input_json, {}) or {}
     cfg = input_json.get("scoring_config") if isinstance(input_json, dict) else {}
     thresholds = cfg.get("thresholds") if isinstance(cfg, dict) else {}
@@ -1674,6 +1829,10 @@ def _scoring_thresholds_from_task(task: ManualAITask, db: Session) -> tuple[floa
         mid_th = float(thresholds.get("mid_value_threshold"))
     except (AttributeError, TypeError, ValueError):
         mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    run = db.get(AnalysisRun, task.run_id) if task.run_id is not None else None
+    if run and run.high_value_threshold is not None and run.mid_value_threshold is not None:
+        if (high_th, mid_th) != thresholds_for_run(db, run):
+            raise ValueError("评分任务阈值与运行冻结阈值冲突，请核对任务，禁止混用评分口径")
     return high_th, mid_th
 
 
@@ -1871,15 +2030,39 @@ def build_pipeline_scoring_input(run_id: int, raw_news: list, db: Optional[Sessi
             "url": item.get("url", ""),
         })
     cache = StageCache(_stage_cache_path(run_id))
+    from app.services.research_workbench import scoring_plan
+    work_plan = scoring_plan(raw_news or [])
+    work_plan['groups'] = [g for g in work_plan['groups'] if len(g['indices']) > 1]
+    work_plan['batch_interface'] = 'scripts/research_workbench.py scoring-batch --scoring-task TASK_ID --offset N --limit 24 (fresh context guard required); exact full frozen source fields, columnar encoding, no reading receipt created'
     company_industry_hints, company_industry_hints_health = _build_company_industry_hints_with_health(raw_news)
+    from app.services.news_triage import build_triage
+    protected = None
+    if db is not None:
+        account = build_manual_state_audit(db, run_id, task_type=TASK_PIPELINE_SCORING)
+        def names(value):
+            if isinstance(value, dict):
+                return ([str(value['name'])] if value.get('name') else []) + [n for v in value.values() for n in names(v)]
+            if isinstance(value, list):
+                return [n for v in value for n in names(v)]
+            return []
+        # Failed identity/state audits disable routing rather than hiding exposure.
+        from app.models.live_trading import LiveAccount
+        live_exists = db.query(LiveAccount.id).first() is not None
+        if (not (account.get('tracker_current') or {}).get('recovery_required')
+                and (not live_exists or account.get('live_account_current'))):
+            protected = names(account)
+    triage = build_triage(raw_news or [], protected_names=protected)
     return {
         "run_id": run_id,
         "stage_cache_path": _stage_cache_path(run_id),
         "raw_news_count": len(raw_news or []),
+        "scoring_work_plan": work_plan,
+        "news_triage": triage,
+        "frozen_source_hashes": [scoring_digest(n) for n in raw_news or []],
         "news_source_health": cache.get("news_source_health", {}),
         "company_industry_hints": company_industry_hints,
         "company_industry_hints_health": company_industry_hints_health,
-        "scoring_config": _scoring_task_config(db),
+        "scoring_config": _scoring_task_config(db, db.get(AnalysisRun, run_id) if db is not None else None),
         "news": preview,
         "output_schema": get_task_schema(TASK_PIPELINE_SCORING),
     }
@@ -1906,32 +2089,24 @@ def _rebuild_analyzed_news_from_applied_scoring(db: Session, run_id: int) -> lis
     if not isinstance(preview, list):
         preview = []
 
-    rebuilt = []
-    for pos, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        idx = item.get("index", pos)
-        try:
-            idx = int(idx)
-        except (TypeError, ValueError):
-            idx = pos
-        base = dict(preview[idx]) if 0 <= idx < len(preview) and isinstance(preview[idx], dict) else {}
-        merged = {**base, **{k: v for k, v in item.items() if k != "index"}}
-        try:
-            merged["score"] = float(merged.get("score") or 0)
-        except (TypeError, ValueError):
-            merged["score"] = 0.0
-        merged.setdefault("sentiment", "")
-        merged.setdefault("sector", "")
-        merged.setdefault("brief", str(merged.get("content") or merged.get("title") or "")[:120])
-        rebuilt.append(merged)
-    return rebuilt
+    from app.services.scoring_terminal import normalize_items, digest
+    from app.models.analysis import ScoringReviewBlock
+    sources = list(preview)
+    for routed in (input_data.get('news_triage') or {}).get('routed', []):
+        sources[routed['index']] = routed['frozen_source']
+    for block in db.query(ScoringReviewBlock).filter_by(task_id=scoring_task.id).all():
+        if 0 <= block.news_index < len(sources):
+            sources[block.news_index] = _json_loads(block.source_json, {})
+    return normalize_items(items, sources, run_id=run_id, task_id=scoring_task.id,
+                           input_hash=digest(input_data), triage_plan=input_data.get("news_triage"))
 
 
 def _decision_news_row(news: dict) -> dict:
+    from app.services.scoring_terminal import AUDIT_FIELDS
     return {
+        **{key: news[key] for key in AUDIT_FIELDS if key in news},
         "title": news.get("title", ""),
-        "score": news.get("score", 0),
+        "score": news.get("score"),
         "sentiment": news.get("sentiment", ""),
         "sector": news.get("sector", ""),
         "brief": news.get("brief", ""),
@@ -1959,8 +2134,9 @@ def _select_decision_news(
     mid_limit: int = 30,
 ) -> tuple[list[dict], list[dict]]:
     """分层选新闻；同标题只保留最高分，避免中价值补充变成重复噪声。"""
+    from app.services.scoring_terminal import numeric_score
     rows = sorted(
-        (n for n in (analyzed_news or []) if isinstance(n, dict)),
+        (n for n in (analyzed_news or []) if isinstance(n, dict) and numeric_score(n) is not None),
         key=lambda n: _safe_float(n.get("score")),
         reverse=True,
     )
@@ -1982,6 +2158,61 @@ def _select_decision_news(
         if len(high_news) >= high_limit and len(mid_news) >= mid_limit:
             break
     return high_news, mid_news
+
+
+def _holding_news_overlay(db: Session, analyzed_news: list[dict]) -> tuple[list[dict], dict]:
+    """Keep direct holding mentions visible even when their score is below the cutoff."""
+    from app.models.live_trading import LiveHolding
+    from app.repositories import position_repo
+
+    holdings: dict[str, dict[str, Any]] = {}
+    for row in position_repo.list_open():
+        code = str(row.get("code") or "").strip()
+        if code:
+            holdings.setdefault(code, {"code": code, "names": set(), "scopes": set()})
+            holdings[code]["names"].add(str(row.get("name") or "").strip())
+            holdings[code]["scopes"].add("tracker")
+    for row in db.query(LiveHolding).filter(LiveHolding.quantity > 0).all():
+        code = str(row.code or "").strip()
+        if code:
+            holdings.setdefault(code, {"code": code, "names": set(), "scopes": set()})
+            holdings[code]["names"].add(str(row.name or "").strip())
+            holdings[code]["scopes"].add("live")
+
+    matched_counts = {code: 0 for code in holdings}
+    overlay: list[dict] = []
+    for news in sorted(
+        (row for row in analyzed_news if isinstance(row, dict)),
+        key=lambda row: _safe_float(row.get("score")),
+        reverse=True,
+    ):
+        haystack = " ".join(str(news.get(key) or "") for key in (
+            "title", "brief", "content", "company_code", "company_name",
+        ))
+        matches = []
+        for code, holding in holdings.items():
+            names = {name for name in holding["names"] if len(name) >= 3}
+            if code in haystack or any(name in haystack for name in names):
+                if matched_counts[code] >= 3:
+                    continue
+                matched_counts[code] += 1
+                matches.append({
+                    "code": code,
+                    "names": sorted(name for name in holding["names"] if name),
+                    "account_scopes": sorted(holding["scopes"]),
+                })
+        if matches:
+            overlay.append({**_decision_news_row(news), "matched_holdings": matches})
+        if len(overlay) >= 30:
+            break
+    covered = sorted(code for code, count in matched_counts.items() if count)
+    return overlay, {
+        "holding_count": len(holdings),
+        "covered_holding_count": len(covered),
+        "covered_codes": covered,
+        "uncovered_codes": sorted(set(holdings) - set(covered)),
+        "rule": "tracker/live 当前持仓名称或代码直接命中；每只最多3条，总计最多30条",
+    }
 
 
 def _compact_candidate_factor(factor: dict | None) -> dict:
@@ -2011,6 +2242,8 @@ def _compact_candidate_factor(factor: dict | None) -> dict:
         "money_flow_as_of": factor.get("money_flow_as_of"),
         "finance_as_of": factor.get("finance_as_of"),
         "roe_as_of": factor.get("roe_as_of"),
+        "source_receipt_id": factor.get("source_receipt_id"),
+        "source_status": factor.get("source_status") or {},
         "data_quality": factor.get("data_quality") or "partial",
         "flags": raw_flags if isinstance(raw_flags, list) else [],
     }
@@ -2083,16 +2316,26 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
 
     cache = StageCache(_stage_cache_path(run_id))
     analyzed_news = cache.get("analyzed_news", [])
+    if not analyzed_news:
+        analyzed_news = _rebuild_analyzed_news_from_applied_scoring(db, run_id)
+        if analyzed_news:
+            cache.set("analyzed_news", analyzed_news)
     market_data = cache.get("market_data", {})
     macro_data = cache.get("macro_data", {})
     snapshot = cache.get("snapshot", {})
-    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
-    mid_th = float(get_config(db, "scoring.mid_value_threshold") or 6.5)
+    from app.services.run_scoring_policy import thresholds_for_run
+    high_th, mid_th = thresholds_for_run(db, db.get(AnalysisRun, run_id))
+    from app.services.scoring_terminal import unscorable_news_projection, active_blocks, block_payload
+    unscorable_news = unscorable_news_projection(db, analyzed_news)
+    decision_blocks = [block_payload(row) for row in active_blocks(db)]
     high_news, mid_news = _select_decision_news(
         analyzed_news,
         high_threshold=high_th,
         mid_threshold=mid_th,
     )
+    holder_news, holder_news_coverage = _holding_news_overlay(db, analyzed_news)
+    cache.set("holder_news_coverage", holder_news_coverage)
+    record_operational_health("holder_news", holder_news_coverage, run_id=run_id)
 
     from app.services.factor_service import (
         build_enriched_factor_map,
@@ -2127,7 +2370,9 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
             run.run_date if run and run.run_date else local_today()
         )
 
+    local_factor_map = {}
     factor_map = {}
+    ranking_map = {}
     enrichment_meta = {
         "money_flow_complete_count": 0,
         "money_flow_missing_count": len(initial_codes),
@@ -2167,9 +2412,11 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
     if candidate_snapshot and not details:
         raise ValueError("候选二次排序结果为空，停止创建手动决策任务")
 
+    from legacy.collectors.range_52w import sanitize_52w
+
     candidate_pool = []
     for rank, item in enumerate(details, 1):
-        info = item.get("info") or {}
+        info = sanitize_52w(item.get("info") or {})
         code = item.get("code") or ""
         candidate_pool.append({
             "rank": rank,
@@ -2212,6 +2459,24 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
     }, error=factor_error, full_enrichment_limit=len(candidate_pool))
     cache.set("candidate_data_health", candidate_pool_health)
     record_operational_health("candidate_factors", candidate_pool_health, run_id=run_id)
+    from app.services.candidate_feature_snapshot import persist_candidate_feature_snapshot
+    candidate_feature_audit = persist_candidate_feature_snapshot(
+        db,
+        run_id=run_id,
+        market_date=factor_date,
+        candidate_pool=candidate_pool,
+        health=candidate_pool_health,
+    )
+    from app.services.candidate_shadow_experiments import persist_candidate_shadow_scores
+    candidate_shadow_audit = persist_candidate_shadow_scores(
+        db,
+        run_id=run_id,
+        market_date=factor_date,
+        candidate_pool=candidate_pool,
+        local_factor_map=local_factor_map,
+        production_factor_map=ranking_map,
+        health=candidate_pool_health,
+    )
 
     snapshot_sample = [
         [item["code"], {
@@ -2224,12 +2489,44 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         }]
         for item in candidate_pool
     ]
+    from app.services.research_watch_daily import build_daily_watch_context
+    from app.services.research_decision_contract import build_contract
+    from app.services.candidate_research_ranking import build_research_ranking
+    research_watch = build_daily_watch_context()
+    state_audit = build_manual_state_audit(db, run_id, task_type=TASK_PIPELINE_DECISION)
+    research_ranking = build_research_ranking(
+        snapshot, analyzed_news,
+        production_codes=[row["code"] for row in candidate_pool], forced_codes=forced_codes,
+    )
+    outside_rows = {row["code"]: row for row in research_ranking["opportunities"]}
+    research_shadow = {
+        key: research_ranking[key] for key in (
+            "version", "execution_allowed", "production_ranking_unchanged", "weights_validated",
+            "limitations", "comparison", "coverage", "summary",
+        )
+    }
+    research_shadow["market_date"] = str(factor_date)
+    research_shadow["risk_codes"] = [row["code"] for row in research_ranking["risks"]]
+    research_shadow["outside_details"] = [
+        outside_rows[code] for code in research_ranking["outside_production"][:20]
+    ]
+    research_shadow["review_budget"] = 3
+    research_shadow["instruction"] = (
+        "Shadow comparison only. Review up to three material outside-pool leads; record evidence gaps in "
+        "the research journal. Full risk/news review remains mandatory. Outside rows cannot be submitted "
+        "as buys without the normal candidate admission path; never relax the frozen price/pool guards."
+    )
     return {
         "run_id": run_id,
         "stage_cache_path": _stage_cache_path(run_id),
         "analyzed_news_count": len(analyzed_news or []),
         "high_news": high_news,
+        "unscorable_news": unscorable_news,
+        "decision_blocks": decision_blocks,
+        "unknown_policy": "Unknown subjects block all new/add exposure and reactivation; explicit scoring_resolution task required to resolve, never auto-expire",
         "mid_news": mid_news,
+        "holder_news": holder_news,
+        "holder_news_coverage": holder_news_coverage,
         "news_selection": {
             "high_threshold": high_th,
             "mid_threshold": mid_th,
@@ -2241,14 +2538,20 @@ def build_pipeline_decision_input(db: Session, run_id: int) -> dict:
         "macro_data": macro_data,
         "candidate_pool": candidate_pool,
         "candidate_pool_health": candidate_pool_health,
+        "candidate_feature_audit": candidate_feature_audit,
+        "candidate_shadow_audit": candidate_shadow_audit,
+        "research_watch": research_watch,
+        "research_decision_contract": build_contract(
+            candidate_pool, (state_audit.get("tracker_current") or {}).get("active_watchlist") or [],
+            research_ready=research_watch.get("ready_items") or [],
+            market_date=factor_date,
+            contract_version=4,
+        ),
+        "research_ranking_shadow": research_shadow,
         "candidate_pool_rule": "全市场轻量排序 -> 入围池全量本地因子与资金/财务补源 -> 因子二次排序；持仓/待触发强制纳入",
         "snapshot_sample": snapshot_sample,
         "workflow_guardrails": get_manual_workflow_guardrails(TASK_PIPELINE_DECISION),
-        "state_audit": build_manual_state_audit(
-            db,
-            run_id,
-            task_type=TASK_PIPELINE_DECISION,
-        ),
+        "state_audit": state_audit,
         "output_schema": get_task_schema(TASK_PIPELINE_DECISION),
     }
 
@@ -2291,7 +2594,17 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
             f"{review_date} 复盘数据不完整，无法创建手动复盘任务："
             f"{detail or '缺少 completed run 或行情快照'}"
         )
-    high_th = float(get_config(db, "scoring.high_value_threshold") or 8.0)
+    from app.services.trigger_execution_audit import run_trigger_execution_audit
+
+    trigger_execution_audit = run_trigger_execution_audit(
+        db, review_date, run_id=run_id,
+    )
+    from app.services.candidate_shadow_experiments import record_candidate_counterfactual_audit
+    candidate_counterfactual_audit = record_candidate_counterfactual_audit(
+        db, as_of_date=review_date,
+    )
+    from app.services.run_scoring_policy import thresholds_for_run
+    high_th, _ = thresholds_for_run(db, run)
 
     high_news = []
     if run_id:
@@ -2381,7 +2694,11 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
         "recommendations": recommendations,
         "live_advices": live_advices,
         "positions": positions,
-        "metrics": {"data_quality": data_quality},
+        "metrics": {
+            "data_quality": data_quality,
+            "trigger_execution_audit": trigger_execution_audit,
+            "candidate_counterfactual_audit": candidate_counterfactual_audit,
+        },
         "workflow_guardrails": get_manual_workflow_guardrails(TASK_PHASE_C),
         "state_audit": build_manual_state_audit(
             db,
@@ -2409,69 +2726,44 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
     if not isinstance(items, list):
         raise ValueError("pipeline_scoring 输出必须是 list，或包含 items 的对象")
 
-    indices = []
-    seen_indices = set()
-    duplicate_indices = set()
-    for pos, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise ValueError(f"pipeline_scoring 第 {pos + 1} 项不是 object")
-        try:
-            idx = int(item.get("index", pos))
-        except (TypeError, ValueError):
-            raise ValueError(f"pipeline_scoring 第 {pos + 1} 项 index 非法")
-        if idx < 0 or idx >= len(raw_news):
-            raise ValueError(f"pipeline_scoring index 越界: {idx}")
-        if idx in seen_indices:
-            duplicate_indices.add(idx)
-        seen_indices.add(idx)
-        indices.append(idx)
-    duplicates = sorted(duplicate_indices)
-    missing = sorted(set(range(len(raw_news))) - seen_indices)
-    if duplicates or missing or len(items) != len(raw_news):
-        details = []
-        if missing:
-            details.append(f"缺少 {len(missing)} 条（前5个索引: {missing[:5]}）")
-        if duplicates:
-            details.append(f"重复索引: {duplicates[:5]}")
-        raise ValueError(
-            f"pipeline_scoring 必须完整覆盖 {len(raw_news)} 条原始新闻；" + "；".join(details)
-        )
-
-    analyzed = []
-    for pos, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        idx = item.get("index", pos)
-        try:
-            idx = int(idx)
-        except (TypeError, ValueError):
-            idx = pos
-        base = dict(raw_news[idx]) if 0 <= idx < len(raw_news) and isinstance(raw_news[idx], dict) else {}
-        merged = {**base, **{k: v for k, v in item.items() if k != "index"}}
+    from app.services.scoring_terminal import normalize_items, digest, persist_blocks, numeric_score
+    frozen_hashes = input_data.get("frozen_source_hashes")
+    if frozen_hashes is not None and frozen_hashes != [digest(row) for row in raw_news]:
+        raise ValueError("frozen scoring source changed; create a fresh scoring task")
+    analyzed = normalize_items(items, raw_news, run_id=run.id, task_id=task.id,
+                               input_hash=digest(input_data), triage_plan=input_data.get("news_triage"))
+    for merged in analyzed:
+        idx = merged["index"]
         hints = company_hints.get(str(idx)) or company_hints.get(idx) or []
         if isinstance(hints, list) and len(hints) == 1 and isinstance(hints[0], dict):
             merged["company_code"] = str(hints[0].get("code") or "")
             merged["company_name"] = str(hints[0].get("name") or "")
             merged["company_industry"] = str(hints[0].get("industry") or "")
             merged["ai_theme_sector"] = str(merged.get("sector") or "")
-        try:
-            merged["score"] = float(merged.get("score") or 0)
-        except (TypeError, ValueError):
-            merged["score"] = 0.0
-        merged.setdefault("sentiment", "")
-        merged.setdefault("sector", "")
-        merged.setdefault("brief", str(merged.get("content") or merged.get("title") or "")[:120])
-        analyzed.append(merged)
-
     if not analyzed:
         raise ValueError("手动评分结果为空")
 
     high_th, mid_th = _scoring_thresholds_from_task(task, db)
-    high_value = [n for n in analyzed if float(n.get("score") or 0) >= high_th]
-    mid_value = [n for n in analyzed if mid_th <= float(n.get("score") or 0) < high_th]
+    high_value = [n for n in analyzed if numeric_score(n) is not None and numeric_score(n) >= high_th]
+    mid_value = [n for n in analyzed if numeric_score(n) is not None and mid_th <= numeric_score(n) < high_th]
 
+    from app.services.scoring_health import build_scoring_health
+
+    scoring_health = build_scoring_health(
+        db, run, analyzed,
+        high_threshold=high_th,
+        mid_threshold=mid_th,
+        scoring_method=output.get("scoring_method") if isinstance(output, dict) else None,
+        submitted_items=items,
+        raw_news=raw_news,
+    )
+
+    persist_blocks(db, task, analyzed, raw_news)
+    db.commit()
     cache.set("analyzed_news", analyzed)
     cache.set("phase_a_done", True)
+    cache.set("news_scoring_health", scoring_health)
+    record_operational_health("news_scoring", scoring_health, run_id=run.id)
 
     run.status = "paused"
     run.error_msg = _json_dumps({
@@ -2502,6 +2794,7 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
         "total_news": len(analyzed),
         "high_value": len(high_value),
         "mid_value": len(mid_value),
+        "scoring_health": scoring_health,
     }
 
 
@@ -2536,6 +2829,13 @@ def _apply_pipeline_decision(
     )
     if isinstance(result, dict):
         result["consistency_warnings"] = consistency_warnings
+        from app.services.research_decision_contract import disposition_counts
+        result["research_disposition_counts"] = disposition_counts(output)
+        from app.services.research_admission import research_progress
+        result["research_progress"] = research_progress(output, input_data.get('research_decision_contract'))
+        # The pipeline annotates accepted/skipped status and Snapshot prices in
+        # this object. Freeze it for delivery instead of re-reading today's pool.
+        result['notification_rec_result'] = output.get('rec_result') or {}
     return result
 
 
@@ -2548,6 +2848,11 @@ def _apply_live_advice(
 ) -> dict:
     if not isinstance(output, dict):
         raise ValueError("live_advice 输出必须是 JSON object")
+    from app.services.historical_research_contract import reject_historical_execution_payload
+    reject_historical_execution_payload(output)
+    reject_historical_execution_payload(task.input_json)
+    from app.services.scoring_terminal import reject_exposure_upgrade
+    reject_exposure_upgrade(db, output)
 
     from app.api.live_trading import (
         ACCOUNT_ID,
@@ -2744,13 +3049,31 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
     consistency issues still go through `_manual_consistency_warnings`.
     """
     if task_type == TASK_PIPELINE_SCORING:
-        return _pipeline_scoring_sector_red_lights(output, input_data)
+        issues = _pipeline_scoring_sector_red_lights(output, input_data)
+        if input_data.get('news_triage') is not None:
+            from app.services.scoring_terminal import normalize_items
+            sources = list(input_data.get('news') or [])
+            for row in input_data['news_triage'].get('routed', []):
+                sources[row['index']] = row['frozen_source']
+            try:
+                normalize_items(output.get('items') if isinstance(output, dict) else output, sources,
+                                triage_plan=input_data['news_triage'])
+            except (ValueError, TypeError, KeyError) as exc:
+                issues.append({'severity': 'red', 'type': 'scoring_terminal_invalid', 'message': str(exc)})
+        return issues
 
     if not isinstance(output, dict):
         return []
 
     issues: list[dict] = []
     if task_type == TASK_PIPELINE_DECISION:
+        from app.services.research_watch_daily import review_receipt_issues
+        from app.services.research_decision_contract import disposition_issues
+        issues.extend(review_receipt_issues(output, input_data.get("research_watch")))
+        issues.extend(disposition_issues(
+            output, input_data.get("research_decision_contract"),
+            watchlist=((input_data.get("state_audit") or {}).get("tracker_current") or {}).get("active_watchlist") or [],
+        ))
         rec_result = output.get("rec_result") or {}
         buys = rec_result.get("buy_recommendations") or []
         if not isinstance(buys, list):
@@ -3035,6 +3358,23 @@ def _manual_red_light_issues(task_type: str, output: Any, input_data: dict) -> l
                 "message": "live_advice.actions 必须是数组。",
             })
             return issues
+        live_account = (input_data.get("state_audit") or {}).get("live_account") or {}
+        risk_guard = live_account.get("risk_guard") or {}
+        blocked_buys = [
+            action for action in actions
+            if isinstance(action, dict) and str(action.get("action") or "").lower() == "buy"
+        ]
+        if risk_guard.get("block_new_buys") and blocked_buys:
+            issues.append({
+                "severity": "red",
+                "type": "live_buy_blocked_by_portfolio_risk_guard",
+                "message": (
+                    "当前 live 账户命中集中度或现金红色护栏，不得新增 buy；"
+                    "可继续输出 hold、sell、reduce 或风险复核。"
+                ),
+                "block_reasons": risk_guard.get("block_reasons") or [],
+                "buy_codes": [str(item.get("code") or "") for item in blocked_buys],
+            })
         forbidden_price_fields = ("price", "entry_price", "exit_price", "executed_price")
         for i, action in enumerate(actions):
             if not isinstance(action, dict):
@@ -3095,6 +3435,18 @@ def _pipeline_scoring_sector_red_lights(output: Any, input_data: dict) -> list[d
     items = output.get("items") if isinstance(output, dict) else output
     if not isinstance(items, list):
         return []
+    # Compact batch output has exactly the same semantic industry guards as
+    # individual output. Full original equality for reuse is checked on apply.
+    by_index = {r.get('index'): r for r in items if isinstance(r, dict) and type(r.get('index')) is int}
+    expanded = []
+    for row in items:
+        if isinstance(row, dict) and isinstance(row.get('indices'), list):
+            expanded.extend({**row, 'index': index} for index in row['indices'])
+        elif isinstance(row, dict) and 'reuse_index' in row:
+            expanded.append({**by_index.get(row['reuse_index'], {}), 'index': row.get('index')})
+        else:
+            expanded.append(row)
+    items = expanded
 
     scoring_config = input_data.get("scoring_config") if isinstance(input_data, dict) else None
     thresholds = scoring_config.get("thresholds") if isinstance(scoring_config, dict) else None
@@ -3193,6 +3545,9 @@ def _apply_phase_c(
 ) -> dict:
     if not isinstance(output, dict):
         raise ValueError("phase_c 输出必须是 JSON object")
+    from app.services.historical_research_contract import reject_historical_execution_payload
+    reject_historical_execution_payload(output)
+    reject_historical_execution_payload(task.input_json)
     from app.models.daily_retrospect import DailyRetrospect
     from app.services.phase_c_service import (
         _as_text_list,
@@ -3226,9 +3581,27 @@ def _apply_phase_c(
         if isinstance(raw_sections, dict) and raw_sections
         else output.get("integration_thoughts")
     )
+    previous_retrospect = (input_data.get("state_audit") or {}).get("previous_retrospect") or {}
+    previous_sections = previous_retrospect.get("sections") or {}
+    previous_date = str(previous_retrospect.get("date") or "")
+
+    def previous_summary(section_key: str) -> dict:
+        section = previous_sections.get(section_key) or {}
+        return {
+            "date": previous_date,
+            "section": section_key,
+            "tomorrow_focus": section.get("tomorrow_focus") or [],
+            "lessons": section.get("lessons") or [],
+            "missing_section": not bool(section),
+        }
+
     sections = {
-        "tracking_review": _normalize_review_section(tracking_raw),
-        "live_review": _normalize_review_section(live_raw),
+        "tracking_review": _normalize_review_section(
+            tracking_raw, previous_summary("tracking_review"),
+        ),
+        "live_review": _normalize_review_section(
+            live_raw, previous_summary("live_review"),
+        ),
         "integration_thoughts": _as_text_list(integration_raw, 3),
     }
     parsed_for_legacy = dict(output)
@@ -3256,10 +3629,22 @@ def _apply_phase_c(
     metrics["workflow_guardrails"] = input_data.get("workflow_guardrails") or get_manual_workflow_guardrails(TASK_PHASE_C)
     metrics["state_audit_warnings"] = (input_data.get("state_audit") or {}).get("warnings", [])
     metrics["manual_consistency_warnings"] = consistency_warnings
+    metrics["previous_retrospect_sections"] = {
+        "tracking_review": previous_summary("tracking_review"),
+        "live_review": previous_summary("live_review"),
+    }
+    metrics["retrospect_schema_version"] = 3
     trigger_execution_audit = run_trigger_execution_audit(
         db, review_dt, run_id=task.run_id,
     )
     metrics["trigger_execution_audit"] = trigger_execution_audit
+    from app.services.candidate_shadow_experiments import record_candidate_counterfactual_audit
+    metrics["candidate_counterfactual_audit"] = record_candidate_counterfactual_audit(
+        db, as_of_date=review_dt,
+    )
+    from app.services.tracker_nav import nav_payload, record_tracker_daily_nav
+    nav_rows = record_tracker_daily_nav(db, review_dt, run_id=task.run_id)
+    metrics["tracker_nav"] = [nav_payload(row) for row in nav_rows]
 
     obj = db.query(DailyRetrospect).filter(DailyRetrospect.date == review_dt).first()
     if obj:
@@ -3321,9 +3706,32 @@ def get_task_schema(task_type: str) -> dict:
         "workflow_guardrails": get_manual_workflow_guardrails(task_type),
     }
     schemas = {
+        TASK_SCORING_RESOLUTION: {
+            "description": "Resolve one frozen evidence block with explicit new evidence and finite numeric score. Does not authorize execution or rewrite the original task.",
+            "required": ["block_id", "score", "reason", "evidence_attempt_ref", "resolution_evidence"],
+            "resolution_evidence": {"retrieval_status": "obtained", "ref": "新的已取得证据引用",
+                "content_sha256": "64位hex，不能与原失败尝试已有hash相同", "source_ref": "实际取得内容来源",
+                "obtained_at": "含时区ISO时间", "decision_support": "取得内容具体如何解决原decision_block"},
+        },
         TASK_PIPELINE_SCORING: {
-            "description": "新闻打分。可只返回必要字段，系统会按 index 合并原始新闻；建议按 Serenity 口径补充证据等级、真实瓶颈、受益路径和反证。",
+            "description": "新闻打分。可只返回必要字段，系统按 index 合并原始新闻；补充证据等级、适用研究类型、受益路径和反证。仅供需瓶颈主题要求瓶颈验证，不把其他类型缺少卡点当作无效。",
             **serenity_note,
+            "terminal_contract": {
+                "batch_terminal": {"indices": [0, 1], "score": "analyst explicitly chosen finite score for every listed item", "reason": "shared specific rationale after reading this batch; never default or invented scores; no shared reading receipt; individual unknown stays reviewed_unscorable"},
+                "exact_reuse": {"index": "duplicate original index", "reuse_index": "explicitly scored identical complete frozen source index; server verifies equality; unknown remains unknown for every index"},
+                "scored": "Explicit finite numeric 0..10; old numeric outputs remain compatible",
+                "routing": "For new tasks, score only news_triage.model_indices. Server appends frozen schedule-only score:null terminals; never claim human reading or rescore routed indices.",
+                "reviewed_unscorable": {"scoring_status": "reviewed_unscorable", "score": None,
+                    "reason": "具体为何无法评分", "decision_block": "因此不能作出的具体决策",
+                    "evidence_attempt_ref": {"ref": "可追溯尝试标识", "source_ref": "原源URL或证据文件引用",
+                        "attempted_at": "2026-10-24T10:00:00+08:00", "outcome": "实际尝试与失败/缺项结果"}},
+                "coverage": "Each frozen index exactly once; pending is not terminal; submitted source text cannot replace frozen text",
+            },
+            "optional_audit_fields": {
+                "scoring_method": {"name": "实际方法及版本", "score_ceiling": "声明的0-10有限数；非机器验证上限"},
+                "items[].reading_evidence": {"title_quote": "缓存标题原文片段", "content_quote": "缓存正文原文片段"},
+                "semantics": "仅显式合法唯一整数index对应的原文匹配计数；不证明人工读完。缺字段只告警，兼容旧输出；公告标题不自动证明S1。",
+            },
             "example": {
                 "items": [
                     {
@@ -3346,10 +3754,13 @@ def get_task_schema(task_type: str) -> dict:
             },
         },
         TASK_PIPELINE_DECISION: {
-            "description": "主流程综合决策。提交后系统会落库推荐、待触发池、持仓同步并可推送钉钉；买入候选优先来自高证据等级、真实瓶颈清楚、触发条件明确的 thesis。",
+            "description": "主流程综合决策。提交后系统会落库推荐、待触发池、持仓同步并可推送钉钉。分别核验投资论点、估值价格计划、未来执行条件；research_watch到期项需复核回执。研究观察及影子排名不是订单，实盘暂停不取消tracker研究。",
             **serenity_note,
             "example": {
                 "summary": [{"title": "市场主线", "content": "今日核心判断"}],
+                "sector_analysis": [{"sector": "与rec_result.sector_focus逐一对应", "market_performance": "冻结行情日期与板块表现，缺数明确标注",
+                    "logic": "事件到盈利/现金的传导", "opportunity": "具体机会或暂无机会的判断", "risk": "反证与风险，完整简述不塞流程日志",
+                    "source_refs": ["本轮已核验新闻/行情/原文索引"]}],
                 "risks": [{"risk": "风险点", "level": "中", "suggestion": "应对"}],
                 "operations": [{
                     "sector": "AI",
@@ -3472,6 +3883,12 @@ def get_task_schema(task_type: str) -> dict:
                     "highlights": ["亮点"],
                     "lessons": ["反思"],
                     "tomorrow_focus": ["明日关注"],
+                    "feedback_evaluation": [{
+                        "source_type": "tomorrow_focus",
+                        "source_index": 1,
+                        "status": "fulfilled",
+                        "evidence": "本轮可核验事实",
+                    }],
                     "thesis_reviews": [{
                     "code": "000001",
                     "name": "示例股票",
@@ -3489,6 +3906,12 @@ def get_task_schema(task_type: str) -> dict:
                     "highlights": ["亮点"],
                     "lessons": ["反思"],
                     "tomorrow_focus": ["明日关注"],
+                    "feedback_evaluation": [{
+                        "source_type": "lesson",
+                        "source_index": 1,
+                        "status": "corrected",
+                        "evidence": "本轮行为或结果证据",
+                    }],
                 },
                 "integration_thoughts": ["追踪推荐对实盘的采纳关系"],
             },

@@ -76,6 +76,7 @@ def test_bse_history_uses_bj_prefix_and_merges_legacy_code(tmp_path, monkeypatch
     monkeypatch.setattr(stock_universe, "no_proxy_session", lambda: Session())
     universe = stock_universe.StockUniverse()
     monkeypatch.setattr(universe, "_history_from_tushare", lambda code, days: [])
+    monkeypatch.setattr(universe, "_history_from_adata", lambda code, days: [])
     monkeypatch.setattr(universe, "get_all_stocks", lambda use_cache=True: [{
         "code": "920002", "legacy_codes": ["873843"],
     }])

@@ -23,6 +23,10 @@ class LiveAccount(Base):
     core_quantity = Column(Integer, default=0, server_default="0", nullable=False)
     max_t_quantity = Column(Integer, default=0, server_default="0", nullable=False)
     economic_break_even = Column(Float)
+    auto_execution_paused = Column(Boolean, nullable=False, default=True, server_default="1")
+    auto_execution_version = Column(Integer, nullable=False, default=0, server_default="0")
+    auto_execution_updated_at = Column(DateTime)
+    auto_execution_reason = Column(Text)
     created_at = Column(DateTime, default=local_now)
     updated_at = Column(DateTime, default=local_now, onupdate=local_now)
 
@@ -43,6 +47,19 @@ class LiveHolding(Base):
     current_price_at = Column(DateTime)
     current_price_source = Column(String(50))
     last_updated = Column(DateTime, default=local_now, onupdate=local_now)
+
+
+class LiveAutomationAudit(Base):
+    """Append-only account automation control history; survives account resets."""
+    __tablename__ = "live_automation_audit"
+    __table_args__ = (Index("uq_live_automation_account_version", "account_id", "version", unique=True),)
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(Integer, nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+    paused = Column(Boolean, nullable=False)
+    reason = Column(Text, nullable=False)
+    actor = Column(String(40), nullable=False)
+    created_at = Column(DateTime, default=local_now, nullable=False)
 
 
 class LiveAdvice(Base):
@@ -129,6 +146,9 @@ class LiveTriggerCandidate(Base):
     is_add_position = Column(Boolean, default=False, server_default="0", nullable=False)
     position_semantics_known = Column(Boolean, default=True, server_default="1", nullable=False)
     account_epoch = Column(DateTime)
+    evidence_level = Column(String(20), nullable=False, default="unknown", server_default="unknown")
+    execution_constraints_json = Column(Text)
+    execution_constraints_version = Column(Integer, nullable=False, default=0, server_default="0")
     holding_type = Column(String(20))
     reason = Column(Text)
     catalyst = Column(Text)
@@ -169,6 +189,7 @@ class LiveQuoteSample(Base):
     volume = Column(Float)
     source = Column(String(30), default="trigger_monitor")
     sampled_at = Column(DateTime, default=local_now, index=True)
+    quote_at = Column(DateTime, nullable=True)
 
 
 class LiveNotificationOutbox(Base):

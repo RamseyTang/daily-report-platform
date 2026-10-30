@@ -13,6 +13,7 @@ const router = createRouter({
         { path: 'positions', name: 'Positions', component: () => import('@/views/Positions.vue'), meta: { title: '持仓追踪' } },
         { path: 'live-trading', name: 'LiveTrading', component: () => import('@/views/LiveTrading.vue'), meta: { title: '实盘运营' } },
         { path: 'review', name: 'Review', component: () => import('@/views/Review.vue'), meta: { title: '推荐复盘' } },
+        { path: 'strategy-lab', name: 'StrategyLab', component: () => import('@/views/StrategyLab.vue'), meta: { title: '策略实验' } },
         { path: 'patterns', name: 'Patterns', component: () => import('@/views/Patterns.vue'), meta: { title: '形态筛选' } },
         { path: 'stock-analysis', name: 'StockAnalysis', component: () => import('@/views/StockAnalysis.vue'), meta: { title: '个股分析' } },
         { path: 'manual-ai', name: 'ManualAI', component: () => import('@/views/ManualAI.vue'), meta: { title: '手动AI' } },

@@ -33,7 +33,7 @@ def test_pending_buy_outcome_does_not_calculate_pnl_before_execution(app_module,
         hit_target=True,
     )
     db.add(oc)
-    db.add(StockSnapshot(date=date(2026, 6, 1), code="603227", name="雪峰科技", price=9.13))
+    db.add(StockSnapshot(date=date(2026, 6, 1), code="603227", name="雪峰科技", price=9.13, is_final=True, source="exchange_fixture"))
     db.commit()
 
     assert backfill_one(db, oc) is True
@@ -90,14 +90,14 @@ def test_weekend_signal_waits_for_next_session_before_starting_pnl(app_module, d
         entry_price=10.0, execution_status="signal",
     )
     db.add(oc)
-    db.add(StockSnapshot(date=monday, code=oc.code, name=oc.name, price=10.5))
+    db.add(StockSnapshot(date=monday, code=oc.code, name=oc.name, price=10.5, is_final=True, source="exchange_fixture"))
     db.commit()
 
     assert backfill_one(db, oc) is True
     assert oc.execution_price == 10.5
     assert oc.pnl_1d is None
 
-    db.add(StockSnapshot(date=tuesday, code=oc.code, name=oc.name, price=11.0))
+    db.add(StockSnapshot(date=tuesday, code=oc.code, name=oc.name, price=11.0, is_final=True, source="exchange_fixture"))
     db.commit()
     assert backfill_one(db, oc) is True
     assert oc.pnl_1d == 4.76
@@ -116,6 +116,7 @@ def test_executed_buy_outcome_uses_position_entry_date_and_price(app_module, db)
         code="688049",
         name="炬芯科技",
         rec_type="buy",
+        position_id="pos-688049",
         rec_date=date(2026, 5, 31),
         entry_price=45.14,
         execution_status="pending",
@@ -130,8 +131,8 @@ def test_executed_buy_outcome_uses_position_entry_date_and_price(app_module, db)
         report_date=date(2026, 6, 1),
         status="open",
     ))
-    db.add(StockSnapshot(date=date(2026, 6, 1), code="688049", name="炬芯科技", price=44.0))
-    db.add(StockSnapshot(date=date(2026, 6, 2), code="688049", name="炬芯科技", price=46.2))
+    db.add(StockSnapshot(date=date(2026, 6, 1), code="688049", name="炬芯科技", price=44.0, is_final=True, source="exchange_fixture"))
+    db.add(StockSnapshot(date=date(2026, 6, 2), code="688049", name="炬芯科技", price=46.2, is_final=True, source="exchange_fixture"))
     db.commit()
 
     assert backfill_one(db, oc) is True
@@ -164,7 +165,7 @@ def test_executed_buy_can_backfill_without_recommendation_snapshot(app_module, d
         execution_source="tracker_trigger_monitor",
     )
     db.add(oc)
-    db.add(StockSnapshot(date=date(2026, 6, 3), code=oc.code, name=oc.name, price=11.0))
+    db.add(StockSnapshot(date=date(2026, 6, 3), code=oc.code, name=oc.name, price=11.0, is_final=True, source="exchange_fixture"))
     db.commit()
 
     assert backfill_one(db, oc) is True
@@ -249,7 +250,7 @@ def test_buy_outcome_matches_by_watchlist_id_not_just_code(app_module, db):
         status="open",
         source_watchlist_item_id="watch_real",
     ))
-    db.add(StockSnapshot(date=date(2026, 6, 3), code="300001", name="同代码新候选", price=11.55))
+    db.add(StockSnapshot(date=date(2026, 6, 3), code="300001", name="同代码新候选", price=11.55, is_final=True, source="exchange_fixture"))
     db.commit()
 
     backfill_one(db, stale_signal)
@@ -291,7 +292,7 @@ def test_run_for_today_includes_old_signal_with_recent_execution(app_module, db)
         execution_price=10.0,
     )
     db.add(oc)
-    db.add(StockSnapshot(date=next_date, code="601001", name="大同煤业", price=11.0))
+    db.add(StockSnapshot(date=next_date, code="601001", name="大同煤业", price=11.0, is_final=True, source="exchange_fixture"))
     db.commit()
 
     stats = run_for_today(db, max_age_days=30)

@@ -1,7 +1,7 @@
 """结构化股票因子服务。
 
 目标：把行情、技术指标、资金流、财务质量压缩成短字段给 AI 使用。
-原则：数据缺失时中性降级，不因为某个外部源失败阻断主流程。
+原则：缺失保留为空并记录来源回执，不因为某个外部源失败阻断筛选。
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
-from app.models.factor import StockFactor
+from app.models.factor import StockFactor, FactorSourceReceipt
 from app.models.kline import StockKline
 from app.models.snapshot import StockSnapshot
 from app.utils.legacy_bridge import init_legacy_path
@@ -55,6 +55,7 @@ def build_factor_map(
     force: bool = False,
     remote_enrichment: Optional[Dict[str, dict]] = None,
     persist: bool = True,
+    build_errors: Optional[Dict[str, str]] = None,
 ) -> Dict[str, dict]:
     """为一组股票构建/读取结构化因子。
 
@@ -90,7 +91,11 @@ def build_factor_map(
             )
             if factor:
                 result[code] = factor
+            elif build_errors is not None:
+                build_errors[code] = "missing_base_row"
         except Exception as e:
+            if build_errors is not None:
+                build_errors[code] = f"build_exception:{type(e).__name__}"
             logger.debug(f"[factor] {code} 构建失败: {type(e).__name__} {e}")
     if result and persist:
         db.flush()
@@ -120,10 +125,12 @@ def build_enriched_factor_map(
 
     factor_db = SessionLocal()
     started_at = time.monotonic()
+    build_errors: Dict[str, str] = {}
     try:
         local_map = build_factor_map(
             factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
             allow_remote=False, force=True, persist=False,
+            build_errors=build_errors,
         )
         cached_remote = _remote_factor_cache_map(factor_db, unique_codes, target_date)
         local_finished_at = time.monotonic()
@@ -140,9 +147,20 @@ def build_enriched_factor_map(
         enriched_map = build_factor_map(
             factor_db, unique_codes, snapshot=snapshot, target_date=target_date,
             allow_remote=False, force=True, remote_enrichment=remote_enrichment, persist=True,
+            build_errors=build_errors,
         )
+        receipt = FactorSourceReceipt(target_date=target_date, payload_json=json.dumps({
+            "schema_version": 1, "target_market_date": str(target_date),
+            "collected_at": datetime.now().astimezone().isoformat(),
+            "historical_decision_availability_proven": False,
+            "codes": unique_codes, "sources": remote_enrichment,
+        }, ensure_ascii=False, default=str))
+        factor_db.add(receipt)
         # 第二段只把已经取得的普通 dict 合并回因子表，保持事务很短。
         factor_db.commit()
+        for code, factor in enriched_map.items():
+            factor["source_receipt_id"] = receipt.id
+            factor["source_status"] = (remote_enrichment.get(code) or {}).get("remote_status", {})
         finished_at = time.monotonic()
         logger.info(
             "[factor] 阶段耗时: local=%.2fs remote=%.2fs persist=%.2fs total=%.2fs codes=%s",
@@ -152,7 +170,12 @@ def build_enriched_factor_map(
             finished_at - started_at,
             len(unique_codes),
         )
-        return local_map, enriched_map, _enrichment_summary(enriched_map, unique_codes)
+        summary = _enrichment_summary(
+            enriched_map, unique_codes, build_errors=build_errors,
+            remote_enrichment=remote_enrichment,
+        )
+        summary["source_receipt_id"] = receipt.id
+        return local_map, enriched_map, summary
     except Exception:
         factor_db.rollback()
         raise
@@ -173,16 +196,6 @@ def prefetch_remote_factor_data(
 ) -> Dict[str, dict]:
     """批量路径使用新浪的小报表接口，避免 AkShare 大响应和全局代理锁。"""
     resolved_workers = REMOTE_FACTOR_WORKERS if workers is None else max(1, int(workers))
-    if resolved_workers == 1:
-        return _prefetch_remote_factor_data_serial(
-            codes,
-            target_date=target_date,
-            local_factor_map=local_factor_map,
-            cached_remote=cached_remote,
-            budget_seconds=budget_seconds,
-            failure_limit=failure_limit,
-            clock=clock,
-        )
     return _prefetch_remote_factor_data_concurrent(
         codes,
         target_date=target_date,
@@ -225,8 +238,7 @@ def _prefetch_remote_factor_data_serial(
         "finance": {"failures": 0, "circuit_open": False, "attempt_count": 0},
     }
     network_codes: set[str] = set()
-    latest_market_date = latest_trading_day_on_or_before(local_today())
-    allow_current_remote = target_date >= latest_market_date
+    allow_current_remote = target_date == latest_trading_day_on_or_before(local_today())
     result: Dict[str, dict] = {}
     unique_codes = _unique_codes(codes)
 
@@ -325,8 +337,6 @@ def _prefetch_remote_factor_data_concurrent(
     deadline = clock() + budget
     wall_deadline = time.monotonic() + budget
     unique_codes = _unique_codes(codes)
-    latest_market_date = latest_trading_day_on_or_before(local_today())
-    allow_current_remote = target_date >= latest_market_date
     result: Dict[str, dict] = {
         code: {
             key: dict(value) if isinstance(value, dict) else value
@@ -334,27 +344,35 @@ def _prefetch_remote_factor_data_concurrent(
         }
         for code in unique_codes
     }
-    if not allow_current_remote:
+    if target_date > local_today() or target_date < local_today() - timedelta(days=7):
+        for payload in result.values():
+            payload["remote_status"] = {k: ('future_target_not_allowed' if target_date > local_today() else 'historical_window_unsupported') for k in ("money", "finance") if not payload.get(k)}
         return result
 
     source_state = {
-        "money": {"attempt_count": 0},
-        "finance": {"attempt_count": 0},
+        "money": {"attempt_count": 0, "failures": 0},
+        "finance": {"attempt_count": 0, "failures": 0},
     }
+    source_failure_limit = max(1, int(REMOTE_FACTOR_FAILURE_LIMIT if failure_limit is None else failure_limit))
     network_codes: set[str] = set()
     queue = list(unique_codes)
     pending = {}
     budget_exhausted = False
 
-    def set_result(code: str, key: str, value: dict) -> None:
+    def set_result(code: str, key: str, value: dict, source_receipt=None) -> None:
         payload = result[code]
         status = payload.setdefault("remote_status", {})
         state = source_state[key]
         payload[key] = value
+        if source_receipt:
+            payload.setdefault("source_attempts", {})[key] = source_receipt
         if value:
             status[key] = "fetched"
+            state['failures'] = 0
             return
-        status[key] = "upstream_empty"
+        status[key] = (source_receipt or {}).get("status", "upstream_empty")
+        if status[key] == 'provider_failure':
+            state['failures'] += 1
 
     def mark_skipped(code: str, key: str, reason: str) -> None:
         payload = result[code]
@@ -377,6 +395,8 @@ def _prefetch_remote_factor_data_concurrent(
             for key in ("money", "finance"):
                 if payload.get(key):
                     payload.setdefault("remote_status", {}).setdefault(key, "cache")
+                elif source_state[key]['failures'] >= source_failure_limit:
+                    mark_skipped(code, key, 'circuit_open')
                 else:
                     wanted.append(key)
             if not wanted:
@@ -412,7 +432,7 @@ def _prefetch_remote_factor_data_concurrent(
                 if key in unsupported:
                     mark_skipped(code, key, "unsupported_market")
                 else:
-                    set_result(code, key, values.get(key) or {})
+                    set_result(code, key, values.get(key) or {}, (values.get("source_attempts") or {}).get(key))
 
     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="factor-sina")
     try:
@@ -510,21 +530,49 @@ def _unique_codes(codes: Iterable[str]) -> List[str]:
     return unique_codes
 
 
-def _enrichment_summary(factor_map: Dict[str, dict], codes: Iterable[str]) -> dict:
+def _enrichment_summary(
+    factor_map: Dict[str, dict], codes: Iterable[str], *,
+    build_errors: Optional[Dict[str, str]] = None,
+    remote_enrichment: Optional[Dict[str, dict]] = None,
+) -> dict:
     unique_codes = _unique_codes(codes)
     _, meta = ranking_factor_map(factor_map, factor_map, unique_codes)
+    remote_complete_codes = {
+        code for code in unique_codes if factor_map.get(code) and not (_factor_flags(factor_map[code]) & {
+            "history_short", "technical_close_only", "technical_close_tail", "technical_stale",
+        })
+    }
+    meta["factor_build_errors"] = {
+        code: reason for code, reason in (build_errors or {}).items()
+        if code in unique_codes and not factor_map.get(code)
+    }
     for field, missing_flags, source in (
         ("money_flow", {"money_flow_missing"}, "money"),
         ("finance", {"finance_missing", "finance_date_missing"}, "finance"),
     ):
         reasons: dict[str, int] = {}
+        causes: dict[str, int] = {}
         missing = 0
+        complete_codes = []
         for code in unique_codes:
-            flags = _factor_flags(factor_map.get(code) or {})
-            if not (missing_flags & flags):
+            factor = factor_map.get(code) or {}
+            flags = _factor_flags(factor)
+            date_value = _parse_date(factor.get(f"{field}_as_of"))
+            factor_date = _parse_date(factor.get("date"))
+            date_valid = bool(date_value and (not factor_date or (
+                date_value == factor_date if field == "money_flow" else date_value <= factor_date
+            )))
+            fields = ("main_net_inflow", "main_net_inflow_pct") if field == "money_flow" else (
+                "roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset",
+            )
+            has_values = any(factor.get(key) is not None for key in fields)
+            if factor and not (missing_flags & flags) and date_valid and has_values:
+                complete_codes.append(code)
                 continue
             missing += 1
-            if field == "finance" and "finance_date_missing" in flags:
+            if not factor:
+                reason = "missing_factor_row"
+            elif field == "finance" and "finance_date_missing" in flags:
                 reason = "date_missing"
             elif f"{source}_budget_exhausted" in flags:
                 reason = "budget_exhausted"
@@ -534,16 +582,27 @@ def _enrichment_summary(factor_map: Dict[str, dict], codes: Iterable[str]) -> di
                 reason = "upstream_empty"
             elif f"{source}_unsupported_market" in flags:
                 reason = "unsupported_market"
+            elif any(f"{source}_{s}" in flags for s in (
+                    "provider_failure", "date_mismatch", "schema_invalid", "missing_values", "future_target_not_allowed", "historical_window_unsupported")):
+                reason = next(s for s in ("provider_failure", "date_mismatch", "schema_invalid", "missing_values", "future_target_not_allowed", "historical_window_unsupported") if f"{source}_{s}" in flags)
             elif "remote_budget_exhausted" in flags:
                 reason = "budget_exhausted"
+            elif not date_valid:
+                reason = "date_missing" if not date_value else "date_mismatch"
             else:
                 reason = "unavailable"
             reasons[reason] = reasons.get(reason, 0) + 1
+            remote = (remote_enrichment or {}).get(code) or {}
+            cause = (build_errors or {}).get(code) if not factor else None
+            cause = cause or (remote.get("remote_status") or {}).get(source) or reason
+            causes[str(cause)] = causes.get(str(cause), 0) + 1
         meta[f"{field}_complete_count"] = len(unique_codes) - missing
+        remote_complete_codes.intersection_update(complete_codes)
         meta[f"{field}_missing_count"] = missing
         meta[f"{field}_missing_reasons"] = reasons
+        meta[f"{field}_missing_source_causes"] = causes
         source_counts: dict[str, int] = {}
-        for code in unique_codes:
+        for code in complete_codes:
             factor = factor_map.get(code) or {}
             if _factor_flags(factor) & missing_flags:
                 continue
@@ -557,6 +616,9 @@ def _enrichment_summary(factor_map: Dict[str, dict], codes: Iterable[str]) -> di
             if source_value:
                 source_counts[source_value] = source_counts.get(source_value, 0) + 1
         meta[f"{field}_source_counts"] = source_counts
+    meta["remote_complete_count"] = len(remote_complete_codes)
+    if meta["remote_complete_count"] < len(unique_codes):
+        meta["ranking_mode"] = "local_uniform_fallback"
     return meta
 
 
@@ -704,6 +766,8 @@ def _get_or_build_factor(
             flags.append(f"{source}_circuit_open")
         elif status == "unsupported_market":
             flags.append(f"{source}_unsupported_market")
+        elif status in {"provider_failure", "date_mismatch", "schema_invalid", "missing_values", "future_target_not_allowed", "historical_window_unsupported"}:
+            flags.append(f"{source}_{status}")
     flags.extend(
         str(value) for value in (remote.get("remote_skip_sources") or [])
         if str(value).strip()
@@ -924,34 +988,58 @@ def _compute_technical(history: List[dict], source: str = "history") -> dict:
     }
 
 
+class _SourceResult(dict):
+    def __init__(self, values, receipt):
+        super().__init__(values)
+        self.receipt = receipt
+
+
+def _sina_request(url, *, params, timeout_seconds, parse, empty_status):
+    """Two actual attempts at most; a retry is recorded only after it occurs."""
+    init_legacy_path()
+    from utils.no_proxy_http import no_proxy_session
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    attempts = []
+    values = {}
+    status = "budget_exhausted"
+    for index in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempt = {"attempt": index + 1, "attempted_at": datetime.now().astimezone().isoformat()}
+        try:
+            response = no_proxy_session().get(url, params=params,
+                headers={"Referer": "https://finance.sina.com.cn/"}, timeout=min(remaining, max(.1, timeout_seconds / 2)))
+            response.raise_for_status()
+            raw = response.json()
+            values = parse(raw)
+            status = "fetched" if values else empty_status(raw)
+        except Exception as exc:
+            status = "provider_failure"
+            attempt["error_type"] = type(exc).__name__
+        attempt["status"] = status
+        attempts.append(attempt)
+        if status != "provider_failure":
+            break
+    return _SourceResult(values, {"provider_url": url, "status": status,
+        "attempts": attempts, "attempt_count": len(attempts),
+        "retry_exhausted": status == "provider_failure" and len(attempts) == 2})
+
+
 def _fetch_money_flow(
     code: str, *, target_date: date, timeout_seconds: float = 8.0,
 ) -> dict:
     """新浪资金流不依赖当前不稳定的东财 push2 链路。"""
-    if timeout_seconds <= 0:
-        return {}
-    try:
-        init_legacy_path()
-        from utils.no_proxy_http import no_proxy_session
-        market_code = _sina_market_code(code)
-        response = no_proxy_session().get(
-            "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            "MoneyFlow.ssl_qsfx_zjlrqs",
-            params={
-                "page": 1, "num": 5, "sort": "opendate", "asc": 0,
-                "daima": market_code,
-            },
-            headers={"Referer": "https://finance.sina.com.cn/"},
-            timeout=timeout_seconds,
-        )
-        response.raise_for_status()
-        parsed = _parse_sina_money_flow(response.json(), target_date=target_date)
-        if parsed:
-            parsed["money_source"] = "sina_moneyflow"
-            return parsed
-    except Exception as e:
-        logger.debug(f"[factor] {code} 资金流失败: {type(e).__name__} {e}")
-    return {}
+    result = _sina_request(
+        "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs",
+        params={"page": 1, "num": 5, "sort": "opendate", "asc": 0, "daima": _sina_market_code(code)},
+        timeout_seconds=timeout_seconds, parse=lambda raw: _parse_sina_money_flow(raw, target_date=target_date),
+        empty_status=lambda raw: ("schema_invalid" if not isinstance(raw, list) else
+            "upstream_empty" if not raw else "missing_values" if any(
+                isinstance(r, dict) and _parse_date(r.get("opendate")) == target_date for r in raw) else "date_mismatch"))
+    if result:
+        result["money_source"] = "sina_moneyflow"
+    return result
 
 
 def _fetch_sina_remote_pair(
@@ -982,6 +1070,11 @@ def _fetch_sina_remote_pair(
                 result["finance"] = _fetch_sina_finance_quality(
                     code, target_date=target_date, timeout_seconds=timeout,
                 )
+    for key in wanted:
+        value = result.get(key)
+        receipt = getattr(value, "receipt", None)
+        if receipt:
+            result.setdefault("source_attempts", {})[key] = receipt
     return result
 
 
@@ -989,33 +1082,26 @@ def _fetch_sina_finance_quality(
     code: str, *, target_date: date, timeout_seconds: float = 5.0,
 ) -> dict:
     """读取新浪最近五期财报，避免 AkShare 的千期大响应和代理全局锁。"""
-    if timeout_seconds <= 0:
-        return {}
-    try:
-        init_legacy_path()
-        from utils.no_proxy_http import no_proxy_session
-
-        market_code = _sina_market_code(code)
-        response = no_proxy_session().get(
-            "https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022",
-            params={
-                "paperCode": market_code,
-                "source": "gjzb",
-                "type": "0",
-                "page": "1",
-                "num": "5",
-            },
-            headers={"Referer": "https://vip.stock.finance.sina.com.cn/"},
-            timeout=timeout_seconds,
-        )
-        response.raise_for_status()
-        parsed = _parse_sina_finance_summary(response.json(), target_date=target_date)
-        if parsed:
-            parsed["finance_source"] = "sina_finance_summary"
-            return parsed
-    except Exception as exc:
-        logger.debug("[factor] %s 新浪轻量财报失败: %s %s", code, type(exc).__name__, exc)
-    return {}
+    def missing(raw):
+        try:
+            reports = raw["result"]["data"]["report_list"]
+        except (KeyError, TypeError):
+            return "schema_invalid"
+        if not isinstance(reports, dict):
+            return "schema_invalid"
+        if not reports:
+            return "upstream_empty"
+        eligible = [r for d, r in reports.items() if _parse_date(d) and _parse_date(d) <= target_date
+            and isinstance(r, dict) and _parse_date(r.get("publish_date")) and _parse_date(r["publish_date"]) <= target_date]
+        return "missing_values" if eligible else "date_mismatch"
+    result = _sina_request(
+        "https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022",
+        params={"paperCode": _sina_market_code(code), "source": "gjzb", "type": "0", "page": "1", "num": "5"},
+        timeout_seconds=timeout_seconds, parse=lambda raw: _parse_sina_finance_summary(raw, target_date=target_date),
+        empty_status=missing)
+    if result:
+        result["finance_source"] = "sina_finance_summary"
+    return result
 
 
 def _sina_market_code(code: str) -> str:
@@ -1052,13 +1138,13 @@ def _parse_sina_finance_summary(payload: Any, *, target_date: date) -> dict:
             str(row.get("item_field") or "").strip(): row
             for row in rows if isinstance(row, dict)
         }
-        reports.append((report_date, values))
+        reports.append((report_date, values, publish_date))
     if not reports:
         return {}
 
-    latest_date, latest = max(reports, key=lambda item: item[0])
+    latest_date, latest, latest_published = max(reports, key=lambda item: item[0])
     annual = [item for item in reports if item[0].month == 12 and item[0].day == 31]
-    annual_date, annual_values = max(annual, key=lambda item: item[0]) if annual else (None, {})
+    annual_date, annual_values, annual_published = max(annual, key=lambda item: item[0]) if annual else (None, {}, None)
 
     def value(rows: dict, field: str) -> Optional[float]:
         row = rows.get(field) or {}
@@ -1077,6 +1163,8 @@ def _parse_sina_finance_summary(payload: Any, *, target_date: date) -> dict:
         "net_profit_yoy": yoy(latest, "PARENETP"),
         "debt_to_asset": _round(value(latest, "ASSLIABRT")),
         "finance_as_of": latest_date,
+        "finance_published_at": latest_published,
+        "roe_published_at": annual_published,
     }
     if not any(parsed.get(key) is not None for key in (
         "roe", "gross_margin", "revenue_yoy", "net_profit_yoy", "debt_to_asset",
@@ -1259,6 +1347,9 @@ def _source_part(source: str, prefixes: tuple[str, ...]) -> str:
 def _parse_sina_money_flow(rows: Any, *, target_date: Optional[date] = None) -> dict:
     if not isinstance(rows, list) or not rows:
         return {}
+    rows = [r for r in rows if isinstance(r, dict) and (target_date is None or _parse_date(r.get("opendate")) == target_date)]
+    if not rows:
+        return {}
     row = max(rows, key=lambda item: str(item.get("opendate") or ""))
     as_of = _parse_date(row.get("opendate"))
     # 不能把非法日期或上一交易日的数据伪装成“今日资金流”。
@@ -1359,9 +1450,9 @@ def _score_all(base: dict, tech: dict, money: dict, finance: dict, flags: List[s
     composite = raw_composite - (100.0 - confidence) * 0.18
     return {
         "technical_score": round(technical_score, 1),
-        "money_flow_score": round(money_score, 1),
+        "money_flow_score": round(money_score, 1) if money else None,
         "valuation_score": round(valuation_score, 1),
-        "quality_score": round(quality_score, 1),
+        "quality_score": round(quality_score, 1) if finance and 'finance_date_missing' not in flags else None,
         "composite_score": round(_clamp(composite), 1),
         "data_confidence": round(confidence, 1),
     }
@@ -1519,6 +1610,12 @@ def _row_to_dict(row: StockFactor) -> dict:
     for key in ("technical_as_of", "money_flow_as_of", "finance_as_of", "roe_as_of"):
         out[key] = str(out[key]) if out.get(key) else ""
     flags = _factor_flags(out)
+    # Old cached component scores may contain model baselines; do not publish
+    # those baselines as observed money-flow/financial evidence.
+    if 'money_flow_missing' in flags:
+        out['money_flow_score'] = None
+    if flags & {'finance_missing', 'finance_date_missing'}:
+        out['quality_score'] = None
     expected_confidence = _data_confidence(list(flags))
     if flags and (out.get("data_confidence") is None or float(out.get("data_confidence") or 0) >= 99.999):
         # v10 旧行默认 100，但 flags_json 已经记录缺失原因；读取时也要纠偏，

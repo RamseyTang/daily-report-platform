@@ -660,7 +660,8 @@ class TestAdvicePathPriceLockdown:
             db.query(LiveAdvice).filter(LiveAdvice.account_id == 1).delete()
             db.query(LiveAccount).filter(LiveAccount.id == 1).delete()
 
-            db.add(LiveAccount(id=1, name="t", initial_capital=1000000, cash_balance=1000000))
+            # Price-lockdown tests explicitly enable advice execution; account default stays paused.
+            db.add(LiveAccount(id=1, name="t", initial_capital=1000000, cash_balance=1000000, auto_execution_paused=False))
             db.commit()
 
             # 建一条 advice，actions 里 price=12.30 (来自 holding)

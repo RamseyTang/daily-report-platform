@@ -21,7 +21,7 @@ from typing import Iterable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, or_
+from sqlalchemy import desc, or_, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,7 @@ from app.models.live_trading import (
     LiveTrade,
     LiveAdvice,
     LiveTriggerCandidate,
+    LiveAutomationAudit,
 )
 from app.models.analysis import AnalysisRun, AnalyzedNews
 from app.models.recommendation_outcome import RecommendationOutcome
@@ -40,6 +41,9 @@ from app.repositories import position_repo
 from app.schemas.common import ApiResponse
 from app.services.market_data import newest_price, snapshot_price_info_map
 from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
+from app.services.live_automation import (
+    automation_payload, automation_block_reason, fresh_automation_account, record_automation_change,
+)
 from app.services.live_trade_rules import infer_trade_bucket, strategy_buy_limit_error
 from app.utils.auth import require_admin
 from app.utils.time_utils import local_now, local_today
@@ -96,6 +100,12 @@ class TradeRequest(BaseModel):
     strategy_bucket: Optional[str] = Field(None, pattern="^(core|t|mixed|unclassified)$")
     t_matched_quantity: Optional[int] = Field(None, ge=0)
     t_cycle_id: Optional[str] = Field(None, max_length=80)
+
+
+class AutomationControlRequest(BaseModel):
+    paused: bool
+    expected_version: int = Field(..., ge=0)
+    reason: str = Field(..., min_length=1, max_length=500)
 
 
 # ───────────────────────── Helpers ─────────────────────────
@@ -448,7 +458,7 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
     realized_pnl = sum(t.realized_pnl or 0 for t in trades)
     t_accounting = _t_accounting_summary(trades)
     items = [_holding_dict(h, total_value) for h in holdings]
-    return {
+    payload = {
         "account": {
             "id": acc.id,
             "name": acc.name,
@@ -468,6 +478,7 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
             ),
             "realized_pnl": round(realized_pnl, 2),
             "strategy_profile": acc.strategy_profile or "",
+            "automation": automation_payload(acc),
             "strategy_code": acc.strategy_code or "",
             "core_quantity": int(acc.core_quantity or 0),
             "max_t_quantity": int(acc.max_t_quantity or 0),
@@ -484,6 +495,9 @@ def _account_payload(db: Session, acc: LiveAccount) -> dict:
         # P2-1：实盘页时效标签——告诉用户"现价是几分钟前的"
         "snapshot": _snapshot_freshness(),
     }
+    from app.services.live_risk_guard import build_live_risk_guard
+    payload["risk_guard"] = build_live_risk_guard(payload["account"], items)
+    return payload
 
 
 def _resolve_analysis_run(db: Session, run_id: Optional[int] = None) -> Optional[AnalysisRun]:
@@ -763,6 +777,11 @@ def _init_account_unlocked(req: InitAccountRequest, db: Session):
     """初始化或重置账户。重置会清空持仓、交易历史和建议历史。"""
     if (req.core_quantity or req.max_t_quantity) and not req.strategy_code.strip():
         raise HTTPException(status_code=400, detail="配置底仓/T仓时必须绑定 strategy_code")
+    previous = fresh_automation_account(db, ACCOUNT_ID)
+    previous_version = int(previous.auto_execution_version or 0) if previous else 0
+    previous_version = max(previous_version, int(db.query(func.max(LiveAutomationAudit.version)).filter(
+        LiveAutomationAudit.account_id == ACCOUNT_ID,
+    ).scalar() or 0))
     db.query(RecommendationOutcome).filter(or_(
         RecommendationOutcome.live_candidate_id.isnot(None),
         RecommendationOutcome.live_trade_id.isnot(None),
@@ -790,11 +809,34 @@ def _init_account_unlocked(req: InitAccountRequest, db: Session):
         core_quantity=req.core_quantity,
         max_t_quantity=req.max_t_quantity,
         economic_break_even=req.economic_break_even,
+        auto_execution_paused=True,
+        auto_execution_version=previous_version,
     )
     db.add(acc)
+    record_automation_change(db, acc, paused=True, reason="账户初始化/重置，默认暂停自动执行", actor="account_reset")
     db.commit()
     db.refresh(acc)
     return ApiResponse(data=_account_payload(db, acc), message="账户已初始化")
+
+
+@router.get("/account/automation", dependencies=[Depends(require_admin)])
+def get_account_automation(db: Session = Depends(get_db)):
+    return ApiResponse(data=automation_payload(_get_account(db)))
+
+
+@router.put("/account/automation", dependencies=[Depends(require_admin)])
+def update_account_automation(req: AutomationControlRequest, db: Session = Depends(get_db)):
+    if not req.reason.strip():
+        raise HTTPException(status_code=400, detail="必须填写控制原因")
+    with live_account_write_lock():
+        acc = fresh_automation_account(db, ACCOUNT_ID)
+        if acc is None:
+            raise HTTPException(status_code=404, detail="账户未初始化")
+        if int(acc.auto_execution_version or 0) != req.expected_version:
+            raise HTTPException(status_code=409, detail="自动执行控制版本已变化，请刷新后重试")
+        record_automation_change(db, acc, paused=req.paused, reason=req.reason.strip(), actor="admin_api")
+        db.commit()
+        return ApiResponse(data=automation_payload(acc), message="自动执行已暂停" if req.paused else "自动执行已启用")
 
 
 @router.put("/account/strategy", dependencies=[Depends(require_admin)])
@@ -836,7 +878,15 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
       B. 手动下单（advice_id 缺失）
          → 价格强制对照当日 snapshot 真实价；其它字段照原样使用。
     """
-    acc = _get_account(db)
+    acc = fresh_automation_account(db, ACCOUNT_ID)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账户未初始化")
+    if req.advice_id is not None or (req.source or "manual") != "manual":
+        blocked = automation_block_reason(db, ACCOUNT_ID)
+        if blocked:
+            raise HTTPException(status_code=409, detail=blocked)
+    if (req.advice_id is None) != (req.action_index is None):
+        raise HTTPException(status_code=400, detail="采纳建议必须同时提供 advice_id 和 action_index")
     _require_trading_day_for_trade()
 
     # ─── 路径 A：采纳 AI 建议（服务端锁单） ───
@@ -963,6 +1013,12 @@ def _execute_trade_unlocked(req: TradeRequest, db: Session):
         executed_quantity = req.quantity
         executed_reason   = req.reason or ""
         executed_source   = req.source or "manual"
+
+    if executed_action == "buy":
+        from app.services.scoring_terminal import exposure_block_reason
+        blocked = exposure_block_reason(db)
+        if blocked:
+            raise HTTPException(status_code=409, detail=blocked)
 
     if executed_quantity <= 0 or executed_quantity % LOT_SIZE != 0:
         raise HTTPException(status_code=400, detail=f"股数必须为 {LOT_SIZE} 的倍数")
@@ -1646,6 +1702,8 @@ def _validate_actions(
     """
     cash = account["cash_balance"]
     available_cash = float(cash or 0)
+    from app.services.live_risk_guard import build_live_risk_guard
+    risk_guard = build_live_risk_guard(account, holdings)
     held_qty   = {h["code"]: h["quantity"]               for h in holdings}
     available_qty = dict(held_qty)
     held_price = {h["code"]: float(h.get("current_price") or 0) for h in holdings}
@@ -1686,6 +1744,8 @@ def _validate_actions(
             valid, reason = False, f"股数需为 {LOT_SIZE} 的倍数"
         elif price <= 0:
             valid, reason = False, f"市场价缺失（{code} 不在 snapshot/holdings 中），无法执行"
+        elif action == "buy" and risk_guard.get("block_new_buys"):
+            valid, reason = False, "live 账户命中集中度或现金红色护栏，禁止新增买入"
         elif action == "buy" and amount > available_cash:
             valid, reason = False, f"超过剩余可用现金 {available_cash:.2f}"
         elif action == "sell" and qty > available_qty.get(code, 0):
@@ -1996,6 +2056,8 @@ def _trigger_candidate_dict(c: LiveTriggerCandidate, latest_price: Optional[dict
         "position_size": c.position_size or "",
         "is_add_position": bool(c.is_add_position),
         "position_semantics_known": bool(c.position_semantics_known),
+        "evidence_level": c.evidence_level or "unknown",
+        "execution_constraints_known": bool(c.execution_constraints_version == 1 and c.execution_constraints_json),
         "holding_type": c.holding_type or "",
         "reason": c.reason or "",
         "catalyst": c.catalyst or "",

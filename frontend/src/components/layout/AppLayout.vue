@@ -22,7 +22,7 @@
           <span>分析流程</span>
         </el-menu-item>
         <el-menu-item index="/news">
-          <el-icon><Newspaper /></el-icon>
+          <el-icon><Reading /></el-icon>
           <span>新闻资讯</span>
         </el-menu-item>
         <el-menu-item index="/positions">
@@ -36,6 +36,10 @@
         <el-menu-item index="/review">
           <el-icon><Histogram /></el-icon>
           <span>推荐复盘</span>
+        </el-menu-item>
+        <el-menu-item index="/strategy-lab">
+          <el-icon><DataAnalysis /></el-icon>
+          <span>策略实验</span>
         </el-menu-item>
         <el-menu-item index="/patterns">
           <el-icon><Aim /></el-icon>

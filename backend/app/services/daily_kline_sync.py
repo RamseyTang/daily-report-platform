@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import json
+import hashlib
+import re
 import os
 import tempfile
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func
@@ -193,6 +195,10 @@ def _unique_codes(codes: list[str] | tuple[str, ...] | set[str]) -> list[str]:
     return result
 
 
+def _candidate_pool_hash(codes) -> str:
+    return hashlib.sha256("\n".join(sorted(_unique_codes(codes))).encode("utf-8")).hexdigest()
+
+
 def _latest_stage_cache_data() -> tuple[dict[str, Any], str]:
     """Load the newest resumable cache without assuming a particular run state."""
     from app.services.pipeline.cache import STAGE_CACHE_DIR, StageCache
@@ -201,12 +207,17 @@ def _latest_stage_cache_data() -> tuple[dict[str, Any], str]:
         entries = [
             os.path.join(STAGE_CACHE_DIR, name)
             for name in os.listdir(STAGE_CACHE_DIR)
-            if name.startswith("stages_run_") and name.endswith(".pkl")
+            if re.fullmatch(r"stages_run_\d+\.pkl", name)
         ]
-        path = max(entries, key=os.path.getmtime)
+        # Repairing an old cache changes mtime; it must not replace the latest run.
+        entries.sort(key=lambda p: int(re.search(r'stages_run_(\d+)\.pkl$', p).group(1)), reverse=True)
+        for path in entries:
+            data = StageCache(path).data
+            if _cache_candidate_codes(data) or data.get('snapshot'):
+                return data, path
     except (OSError, ValueError):
         return {}, ""
-    return StageCache(path).data, path
+    return {}, ""
 
 
 def _cache_candidate_codes(cache: dict[str, Any]) -> list[str]:
@@ -267,11 +278,17 @@ def _warm_factors_after_kline_sync(db, target: date) -> dict[str, Any]:
             "status": "disabled", "target_date": target_text,
             "finished_at": local_now_iso(), "error": "",
         }
-    if previous.get("target_date") == target_text and previous.get("status") == "completed":
-        return {**previous, "status": "already_completed"}
-
     retry_seconds = max(60, int(settings.DAILY_KLINE_FACTOR_WARMUP_RETRY_SEC))
-    if previous.get("target_date") == target_text and previous.get("status") == "failed":
+    cache, cache_path = _latest_stage_cache_data()
+    codes, source_meta = _warmup_codes_from_cache(db, cache, settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES)
+    same_batch = (previous.get('target_date') == target_text
+        and previous.get('candidate_pool_hash') == _candidate_pool_hash(codes)
+        and previous.get('source_stage_cache') == os.path.basename(cache_path))
+    if same_batch and previous.get('coverage_complete'):
+        return {**previous, 'status': 'already_completed'}
+    if same_batch and int(previous.get('attempt_count') or 1) >= 3:
+        return {**previous, 'status': 'retry_exhausted', 'next_action': 'review per-source receipts; retry after a source or pool change'}
+    if same_batch and previous.get("finished_at"):
         try:
             elapsed = (local_now() - datetime.fromisoformat(previous["finished_at"])).total_seconds()
         except (KeyError, TypeError, ValueError):
@@ -279,15 +296,14 @@ def _warm_factors_after_kline_sync(db, target: date) -> dict[str, Any]:
         if elapsed < retry_seconds:
             return {**previous, "status": "retry_wait"}
 
-    cache, cache_path = _latest_stage_cache_data()
-    codes, source_meta = _warmup_codes_from_cache(
-        db, cache, settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES,
-    )
     started_at = local_now_iso()
     base = {
         "target_date": target_text,
         "started_at": started_at,
+        "attempt_count": int(previous.get('attempt_count') or 1) + 1 if same_batch else 1,
         "source_stage_cache": os.path.basename(cache_path),
+        "source_run_id": int(match.group(1)) if (match := re.fullmatch(r"stages_run_(\d+)\.pkl", os.path.basename(cache_path))) else None,
+        "candidate_pool_hash": _candidate_pool_hash(codes),
         "requested_count": len(codes),
         "max_codes": max(1, min(int(settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES), 80)),
         **source_meta,
@@ -319,6 +335,9 @@ def _warm_factors_after_kline_sync(db, target: date) -> dict[str, Any]:
             "money_flow_complete": int((meta or {}).get("money_flow_complete_count") or 0),
             "finance_complete": int((meta or {}).get("finance_complete_count") or 0),
             "remote_budget_exhausted": bool((meta or {}).get("remote_budget_exhausted")),
+            "source_receipt_id": (meta or {}).get('source_receipt_id'),
+            "money_flow_missing_reasons": (meta or {}).get('money_flow_missing_reasons'),
+            "finance_missing_reasons": (meta or {}).get('finance_missing_reasons'),
             "error": "",
         }
     except Exception as exc:
@@ -328,6 +347,17 @@ def _warm_factors_after_kline_sync(db, target: date) -> dict[str, Any]:
             "error": f"{type(exc).__name__}: {exc}",
         }
         logger.warning("[daily-kline-sync] 因子预热失败（不影响日K）: %s", result["error"])
+    result["job_completed"] = result["status"] == "completed"
+    result["coverage_complete"] = bool(
+        codes and result["job_completed"]
+        and result["remote_complete"] >= len(codes)
+        and result.get("money_flow_complete", 0) >= len(codes)
+        and result.get("finance_complete", 0) >= len(codes)
+    )
+    result['next_attempt_at'] = ((local_now() + timedelta(seconds=retry_seconds)).isoformat()
+        if not result['coverage_complete'] and result['attempt_count'] < 3 else None)
+    result['next_action'] = ('none' if result['coverage_complete'] else
+        'bounded source retry' if result['attempt_count'] < 3 else 'review per-source receipts')
     _save_factor_warmup_state(result)
     return result
 
@@ -671,8 +701,16 @@ def _retry_ready_for_target(state: dict[str, Any], target: date, retry_interval_
     status = str(state.get("status") or "")
     if status == "completed":
         warmup_status = str((state.get("factor_warmup") or {}).get("status") or "")
-        if warmup_status in {"completed", "already_completed", "disabled", "skipped_no_candidates"}:
-            return False
+        if warmup_status in {"already_completed", "disabled", "retry_exhausted"} or (
+                warmup_status == 'completed' and (state.get('factor_warmup') or {}).get('coverage_complete')):
+            if warmup_status == 'disabled':
+                return False
+            cache, path = _latest_stage_cache_data()
+            warmup = state.get('factor_warmup') or {}
+            codes, _ = _warmup_codes_from_cache(None, cache, settings.DAILY_KLINE_FACTOR_WARMUP_MAX_CODES)
+            if warmup.get('source_stage_cache') == os.path.basename(path) and warmup.get('candidate_pool_hash') == _candidate_pool_hash(codes):
+                return False
+            return True
     elif status not in {"failed", "partial", "coverage_unknown"}:
         return True
     last_attempt = state.get("last_attempt_at") or ""

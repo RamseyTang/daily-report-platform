@@ -1,0 +1,565 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-10-15T08:41:35+08:00",
+  "supplement_budget": 3,
+  "scope": "research_only",
+  "execution_allowed": false,
+  "prepared_at": "2026-10-15T14:13:28+08:00",
+  "staleness_assessed_at": "2026-10-15T14:13:28+08:00",
+  "import_status": "pending_main_thread_review",
+  "based_on_revision": 1,
+  "based_on_digest": "75d49f99ab9737088253e81573f8f72edd0bea47b136d7cd15ad0da74d719e99",
+  "source_id_note": "SRC-*为来源ID，不是证据等级。四家官方半年报原件均为S1级；公司陈述不等于现金到账事实，媒体转述与未读全文的检索线索不提升为S1。",
+  "time_boundary_note": "as_of、decision_at和reviewed_at固定为8:41真实研究时点；14:10仅恢复文件组装和失效标记，没有刷新研究或行情。四个current_quote及依赖报价的组合估值check显式stale，原valid_until=09:15不延长。",
+  "review_outcome_note": "valuation_wait是8:41的主导研究结论，不代表关键证据完整；队列仍按required缺口阻塞。情景、价格等待草案均不是批准的买入/止损参数。",
+  "sources": [
+    {
+      "id": "SRC-LEAD-H1",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-08-29",
+      "url": "https://static.cninfo.com.cn/finalpage/2026-08-29/1225528023.PDF",
+      "pages": "7,20,22,44-45",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-DAJIN-H1",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-08-22",
+      "url": "https://static.cninfo.com.cn/finalpage/2026-08-22/1225489611.PDF",
+      "pages": "7,20-21,46,58-59",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-HENGRUI-H1",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-08-20",
+      "url": "https://static.cninfo.com.cn/finalpage/2026-08-20/1225483600.PDF",
+      "pages": "6,22,80",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-CNOOC-H1",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-09-08",
+      "url": "https://www.cnoocltd.com/english/investorrelations/reports/interimreport/202609/P020260908577972290064.pdf",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-CNOOC-PRESENTATION",
+      "source_type": "issuer_presentation",
+      "published_date": "2026-08-26",
+      "url": "https://ltd.cnooc.com.cn/english/investorrelations/resultspresentations/results/material/2026Mid-yearReviewEN.pdf",
+      "pages": "17-19",
+      "verified_at": "2026-10-15T08:41:35+08:00",
+      "limitation": "管理层目标及公司FCF口径不是保证；使用前须保留定义。"
+    },
+    {
+      "id": "SRC-CNOOC-DIVIDEND",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-10-09",
+      "url": "https://static.cninfo.com.cn/finalpage/2026-10-09/1225596993.PDF",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-HENGRUI-NOVO",
+      "source_type": "official_filing",
+      "evidence_grade": "S1",
+      "published_date": "2026-09-29",
+      "url": "https://static.cninfo.com.cn/finalpage/2026-09-29/1225586487.PDF",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-HENGRUI-BMS",
+      "source_type": "issuer_statement",
+      "published_date": "2026-05-12",
+      "url": "https://www.hengrui.com/media/detail-950.html",
+      "verified_at": "2026-10-15T08:41:35+08:00",
+      "limitation": "协议条款及当时预计交割时点，不证明完成交割或到账。"
+    },
+    {
+      "id": "SRC-DAJIN-RUMOR",
+      "source_type": "media_relay_of_issuer_response",
+      "published_date": "2026-10-14",
+      "url": "https://yuanchuang.10jqka.com.cn/20261014/c680668968.shtml",
+      "verified_at": "2026-10-15T08:41:35+08:00",
+      "limitation": "未核互动易原答复或欧委会新立案/撤销原件。"
+    },
+    {
+      "id": "SRC-EU-REGULATION-LEAD",
+      "source_type": "search_lead_only",
+      "url": "https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=CELEX%3A02021R2239-20260130",
+      "verified_at": "2026-10-15T08:41:35+08:00",
+      "limitation": "全文访问只返回3行，未核全文，不可认定新贸易风险解除。"
+    },
+    {
+      "id": "SRC-QUOTE-LEAD",
+      "source_type": "public_market_data",
+      "url": "https://cn.investing.com/equities/wuxi-lead-auto-equipment-co-ltd-historical-data",
+      "cross_check_url": "https://quotejs.cfi.cn/quote20358_300450.html",
+      "market_date": "2026-10-14",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-QUOTE-DAJIN",
+      "source_type": "public_market_data",
+      "url": "https://cn.investing.com/equities/dajin-heavy-ind-a",
+      "cross_check_url": "https://data.eastmoney.com/stock/lhb/lcsb/002487.html",
+      "market_date": "2026-10-14",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-QUOTE-HENGRUI",
+      "source_type": "public_market_data",
+      "url": "https://cn.investing.com/equities/hengrui-medi-historical-data",
+      "cross_check_url": "https://www.futunn.com/stock/600276-SH/news",
+      "market_date": "2026-10-14",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    },
+    {
+      "id": "SRC-QUOTE-CNOOC",
+      "source_type": "public_market_data",
+      "url": "https://cn.investing.com/equities/cnooc-ltd-a-historical-data",
+      "cross_check_url": "https://www.lixinger.com/equity/company/detail/sh/600938/600938/fundamental/valuation/pe-ttm",
+      "market_date": "2026-10-14",
+      "verified_at": "2026-10-15T08:41:35+08:00"
+    }
+  ],
+  "network_attempts_note": "8:41研究内：腾讯HTTPS先WinError10013，网络权限恢复后TLS EOF，HTTP备用502空正文，均无有效报价；之后公开网页核验四只10/14收盘。14:10未重新联网。",
+  "candidates": [
+    {
+      "id": "watch-300450",
+      "code": "300450",
+      "name": "先导智能",
+      "base_score": 0,
+      "decision_at": "2026-10-15T08:41:35+08:00",
+      "original_decision_at": "2026-10-09T23:42:37+08:00",
+      "original_review_due_at": "2026-10-12T18:00:00+08:00",
+      "review_due_at": "2026-10-16T18:00:00+08:00",
+      "expires_at": "2026-10-19T18:00:00+08:00",
+      "disposition": "watch",
+      "review_owner": "ResearchMai",
+      "reviewed_at": "2026-10-15T08:41:35+08:00",
+      "review_outcome": "valuation_wait",
+      "review_summary": "8:41核验经营现金及应收/合同负债后，基准情景29.86元低于10/14研究参考32.28元，未见足够安全边际；新合同增量及新增风险原件仍缺。14:10仅补JSON，报价已stale，不升级候选或买入。",
+      "thesis": "设备订单恢复应通过验收、毛利和现金体现；公司总现金已有支撑，但不能代替特定新合同的收入及回款证明。",
+      "why_not_buy": "假设年归母20亿元、25倍PE值29.86元；报价过期，合同ID/验收回款及增量风险未补齐。旧技术分和事后涨幅不构成买入依据。",
+      "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#先导智能300450；SRC-LEAD-H1；SRC-QUOTE-LEAD",
+      "review_condition": "10/16 18:00前定位旧决策对应合同公告编号/客户/订单，核收入、验收及回款归属，并核10/9-15公告原件；使用新的合法研究报价重算。基准值折15%的25.38元仅为待PM确认草案，不是交易触发。",
+      "invalidation_condition": "有原件证实订单延期或现金质量恶化则重新承保；同口径锂电毛利低于30%或经营现金转负仅为分析师草案，须核季节性。到期不自动延长或交易。",
+      "company_thesis_status": "watch",
+      "security_readiness": "not_decision_grade",
+      "position_action": "wait for proof",
+      "execution_allowed": false,
+      "quote_reference": {
+        "price": 32.28,
+        "currency": "CNY",
+        "market_date": "2026-10-14",
+        "kind": "previous_session_close",
+        "verified_at": "2026-10-15T08:41:35+08:00",
+        "source_ref": "SRC-QUOTE-LEAD",
+        "valid_until": "2026-10-15T09:15:00+08:00",
+        "status": "stale",
+        "execution_snapshot": false
+      },
+      "valuation_scenarios": {
+        "as_of": "2026-10-15T08:41:35+08:00",
+        "horizon_months": 12,
+        "basis": "assumption_led_research_only",
+        "formula": "annual_net_profit_cny / shares * PE",
+        "shares": 1674221434,
+        "annual_net_profit_cny": [
+          1500000000,
+          2000000000,
+          2500000000
+        ],
+        "pe": [
+          20,
+          25,
+          30
+        ],
+        "scenario_value_cny": [
+          17.91877668674023,
+          29.864627811233724,
+          44.79694171685058
+        ],
+        "reference_price_cny": 32.28,
+        "draft_margin_price_cny": 25.384933639548667,
+        "approval_status": "draft_for_PM_confirmation",
+        "limitations": "未验证季节性、后续股本变化或共识；相对旧报价空间不是当前交易机会。"
+      },
+      "checks": [
+        {
+          "field": "current_quote",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-QUOTE-LEAD；reports/research/2026-10-15_watch_backlog_review.md#报价核验",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "10/14收盘32.28元在8:41已核；09:15有效期已过，14:10未刷新。",
+          "next_action": "主线程导入前或下次研究通过只读公开源核新报价与时点；不得作执行snapshot。"
+        },
+        {
+          "field": "current_price_and_valuation",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-LEAD-H1；SRC-QUOTE-LEAD；reports/research/2026-10-15_watch_backlog_review.md#估值口径",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41假设情景核算已完成；组合检查依赖的报价已过期。模型是假设，不是估值认证。",
+          "next_action": "刷新报价及股本变化，复核15/20/25亿元和20/25/30倍假设后再评估安全边际。"
+        },
+        {
+          "field": "contract_incremental_cash",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-LEAD-H1；https://leadintelligent.com/news",
+          "reason": "已核公司总现金与应收/合同资产/合同负债，但旧队列未定位特定新合同ID；9/24出货陈述未给可对应金额和回款。",
+          "next_action": "10/16前定位原合同；核公告、验收、收入和现金归属。无法定位则提交重新承保，不把总现金改写为该合同已验证。"
+        },
+        {
+          "field": "event_risk_review",
+          "required": true,
+          "status": "missing",
+          "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#先导智能300450",
+          "reason": "10/9-15增量公告原件未完整核验；董事会日期只取得第三方索引，不据此认定财报日或无新增风险。",
+          "next_action": "10/16前取正式公告增量，核订单、股本及风险变化并记录具体原件。"
+        }
+      ],
+      "events": []
+    },
+    {
+      "id": "watch-002487",
+      "code": "002487",
+      "name": "大金重工",
+      "base_score": 0,
+      "decision_at": "2026-10-15T08:41:35+08:00",
+      "original_decision_at": "2026-10-09T23:42:37+08:00",
+      "original_review_due_at": "2026-10-12T18:00:00+08:00",
+      "review_due_at": "2026-10-16T18:00:00+08:00",
+      "expires_at": "2026-10-19T18:00:00+08:00",
+      "disposition": "watch",
+      "review_owner": "ResearchMai",
+      "reviewed_at": "2026-10-15T08:41:35+08:00",
+      "review_outcome": "evidence_blocked",
+      "review_summary": "公司出口经营有据，但CFO15.33亿元同时受采购付款减少支撑，减长期资产购建17.08亿元后为负；项目现金桥和欧盟传闻原件不足。基准35.67元不支持以旧38.15元升级，14:10报价已stale。",
+      "thesis": "海工交付与出口毛利应形成可持续现金并支持扩产，不能将采购付款减少或股权融资当作可持续经营兑现。",
+      "why_not_buy": "交付/验收/回款与采购账期未对照，贸易传闻与原始监管事实未核清；下跌不是低估证明，报价已过期。",
+      "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#大金重工002487；SRC-DAJIN-H1；SRC-DAJIN-RUMOR；SRC-QUOTE-DAJIN",
+      "review_condition": "10/16前至少对照一个主要项目合同、交付、验收、回款及采购账期，核未来资本支出承诺；查互动易原答复与欧委会公告，刷新报价。30.32元仅为基准折15%的待确认草案。",
+      "invalidation_condition": "原件证实重大订单取消、交付延期或采购付款恢复无法通过现金桥解释时重新承保；贸易/汇率风险未核不得升级；10/19到期未补齐不交易。",
+      "company_thesis_status": "watch",
+      "security_readiness": "not_decision_grade",
+      "position_action": "wait for proof",
+      "execution_allowed": false,
+      "quote_reference": {
+        "price": 38.15,
+        "currency": "CNY",
+        "market_date": "2026-10-14",
+        "kind": "previous_session_close",
+        "verified_at": "2026-10-15T08:41:35+08:00",
+        "source_ref": "SRC-QUOTE-DAJIN",
+        "valid_until": "2026-10-15T09:15:00+08:00",
+        "status": "stale",
+        "execution_snapshot": false
+      },
+      "valuation_scenarios": {
+        "as_of": "2026-10-15T08:41:35+08:00",
+        "horizon_months": 12,
+        "basis": "assumption_led_research_only",
+        "formula": "annual_net_profit_cny / shares * PE",
+        "shares": 740085849,
+        "annual_net_profit_cny": [
+          900000000,
+          1200000000,
+          1500000000
+        ],
+        "pe": [
+          18,
+          22,
+          26
+        ],
+        "scenario_value_cny": [
+          21.88935246078459,
+          35.67153734350081,
+          52.69658925744437
+        ],
+        "reference_price_cny": 38.15,
+        "draft_margin_price_cny": 30.320806741975687,
+        "approval_status": "draft_for_PM_confirmation",
+        "limitations": "基准利润接近半年简单年化，未验证季节性；股本为报告披露时点，未认证后续变化；不使用旧EPS直接翻倍。"
+      },
+      "checks": [
+        {
+          "field": "current_quote",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-QUOTE-DAJIN；reports/research/2026-10-15_watch_backlog_review.md#报价核验",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41核得10/14收盘38.15元；09:15有效期已过，未刷新；弃用Yahoo内在矛盾行情。",
+          "next_action": "重新核日期、价格与有效区间，保留源页面，不作为执行价。"
+        },
+        {
+          "field": "current_price_and_valuation",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-DAJIN-H1；SRC-QUOTE-DAJIN；reports/research/2026-10-15_watch_backlog_review.md#估值口径",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41情景已核算，但依赖的报价已过期；未证实牛情景或错杀。",
+          "next_action": "新报价下复核摊薄股本、交付盈利及18/22/26倍假设。"
+        },
+        {
+          "field": "delivery_cash_quality",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-DAJIN-H1",
+          "reason": "CFO15.33亿元不等于项目全部验收回款；长期资产购建现金17.08亿元，简单差额-1.75亿元；采购付款减少的可持续性未核。",
+          "next_action": "10/16前核至少一个主要项目现金桥及资本支出承诺；无项目级公开数据则保留缺口，不伪造已验证。"
+        },
+        {
+          "field": "event_risk_review",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-DAJIN-RUMOR；SRC-EU-REGULATION-LEAD",
+          "reason": "仅有媒体转述公司否认新调查；未核互动易原文或欧委会正式新立案/撤销文件，EUR-Lex全文未取到。",
+          "next_action": "核产品范围、受影响主体和日期；不能把旧税制、新传闻及公司否认合并为风险已解除。"
+        }
+      ],
+      "events": [
+        {
+          "event_id": "dajin-eu-trade-rumor-review-20261014",
+          "direction": "unverified",
+          "scope": "direct",
+          "source_ref": "SRC-DAJIN-RUMOR；https://yuanchuang.10jqka.com.cn/20261014/c680668968.shtml",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "summary": "传闻存在及公司否认有媒体转述；监管事实未证实，不认定新调查已发生。"
+        }
+      ]
+    },
+    {
+      "id": "watch-600276",
+      "code": "600276",
+      "name": "恒瑞医药",
+      "base_score": 0,
+      "decision_at": "2026-10-15T08:41:35+08:00",
+      "original_decision_at": "2026-10-09T23:42:37+08:00",
+      "original_review_due_at": "2026-10-12T18:00:00+08:00",
+      "review_due_at": "2026-10-16T18:00:00+08:00",
+      "expires_at": "2026-10-19T18:00:00+08:00",
+      "disposition": "watch",
+      "review_owner": "ResearchMai",
+      "reviewed_at": "2026-10-15T08:41:35+08:00",
+      "review_outcome": "evidence_blocked",
+      "review_summary": "已补半年报和BMS/Novo协议原始条款；扣非同比-12.71%、CFO同比-53.80%，授权收入非同额收现。具体交割/到账及规范化盈利桥未完成；资金流缺口亦保留，14:10旧报价stale。",
+      "thesis": "创新药增长和授权拓展应抵消仿制药收缩并形成持续盈利及现金，协议总额不能直接视作已实现价值。",
+      "why_not_buy": "协议交割/到账及扣非到规范化EPS未核透；估值假设不足以证明便宜；缺少可审计资金流和增量风险原件，旧报价过期。",
+      "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#恒瑞医药600276；SRC-HENGRUI-H1；SRC-HENGRUI-BMS；SRC-HENGRUI-NOVO；SRC-QUOTE-HENGRUI",
+      "review_condition": "10/16前分BMS/Novo查正式交割公告和收款披露，对归母/扣非及授权成本税费做桥接，核同口径资金流和临床/公告原件；以新报价复算。30.60元只是待确认草案。",
+      "invalidation_condition": "若关键授权被正式终止，或创新药增长不足覆盖仿制药收缩且现金进一步恶化，则重新承保；无公开到账证据不推断已收或未收，未补齐不交易。",
+      "company_thesis_status": "watch",
+      "security_readiness": "not_decision_grade",
+      "position_action": "wait for proof",
+      "execution_allowed": false,
+      "quote_reference": {
+        "price": 45.49,
+        "currency": "CNY",
+        "market_date": "2026-10-14",
+        "kind": "previous_session_close",
+        "verified_at": "2026-10-15T08:41:35+08:00",
+        "source_ref": "SRC-QUOTE-HENGRUI",
+        "valid_until": "2026-10-15T09:15:00+08:00",
+        "status": "stale",
+        "execution_snapshot": false
+      },
+      "valuation_scenarios": {
+        "as_of": "2026-10-15T08:41:35+08:00",
+        "horizon_months": 12,
+        "basis": "illustrative_not_underwritten",
+        "formula": "assumed_normalized_annual_EPS * PE",
+        "annual_eps_cny": [
+          0.9,
+          1.2,
+          1.6
+        ],
+        "pe": [
+          25,
+          30,
+          35
+        ],
+        "scenario_value_cny": [
+          22.5,
+          36,
+          56
+        ],
+        "reference_price_cny": 45.49,
+        "draft_margin_price_cny": 30.6,
+        "approval_status": "draft_for_PM_confirmation",
+        "limitations": "EPS为假设，尚未完成规范化盈利和股本桥；不得资本化全部授权协议总额或把预计收款计为到账。"
+      },
+      "checks": [
+        {
+          "field": "current_quote",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-QUOTE-HENGRUI；reports/research/2026-10-15_watch_backlog_review.md#报价核验",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41核得10/14收盘45.49元；09:15有效期已过，14:10未刷新。",
+          "next_action": "导入前或下次研究重新核公开报价及时间，不替代snapshot。"
+        },
+        {
+          "field": "current_price_and_valuation",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-HENGRUI-H1；reports/research/2026-10-15_watch_backlog_review.md#估值口径",
+          "reason": "仅有规范化EPS0.90/1.20/1.60的假设敏感度；归母到扣非、授权收入成本税费和当前股本未桥接，另有报价过期。",
+          "next_action": "完成盈利质量及股本桥，刷新报价后才能重评；基准36元不是已确认目标价。"
+        },
+        {
+          "field": "finance_and_license",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-HENGRUI-H1；SRC-HENGRUI-BMS；SRC-HENGRUI-NOVO",
+          "reason": "财报及协议已补：归母44.65亿元、扣非37.30亿元、CFO19.87亿元，授权收入含履约确认；BMS6亿美元和Novo3亿美元首付款尚无本次核得的实际交割/到账原件。",
+          "next_action": "分项目查发行人/对手方正式交割及收款披露，并核财报应收、合同负债和授权收入附注；无披露仍missing。"
+        },
+        {
+          "field": "money_flow",
+          "required": true,
+          "status": "missing",
+          "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#恒瑞医药600276",
+          "reason": "本次未取得日期、定义及覆盖均可审计的同口径资金流；成交量和默认50分均不是替代证据。保留原required=true，不因本次研究修改门禁。",
+          "next_action": "主线程研究负责人取得具日期与定义的实测数据；若认为应降为辅助，另行审议，不在本revision修改。"
+        },
+        {
+          "field": "event_risk_review",
+          "required": true,
+          "status": "missing",
+          "source_ref": "https://www.hengrui.com/en/investor/announcements.html；reports/research/2026-10-15_watch_backlog_review.md#恒瑞医药600276",
+          "reason": "已核Novo协议及条件，但10/13临床批准、10/14董事会日期等只核到公司目录，新增风险原件未全取齐。",
+          "next_action": "10/16前取相关公告全文，区分临床受理/批准/商业化，核授权、现金及股本变化。"
+        }
+      ],
+      "events": []
+    },
+    {
+      "id": "watch-600938",
+      "code": "600938",
+      "name": "中国海油",
+      "base_score": 0,
+      "decision_at": "2026-10-15T08:41:35+08:00",
+      "original_decision_at": "2026-10-09T23:42:37+08:00",
+      "original_review_due_at": "2026-10-12T18:00:00+08:00",
+      "review_due_at": "2026-10-16T18:00:00+08:00",
+      "expires_at": "2026-10-19T18:00:00+08:00",
+      "disposition": "watch",
+      "review_owner": "ResearchMai",
+      "reviewed_at": "2026-10-15T08:41:35+08:00",
+      "review_outcome": "valuation_wait",
+      "review_summary": "已核产量、实现油价、完全成本、现金和10/16除息原件；假设实现油价70美元对应24.30元，旧参考35.75元下安全边际不足。压力测试非预测，新增直接风险仍缺，14:10报价stale。",
+      "thesis": "产量增长和成本优势缓冲商品周期，但不能保证高油价、现金与分红持续；保留非事后收益挑选的前瞻对照。",
+      "why_not_buy": "静态常态油价情景不足支持旧35.75元升级；未核新增资产风险，不能用拿息或高半年EPS保证收益，且报价已经过期。",
+      "source_ref": "reports/research/2026-10-15_watch_backlog_review.md#中国海油600938；SRC-CNOOC-H1；SRC-CNOOC-PRESENTATION；SRC-CNOOC-DIVIDEND；SRC-QUOTE-CNOOC",
+      "review_condition": "10/16 18:00核除息后的新报价和可比口径、实现售价指引、成本、资本开支及上市公司直接经营风险。20.65元仅为假设基准折15%的待确认草案，须重建模型并通过主线程评审。",
+      "invalidation_condition": "成本长期上移、产量下修或现金不足支持分红须逐项原件查证并重新承保；除息机械跌价不是论点失效，到期不自动延长或买入。",
+      "company_thesis_status": "intact",
+      "security_readiness": "not_decision_grade",
+      "position_action": "wait for proof",
+      "execution_allowed": false,
+      "quote_reference": {
+        "price": 35.75,
+        "currency": "CNY",
+        "market_date": "2026-10-14",
+        "kind": "previous_session_close",
+        "verified_at": "2026-10-15T08:41:35+08:00",
+        "source_ref": "SRC-QUOTE-CNOOC",
+        "valid_until": "2026-10-15T09:15:00+08:00",
+        "status": "stale",
+        "execution_snapshot": false
+      },
+      "valuation_scenarios": {
+        "as_of": "2026-10-15T08:41:35+08:00",
+        "horizon_months": 12,
+        "basis": "static_oil_sensitivity_not_forecast",
+        "formula": "EPS = 2*1.81 + (assumed_realized_oil_price_usd - 85.49) * (2*0.3103*7*0.65/47.53)",
+        "assumed_realized_oil_price_usd": [
+          55,
+          70,
+          90
+        ],
+        "annual_eps_cny": [
+          1.8086066126656848,
+          2.699747997054492,
+          3.887936509572902
+        ],
+        "pe": [
+          8,
+          9,
+          10
+        ],
+        "scenario_value_cny": [
+          14.468852901325478,
+          24.29773197349043,
+          38.87936509572902
+        ],
+        "reference_price_cny": 35.75,
+        "draft_margin_price_cny": 20.653072177466864,
+        "approval_status": "draft_for_PM_confirmation",
+        "assumptions": {
+          "half_year_oil_and_liquids_production_billion_barrels": 0.3103,
+          "cny_per_usd": 7,
+          "marginal_tax_rate": 0.35,
+          "shares_billion": 47.53,
+          "gas_cost_volume_and_PSC": "held_constant"
+        },
+        "limitations": "原油产量不是已核销量，未含税制/PSC非线性；不是当前Brent价格，不是可执行估值或保证分红。"
+      },
+      "checks": [
+        {
+          "field": "current_quote",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-QUOTE-CNOOC；reports/research/2026-10-15_watch_backlog_review.md#报价核验",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41核得10/14收盘35.75元；09:15有效期已过。供应商PE口径不同，未使用其PE混合估值。",
+          "next_action": "重新核公开报价，10/16须按除息口径比较，不能作执行snapshot。"
+        },
+        {
+          "field": "oil_sensitivity_and_valuation",
+          "required": true,
+          "status": "stale",
+          "source_ref": "SRC-CNOOC-H1；SRC-CNOOC-PRESENTATION；SRC-QUOTE-CNOOC；reports/research/2026-10-15_watch_backlog_review.md#中国海油600938",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "valid_until": "2026-10-15T09:15:00+08:00",
+          "reason": "8:41已完成有原件锚点的假设压力测试；组合估值依赖的报价过期，不代表算式失效或实际可买。",
+          "next_action": "刷新报价及除息口径，重核实现售价、成本、产销差/PSC和资本开支，禁止把半年高油价确定外推。"
+        },
+        {
+          "field": "event_risk_review",
+          "required": true,
+          "status": "missing",
+          "source_ref": "SRC-CNOOC-DIVIDEND；reports/research/2026-10-15_watch_backlog_review.md#中国海油600938",
+          "reason": "已核A股每股0.81324元含税、10/15登记/10/16除息派发；10/9-15公司直接经营风险原件未完整核验，分红原件不替代安全审查。",
+          "next_action": "10/16核上市公司直接资产/产量/成本风险公告，不能用集团消息或油价上涨推定特定资产安全。"
+        }
+      ],
+      "events": [
+        {
+          "event_id": "cnooc-a-interim-dividend-20261009",
+          "direction": "neutral",
+          "scope": "direct",
+          "source_ref": "SRC-CNOOC-DIVIDEND；https://static.cninfo.com.cn/finalpage/2026-10-09/1225596993.PDF",
+          "available_at": "2026-10-15T08:41:35+08:00",
+          "summary": "8:41核验旧公告：10/15登记，10/16除息/派发每股人民币0.81324元含税；不是新增盈利催化或无风险收益。"
+        }
+      ]
+    }
+  ]
+}

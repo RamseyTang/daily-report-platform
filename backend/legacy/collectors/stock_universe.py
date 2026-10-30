@@ -26,6 +26,7 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.utils.quote_quality import is_trusted_quote_time_quality
+from legacy.collectors.range_52w import sanitize_52w
 
 _MARKET_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -269,6 +270,10 @@ class StockUniverse:
             return snapshot
         captured = datetime.fromtimestamp(data_ts or time.time())
         default_quality = "legacy_unverified" if source == "snapshot_file_cache" else "upstream"
+        snapshot = {
+            code: sanitize_52w(item) if isinstance(item, dict) else item
+            for code, item in snapshot.items()
+        }
         for item in snapshot.values():
             if not isinstance(item, dict):
                 continue
@@ -303,8 +308,9 @@ class StockUniverse:
             if quote_at is None or not is_trusted_quote_time_quality(quality):
                 rejected += 1
                 continue
-            item["quote_at"] = quote_at.isoformat(timespec="seconds")
-            trusted[str(code)] = item
+            clean = sanitize_52w(item)
+            clean["quote_at"] = quote_at.isoformat(timespec="seconds")
+            trusted[str(code)] = clean
         if rejected:
             logger.warning("  [行情快照] 排除 %s 条缺少可信上游时间的报价", rejected)
         return trusted
@@ -393,31 +399,49 @@ class StockUniverse:
             _INDUSTRY_MEM.update(key=key, data=data)
         return dict(data)
 
-    def _load_stock_basic_metadata(self) -> Dict[str, Dict[str, str]]:
+    def _load_stock_basic_metadata(self, required_codes=None) -> Dict[str, Dict[str, str]]:
         """Share one daily Tushare stock_basic call across industry/listing consumers."""
         key = _today_num()
+        required = {str(code) for code in (required_codes or [])}
+
+        def verified_codes(data):
+            return {
+                code for code, item in data.items()
+                if item.get("list_date") and item.get("listing_source") in {
+                    "tushare_stock_basic", "tushare_new_share",
+                }
+            }
+
+        def cached_result():
+            if _STOCK_BASIC_MEM["key"] != key:
+                return None
+            cached = _STOCK_BASIC_MEM["data"]
+            missing = required - verified_codes(cached)
+            checked = set(_STOCK_BASIC_MEM.get("checked_missing", []))
+            if cached and (not missing or missing <= checked):
+                return dict(cached)
+            attempted = float(_STOCK_BASIC_MEM.get("attempted_at") or 0)
+            delay = float(_STOCK_BASIC_MEM.get("retry_delay") or 75)
+            if attempted and time.time() - attempted < delay:
+                return dict(cached)
+            return None
+
         with _STOCK_BASIC_MEM_LOCK:
-            if _STOCK_BASIC_MEM["key"] == key and _STOCK_BASIC_MEM["data"]:
-                return dict(_STOCK_BASIC_MEM["data"])
-            if (
-                _STOCK_BASIC_MEM["key"] == key
-                and time.time() - float(_STOCK_BASIC_MEM.get("attempted_at") or 0) < 60
-            ):
-                return {}
+            cached = cached_result()
+            if cached is not None and not _STOCK_BASIC_FETCH_LOCK.locked():
+                return cached
         # Only one caller performs the low-frequency request; waiters recheck the cache.
         with _STOCK_BASIC_FETCH_LOCK:
             with _STOCK_BASIC_MEM_LOCK:
-                if _STOCK_BASIC_MEM["key"] == key and _STOCK_BASIC_MEM["data"]:
-                    return dict(_STOCK_BASIC_MEM["data"])
-                if (
-                    _STOCK_BASIC_MEM["key"] == key
-                    and time.time() - float(_STOCK_BASIC_MEM.get("attempted_at") or 0) < 60
-                ):
-                    return {}
-                _STOCK_BASIC_MEM.update(key=key, attempted_at=time.time())
+                cached = cached_result()
+                if cached is not None:
+                    return cached
+                if _STOCK_BASIC_MEM["key"] != key:
+                    _STOCK_BASIC_MEM.update(key=key, data={}, attempted_at=0,
+                                            checked_missing=[], retry_delay=75)
+                data = dict(_STOCK_BASIC_MEM["data"])
             cache_file = os.path.join(DATA_DIR, f"stock_basic_{key}.json")
-            data: Dict[str, Dict[str, str]] = {}
-            if os.path.exists(cache_file):
+            if not data and os.path.exists(cache_file):
                 try:
                     with open(cache_file, encoding="utf-8") as handle:
                         raw = json.load(handle) or {}
@@ -432,7 +456,10 @@ class StockUniverse:
                         data = {}
                 except (OSError, ValueError, TypeError) as exc:
                     logger.debug("  [股票主数据] 缓存读取失败: %s", exc)
-            if not data:
+            missing = required - verified_codes(data)
+            if not data or missing:
+                with _STOCK_BASIC_MEM_LOCK:
+                    _STOCK_BASIC_MEM.update(attempted_at=time.time(), retry_delay=300)
                 try:
                     import config as legacy_config
                     token = str(getattr(legacy_config, "TUSHARE_TOKEN", "") or "").strip()
@@ -447,16 +474,31 @@ class StockUniverse:
                             timeout=20,
                         )
                         if df is not None and not df.empty:
+                            observed_at = datetime.now().astimezone().isoformat()
+                            valid_rows = 0
                             for _, row in df.iterrows():
                                 code = str(row.get("ts_code") or "").split(".")[0].zfill(6)
                                 listing_date = str(row.get("list_date") or "").strip()
+                                try:
+                                    datetime.strptime(listing_date, "%Y%m%d")
+                                except ValueError:
+                                    continue
                                 if code and listing_date and listing_date.lower() != "nan":
                                     data[code] = {
                                         "name": str(row.get("name") or "").strip(),
                                         "industry": str(row.get("industry") or "").strip(),
                                         "list_date": listing_date,
                                         "listing_source": "tushare_stock_basic",
+                                        "observed_at": observed_at,
                                     }
+                                    valid_rows += 1
+                            if valid_rows:
+                                # One successful negative lookup per code/day, not one call per code.
+                                with _STOCK_BASIC_MEM_LOCK:
+                                    checked = set(_STOCK_BASIC_MEM.get("checked_missing", []))
+                                    _STOCK_BASIC_MEM.update(
+                                        checked_missing=sorted(checked | missing), retry_delay=75,
+                                    )
                 except Exception as exc:
                     logger.warning("  [股票主数据] Tushare stock_basic 失败: %s", exc)
             if not data:
@@ -483,6 +525,7 @@ class StockUniverse:
                                         "industry": "",
                                         "list_date": listing_date,
                                         "listing_source": "tushare_new_share",
+                                        "observed_at": datetime.now().astimezone().isoformat(),
                                     }
                 except Exception as exc:
                     logger.warning("  [股票主数据] Tushare new_share 失败: %s", exc)
@@ -505,13 +548,14 @@ class StockUniverse:
             if str(item.get("list_date") or "")
         }
 
-    def get_listing_metadata_map(self) -> Dict[str, Dict[str, str]]:
+    def get_listing_metadata_map(self, required_codes=None) -> Dict[str, Dict[str, str]]:
         return {
             code: {
                 "list_date": str(item.get("list_date") or ""),
-                "source": str(item.get("listing_source") or "tushare_stock_basic"),
+                "source": str(item.get("listing_source") or ""),
+                "observed_at": str(item.get("observed_at") or ""),
             }
-            for code, item in self._load_stock_basic_metadata().items()
+            for code, item in self._load_stock_basic_metadata(required_codes=required_codes).items()
             if str(item.get("list_date") or "")
         }
 
@@ -864,8 +908,8 @@ class StockUniverse:
                             "mkt_cap":    self._f(it.get("mktcap")),
                             "pe":         self._f(it.get("per")),
                             "pb":         self._f(it.get("pb")),
-                            "high_52w":   self._f(it.get("high")),
-                            "low_52w":    self._f(it.get("low")),
+                            "high_52w":   None,
+                            "low_52w":    None,
                         }
                     if len(items) < 100:
                         break
@@ -922,8 +966,8 @@ class StockUniverse:
                         "mkt_cap":    self._f(fields[45]) if len(fields) > 45 else 0.0,
                         "pe":         self._f(fields[39]) if len(fields) > 39 else 0.0,
                         "pb":         self._f(fields[46]) if len(fields) > 46 else 0.0,
-                        "high_52w":   self._f(fields[41]) if len(fields) > 41 else 0.0,
-                        "low_52w":    self._f(fields[42]) if len(fields) > 42 else 0.0,
+                        "high_52w":   None,
+                        "low_52w":    None,
                         "time_quality": "upstream" if quote_at else "unknown",
                     }
                     if quote_at:
@@ -1231,9 +1275,11 @@ class StockUniverse:
                 "mkt_cap":    self._f(row.get("market_cap", row.get("总市值"))),
                 "pe":         self._f(row.get("pe", row.get("市盈率"))),
                 "pb":         self._f(row.get("pb", row.get("市净率"))),
-                "high_52w":   self._f(row.get("high_52w", row.get("52周最高"))),
-                "low_52w":    self._f(row.get("low_52w", row.get("52周最低"))),
+                "range_52w_source": "adata_named_52w_v1",
+                "high_52w":   row.get("high_52w", row.get("52周最高")),
+                "low_52w":    row.get("low_52w", row.get("52周最低")),
             }
+            snapshot[code] = sanitize_52w(snapshot[code])
         return snapshot
 
     # ── 解析东方财富 DataFrame ─────────────────────────────────
@@ -1253,9 +1299,11 @@ class StockUniverse:
                 "mkt_cap":    self._f(row.get("总市值",    row.get("TOTAL_MARKET_CAP"))),
                 "pe":         self._f(row.get("市盈率-动态", row.get("PE_DYNAMIC"))),
                 "pb":         self._f(row.get("市净率",    row.get("PB"))),
-                "high_52w":   self._f(row.get("52周最高",  row.get("HIGH52W"))),
-                "low_52w":    self._f(row.get("52周最低",  row.get("LOW52W"))),
+                "range_52w_source": "eastmoney_named_52w_v1",
+                "high_52w":   row.get("52周最高", row.get("HIGH52W")),
+                "low_52w":    row.get("52周最低", row.get("LOW52W")),
             }
+            snapshot[code] = sanitize_52w(snapshot[code])
         if snapshot:
             logger.info(f"  [快照-{label}] 解析 {len(snapshot)} 只")
         return snapshot

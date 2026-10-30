@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import threading
 from contextlib import contextmanager
@@ -10,9 +9,11 @@ from contextlib import contextmanager
 from sqlalchemy import func, text
 
 from app.models.live_trading import LiveTrade
+from app.utils.file_lock import lock_file, unlock_file
 
 
 _LOCK = threading.RLock()
+_LOCAL = threading.local()
 _LOCK_FILE = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "data", "live_account.lock")
 )
@@ -22,13 +23,22 @@ _LOCK_FILE = os.path.abspath(
 def live_account_write_lock():
     """Serialize account/reset/trigger writes across threads and local workers."""
     with _LOCK:
-        os.makedirs(os.path.dirname(_LOCK_FILE), exist_ok=True)
-        with open(_LOCK_FILE, "a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if getattr(_LOCAL, "depth", 0):
+            _LOCAL.depth += 1
             try:
                 yield
             finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                _LOCAL.depth -= 1
+            return
+        os.makedirs(os.path.dirname(_LOCK_FILE), exist_ok=True)
+        with open(_LOCK_FILE, "a+", encoding="utf-8") as handle:
+            lock_file(handle)
+            _LOCAL.depth = 1
+            try:
+                yield
+            finally:
+                _LOCAL.depth = 0
+                unlock_file(handle)
 
 
 def allocate_live_trade_id(db) -> int:

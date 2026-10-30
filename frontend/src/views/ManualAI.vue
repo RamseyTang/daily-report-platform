@@ -39,10 +39,12 @@
             <el-option v-for="item in taskTypes" :key="item.value" :label="item.label" :value="item.value" />
           </el-select>
         </div>
-        <div v-if="tasks.length === 0" class="empty">暂无任务</div>
+        <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
+        <div v-if="tasks.length === 0 && !listError && !loading" class="empty">暂无任务</div>
         <button
           v-for="task in tasks"
           :key="task.id"
+          :disabled="busy || loadingNotification"
           class="task-row"
           :class="{ active: selected?.id === task.id }"
           @click="selectTask(task.id)"
@@ -59,6 +61,7 @@
       </div>
 
       <div class="stat-card task-detail">
+        <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
         <template v-if="selected">
           <div class="detail-head">
             <div>
@@ -66,7 +69,8 @@
               <p>{{ selected.schema?.description || '按 schema 输出 JSON，系统负责落库和后续业务动作。' }}</p>
             </div>
             <div class="detail-actions">
-              <el-button size="small" :loading="refreshingAudit" @click="refreshAudit">刷新状态审计</el-button>
+              <el-button size="small" @click="refreshSelected">刷新任务状态</el-button>
+              <el-button size="small" :loading="refreshingAudit" :disabled="busy" @click="refreshAudit">刷新状态审计</el-button>
               <el-tag :type="statusType(selected.status)">{{ statusText(selected.status) }}</el-tag>
             </div>
           </div>
@@ -79,6 +83,42 @@
             style="margin-top: 12px"
             :title="selectedWarning"
           />
+
+          <div class="result-status">
+            <div>首次应用通知：{{ notificationText(selected.notification_state) }}</div>
+            <div v-if="researchSync">研究回执：{{ researchSyncText(researchSync) }}</div>
+            <div v-if="['conflict', 'failed'].includes(researchSync?.status) && !Number.isInteger(researchSync?.revision)">缺少可校验的研究版本，请刷新状态；版本确认前不能同步。</div>
+            <div v-if="isProcessing">恢复状态：{{ recoveryText(selected.recovery) }}</div>
+          </div>
+
+          <section v-if="hasNotificationPanel" class="notification-panel">
+            <strong>已保存内容的独立通知</strong>
+            <p>仅使用已保存的{{ selected.task_type === 'phase_c' ? '复盘' : '实盘运营建议' }}，不重跑分析或交易。首次应用通知历史保持不变。</p>
+            <el-alert v-if="notificationError" :title="notificationError" type="warning" :closable="false" />
+            <p v-if="notificationInfo && !notificationInfo.can_prepare">当前不能准备：{{ notificationInfo.blocked_reason || '服务端未允许' }}</p>
+            <el-input v-model="notificationReason" placeholder="填写本次独立通知原因" :disabled="busy" maxlength="500" />
+            <div class="notification-actions">
+              <el-button size="small" :loading="loadingNotification" :disabled="busy" @click="loadNotification">刷新通知回执</el-button>
+              <el-button size="small" :loading="preparingNotification" :disabled="busy || loadingNotification || !!notificationError || !!detailError || !notificationInfo?.can_prepare || !notificationReason.trim()" @click="prepareNotification">准备预览（不发送）</el-button>
+            </div>
+            <template v-if="notificationBatch">
+              <p><strong>{{ notificationBatch.title }}</strong> · {{ notificationBatch.target_count }} 个目标 / {{ notificationBatch.chunk_count }} 个分片 · {{ notificationBatch.state }}</p>
+              <p>内容校验 {{ notificationBatch.content_hash }}</p>
+              <details v-for="chunk in notificationBatch.chunks || []" :key="chunk.index">
+                <summary>分片 {{ chunk.index }} · {{ chunk.title }}</summary>
+                <pre class="notification-content">{{ chunk.content }}</pre>
+              </details>
+              <el-checkbox v-if="needsUnknownConfirmation" v-model="confirmUnknown" :disabled="busy">我已核对先前投递结果；仍需发送，可能重复</el-checkbox>
+              <el-button type="warning" :loading="sendingNotification" :disabled="!canSendNotification" @click="sendNotification">{{ needsUnknownConfirmation ? '显式确认未知投递后重发' : '确认发送已预览内容' }}</el-button>
+            </template>
+            <div v-for="batch in notificationDeliveries" :key="batch.batch_id" class="delivery-receipts">
+              <div>批次 {{ batch.batch_id }} · {{ batch.state }}</div>
+              <div v-for="receipt in batch.receipts || []" :key="`${receipt.target_key}-${receipt.chunk_index}`">
+                目标 {{ receipt.target_key }} / 分片 {{ receipt.chunk_index }}：{{ receiptText(receipt.state) }} · 尝试 {{ receipt.attempts?.length || 0 }} 次 {{ receipt.error_code || '' }}
+                <div v-for="attempt in receipt.attempts || []" :key="attempt.number">第 {{ attempt.number }} 次：{{ receiptText(attempt.state) }} · {{ attempt.completed_at || attempt.created_at }} · {{ attempt.error_code || '' }}</div>
+              </div>
+            </div>
+          </section>
 
           <div v-if="hasScoringThresholds" class="scoring-threshold-panel">
             <div>
@@ -207,10 +247,13 @@
           </el-tabs>
 
           <div class="actions">
+            <el-checkbox v-model="pushDingtalk" :disabled="isActionLocked">应用时发送钉钉通知</el-checkbox>
             <el-button :loading="submitting" :disabled="isActionLocked" @click="submitOutput">提交 JSON</el-button>
             <el-button type="success" :loading="applying" :disabled="!canApply || isActionLocked" @click="applyTask">
               应用入库
             </el-button>
+            <el-button v-if="isProcessing" type="warning" :loading="recovering" :disabled="!canRecover || busy" @click="recoverTask">恢复收尾</el-button>
+            <el-button v-if="canSyncResearch" :loading="syncingResearch" :disabled="busy" @click="syncResearch">单独同步研究回执</el-button>
             <el-button type="danger" plain :disabled="isActionLocked || ['applying', 'finalizing', 'applied'].includes(selected.status)" @click="cancelTask">
               取消任务
             </el-button>
@@ -235,6 +278,11 @@ import {
   getManualAITask,
   getManualAITasks,
   refreshManualAIStateAudit,
+  recoverManualAITask,
+  syncManualAIResearch,
+  getManualAINotification,
+  prepareManualAINotification,
+  sendManualAINotification,
   submitManualAITask,
   updateManualAIModes,
 } from '@/api'
@@ -271,14 +319,38 @@ const selected = ref<any>(null)
 const outputText = ref('')
 const activeTab = ref('input')
 const loading = ref(false)
+const listError = ref('')
+const detailError = ref('')
 const savingModes = ref(false)
 const submitting = ref(false)
 const applying = ref(false)
 const refreshingAudit = ref(false)
+const recovering = ref(false)
+const syncingResearch = ref(false)
+const pushDingtalk = ref(true)
+const notificationInfo = ref<any>(null)
+const notificationBatch = ref<any>(null)
+const notificationError = ref('')
+const notificationReason = ref('')
+const confirmUnknown = ref(false)
+const loadingNotification = ref(false)
+const preparingNotification = ref(false)
+const sendingNotification = ref(false)
 
 const canApply = computed(() => selected.value && ['submitted', 'failed'].includes(selected.value.status))
 const isProcessing = computed(() => ['applying', 'finalizing'].includes(selected.value?.status))
-const isActionLocked = computed(() => isProcessing.value || submitting.value || applying.value)
+const busy = computed(() => submitting.value || applying.value || refreshingAudit.value || recovering.value || syncingResearch.value || preparingNotification.value || sendingNotification.value)
+const isActionLocked = computed(() => isProcessing.value || busy.value || !!detailError.value || selected.value?.status === 'applied')
+const canRecover = computed(() => !detailError.value && isProcessing.value && selected.value?.recovery?.allowed === true)
+const researchSync = computed(() => selected.value?.result_ref?.research_watch_sync)
+const canSyncResearch = computed(() => !detailError.value && selected.value?.status === 'applied' && selected.value?.task_type === 'pipeline_decision' && ['conflict', 'failed'].includes(researchSync.value?.status) && researchSync.value?.reason !== 'reviewed_items_changed_require_new_review' && Number.isInteger(researchSync.value?.revision) && researchSync.value.revision > 0)
+const hasNotificationPanel = computed(() => selected.value?.status === 'applied' && ['live_advice', 'phase_c'].includes(selected.value?.task_type))
+const notificationDeliveries = computed(() => {
+  const batches = notificationInfo.value?.deliveries || []
+  return notificationBatch.value ? [notificationBatch.value, ...batches.filter((batch: any) => batch.batch_id !== notificationBatch.value.batch_id)] : batches
+})
+const needsUnknownConfirmation = computed(() => notificationBatch.value?.requires_unknown_confirmation === true || notificationBatch.value?.state === 'unknown' || notificationBatch.value?.original_state === 'unknown')
+const canSendNotification = computed(() => !detailError.value && !busy.value && !loadingNotification.value && !notificationError.value && Boolean(notificationBatch.value?.batch_id) && ['prepared', 'failed', 'partial_failed', 'unknown'].includes(notificationBatch.value?.state) && notificationReason.value.trim().length > 0 && (!needsUnknownConfirmation.value || confirmUnknown.value))
 const selectedWarning = computed(() => selected.value ? taskWarning(selected.value) : '')
 const inputPayload = computed(() => selected.value?.input_json || {})
 const scoringConfig = computed(() => inputPayload.value?.scoring_config || {})
@@ -343,9 +415,42 @@ function statusType(status: string) {
 }
 
 function taskWarning(task: any) {
-  if (task?.error_msg) return '系统处理出现异常，请刷新确认状态；若持续存在，请查看系统诊断。'
-  if (task?.notification_state === 'unknown') return '通知结果未确认，请勿重复应用；可刷新后再确认。'
-  return ''
+  const warnings = []
+  if (task?.error_msg) warnings.push(`系统处理异常：${task.error_msg}`)
+  if (task?.notification_state === 'unknown') warnings.push('通知结果未确认，请勿重复应用；请核对投递回执。')
+  const sync = task?.result_ref?.research_watch_sync
+  if (['conflict', 'failed'].includes(sync?.status)) warnings.push(researchSyncText(sync))
+  return warnings.join('；')
+}
+
+function notificationText(state: string) {
+  return ({ sent: '已发送', skipped: '已跳过（未发送）', failed: '发送失败', unknown: '投递结果未知，需人工核对', pending: '尚未尝试发送' } as any)[state] || '状态未知'
+}
+
+function receiptText(state: string) {
+  return ({ sent: '已确认发送', failed: '失败，可查看原因后准备重试', blocked: '目标不可用，已阻止发送', unknown: '投递结果未知，需核对后显式确认', pending: '未发送', prepared: '已准备', sending: '发送中' } as any)[state] || state || '未知'
+}
+
+function researchSyncText(sync: any) {
+  const label = ({ synced: '已同步', skipped: '已跳过', conflict: '同步冲突，业务已入库但研究回执未同步', failed: '同步失败，业务已入库但研究回执未同步' } as any)[sync?.status] || '状态未知'
+  const changed = sync?.changed_ids?.length ? `；变更项：${sync.changed_ids.join('、')}` : ''
+  const review = sync?.reason === 'reviewed_items_changed_require_new_review' ? '；研究项已变化，请重新评审，不能重放旧回执' : ''
+  return `${label}${sync?.reason ? `（${sync.reason}）` : ''}${changed}${review}`
+}
+
+function recoveryText(recovery: any) {
+  return ({ active_lease: '现有任务租约有效，请等待后刷新', finalization_failed: '收尾失败，可申请恢复', lease_expired: '租约已过期，可申请恢复', business_result_present_requires_operator_review: '已有业务结果，需人工检查' } as any)[recovery?.reason] || '服务端未允许恢复'
+}
+
+function showApplyResult(result: any, label = '已应用入库') {
+  const sync = result?.research_watch_sync
+  if (['conflict', 'failed'].includes(sync?.status)) {
+    ElMessage.warning(researchSyncText(sync))
+  } else if (result?.consistency_warnings?.length) {
+    ElMessage.warning(`${label}，但有 ${result.consistency_warnings.length} 条一致性提醒`)
+  } else {
+    ElMessage.success(label)
+  }
 }
 
 async function loadModes() {
@@ -375,22 +480,111 @@ async function loadTasks() {
       limit: 80,
     })
     tasks.value = res.data || []
+    listError.value = ''
+  } catch {
+    listError.value = '任务队列读取失败；保留上次结果，当前列表可能已过期。'
   } finally {
     loading.value = false
   }
 }
 
 async function selectTask(id: number) {
-  const res: any = await getManualAITask(id)
+  if (busy.value || loadingNotification.value) return
+  let res: any
+  try {
+    res = await getManualAITask(id)
+    detailError.value = ''
+  } catch {
+    detailError.value = '任务详情读取失败；保留上次所选任务，请核对编号后刷新。'
+    return
+  }
   selected.value = res.data
   outputText.value = selected.value.output_json
     ? pretty(selected.value.output_json)
     : pretty(selected.value.schema?.example || {})
   activeTab.value = 'input'
+  notificationInfo.value = null
+  notificationBatch.value = null
+  notificationReason.value = ''
+  notificationError.value = ''
+  confirmUnknown.value = false
+  await loadNotification()
+}
+
+async function refreshSelected() {
+  if (!selected.value) return
+  const id = selected.value.id
+  try {
+    const res: any = await getManualAITask(id)
+    if (selected.value?.id === id) selected.value = res.data
+    detailError.value = ''
+    await loadTasks()
+    await loadNotification()
+  } catch (e: any) {
+    detailError.value = '任务状态读取失败，当前显示可能已过期；请刷新后再操作。'
+    ElMessage.error(e.response?.data?.detail || detailError.value)
+  }
+}
+
+async function loadNotification() {
+  if (!hasNotificationPanel.value || loadingNotification.value) return
+  const id = selected.value.id
+  loadingNotification.value = true
+  try {
+    const res: any = await getManualAINotification(id)
+    if (!res.data || typeof res.data.can_prepare !== 'boolean' || !Array.isArray(res.data.deliveries)) throw new Error('通知状态响应不完整')
+    if (selected.value?.id !== id) return
+    notificationInfo.value = res.data
+    notificationError.value = ''
+  } catch {
+    if (selected.value?.id === id) notificationError.value = '通知回执读取失败，请刷新后再操作。'
+  } finally { loadingNotification.value = false }
+}
+
+async function prepareNotification() {
+  if (detailError.value || notificationError.value || busy.value || loadingNotification.value || !notificationInfo.value?.can_prepare || !notificationReason.value.trim()) return
+  preparingNotification.value = true
+  notificationBatch.value = null
+  confirmUnknown.value = false
+  try {
+    const res: any = await prepareManualAINotification(selected.value.id, { request_id: crypto.randomUUID(), reason: notificationReason.value.trim() })
+    if (!res.data?.batch_id || !Array.isArray(res.data.chunks) || !Array.isArray(res.data.receipts)) throw new Error('预览响应不完整')
+    notificationBatch.value = res.data
+    notificationError.value = ''
+  } catch (e: any) {
+    const message = e.response?.data?.detail || '准备预览失败；未发出发送请求。'
+    await loadNotification()
+    notificationError.value = message
+  } finally { preparingNotification.value = false }
+}
+
+async function sendNotification() {
+  if (!canSendNotification.value) return
+  const id = selected.value.id
+  const batch = notificationBatch.value
+  let sendError = ''
+  sendingNotification.value = true
+  try {
+    await ElMessageBox.confirm(`${needsUnknownConfirmation.value ? '此前投递可能已送达，本次操作可能重复通知。' : ''}将发送「${batch.title}」到 ${batch.target_count} 个目标（${batch.chunk_count} 个分片），已确认发送的分片会由服务端跳过。`, '确认发送已保存内容', { type: 'warning', confirmButtonText: '发送' })
+    const res: any = await sendManualAINotification(id, { batch_id: batch.batch_id, request_id: crypto.randomUUID(), confirm_unknown: confirmUnknown.value, reason: notificationReason.value.trim() })
+    notificationBatch.value = res.data
+    confirmUnknown.value = false
+    if (res.data?.state === 'sent') ElMessage.success('独立通知已确认发送')
+    else ElMessage.warning('独立通知尚未全部确认，请核对逐目标分片回执。')
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') {
+      notificationBatch.value = null
+      sendError = e.response?.data?.detail || '发送结果未确认，请先刷新回执，勿直接重复发送。'
+    }
+  } finally {
+    await loadNotification()
+    if (sendError) notificationError.value = sendError
+    sendingNotification.value = false
+  }
 }
 
 async function refreshAudit() {
-  if (!selected.value) return
+  if (!selected.value || busy.value) return
   refreshingAudit.value = true
   try {
     const res: any = await refreshManualAIStateAudit(selected.value.id)
@@ -404,7 +598,7 @@ async function refreshAudit() {
 }
 
 async function submitOutput() {
-  if (!selected.value) return
+  if (!selected.value || isActionLocked.value) return
   submitting.value = true
   try {
     const parsed = JSON.parse(outputText.value)
@@ -420,25 +614,51 @@ async function submitOutput() {
 }
 
 async function applyTask() {
-  if (!selected.value) return
+  if (!canApply.value || isActionLocked.value) return
   applying.value = true
   try {
-    const res: any = await applyManualAITask(selected.value.id, true)
-    const warningCount = res.data?.consistency_warnings?.length || 0
-    if (warningCount) {
-      ElMessage.warning(`已应用入库，但有 ${warningCount} 条一致性提醒`)
-    } else {
-      ElMessage.success('已应用入库')
-    }
-    await selectTask(selected.value.id)
-    await loadTasks()
-    console.log('manual ai applied', res.data)
+    const res: any = await applyManualAITask(selected.value.id, pushDingtalk.value)
+    showApplyResult(res.data)
+    await refreshSelected()
   } catch (e: any) {
     ElMessage.error(e.response?.data?.detail || '应用失败')
-    await selectTask(selected.value.id)
-    await loadTasks()
+    await refreshSelected()
   } finally {
     applying.value = false
+  }
+}
+
+async function recoverTask() {
+  if (!canRecover.value || busy.value) return
+  recovering.value = true
+  try {
+    await ElMessageBox.confirm('仅恢复服务端允许的任务收尾；不会重发通知，恢复资格会由服务端重新核对。', '恢复收尾', { type: 'warning' })
+    const res: any = await recoverManualAITask(selected.value.id)
+    showApplyResult(res.data, '恢复收尾完成')
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.response?.data?.detail || '恢复失败，请刷新状态后核对')
+  } finally {
+    await refreshSelected()
+    recovering.value = false
+  }
+}
+
+async function syncResearch() {
+  if (!canSyncResearch.value || busy.value) return
+  const id = selected.value.id
+  const revision = researchSync.value.revision
+  syncingResearch.value = true
+  try {
+    const answer = await ElMessageBox.prompt('仅同步已入库决策的研究回执，不重放业务、不覆盖新证据。若研究项已变更，必须重新评审。请填写同步原因。', '单独同步研究回执', {
+      inputValidator: (value: string) => Boolean(value?.trim()) && value.trim().length <= 500 || '请填写 1–500 字的原因', type: 'warning',
+    })
+    const res: any = await syncManualAIResearch(id, { expected_revision: revision, reason: answer.value.trim() })
+    showApplyResult(res.data, '研究回执同步完成')
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e.response?.data?.detail || '研究回执同步未完成，请刷新核对')
+  } finally {
+    await refreshSelected()
+    syncingResearch.value = false
   }
 }
 
@@ -470,6 +690,11 @@ onMounted(async () => {
   gap: 16px;
 }
 .detail-actions { display: flex; align-items: center; gap: 10px; }
+.result-status { margin-top:12px;font-size:13px;color:#606266;line-height:1.8;overflow-wrap:anywhere; }
+.notification-panel { margin-top:12px;padding:12px;border:1px solid #dcdfe6;border-radius:6px;font-size:13px; }
+.notification-panel p, .delivery-receipts { overflow-wrap:anywhere;line-height:1.7; }
+.notification-actions { display:flex;gap:8px;flex-wrap:wrap;margin:10px 0; }
+.notification-content { white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto; }
 .mode-head p, .detail-head p {
   margin: 6px 0 0;
   color: #6b7280;

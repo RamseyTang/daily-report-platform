@@ -17,6 +17,7 @@ import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from legacy.collectors.range_52w import sanitize_52w
 
 logger = logging.getLogger(__name__)
 
@@ -715,7 +716,9 @@ class StockRecommender:
 
     def _build_news_summary(self, analyzed_news: List[Dict], n: int = None) -> str:
         n = n or self.MAX_NEWS_IN_PROMPT
-        top = sorted(analyzed_news, key=lambda x: x.get("score", 0), reverse=True)[:n]
+        from app.services.scoring_terminal import numeric_score, unknown_news
+        top = sorted((row for row in analyzed_news if numeric_score(row) is not None),
+                     key=numeric_score, reverse=True)[:n]
         lines = []
         for i, news in enumerate(top, 1):
             score  = news.get("score", 0)
@@ -724,6 +727,8 @@ class StockRecommender:
             sent   = news.get("sentiment", "")
             ptime  = news.get("pub_time", "")[:16]
             lines.append(f"{i}. [{sector}|{sent}|{score:.1f}分|{ptime}] {brief}")
+        for row in unknown_news(analyzed_news):
+            lines.append(f"[UNKNOWN index={row.get('index')}] {row.get('title', '')} | {row.get('decision_block', 'Unresolved evidence')}")
         return "\n".join(lines) if lines else "暂无资讯"
 
     def _build_market_overview(self, market_data: Dict, snapshot: Dict) -> str:
@@ -779,8 +784,9 @@ class StockRecommender:
 
         factor_map = factor_map or {}
         forced = {str(code or "").strip() for code in (forced_codes or []) if str(code or "").strip()}
+        from app.services.scoring_terminal import numeric_score
         news_rows = sorted(
-            (n for n in (analyzed_news or []) if isinstance(n, dict)),
+            (n for n in (analyzed_news or []) if isinstance(n, dict) and numeric_score(n) is not None),
             key=lambda n: _safe_num(n.get("score")),
             reverse=True,
         )[:50]
@@ -1038,14 +1044,17 @@ class StockRecommender:
             pb_num   = _safe_num(pb)
             pe_str   = "PE缺" if pe in (None, "", "--", "-") or pe_num == 0 else f"PE{pe_num:.0f}"
             pb_str   = "PB缺" if pb in (None, "", "--", "-") or pb_num == 0 else f"PB{pb_num:.1f}"
-            low_52w  = info.get("low_52w", 0) or 0
-            high_52w = info.get("high_52w", 0) or 0
+            range_info = sanitize_52w(info)
+            low_52w = range_info["low_52w"]
+            high_52w = range_info["high_52w"]
             # 相对位置：0% = 在52周低，100% = 在52周高；价格未知时回落到原始数值
-            if price > 0 and high_52w > low_52w > 0:
+            if price > 0 and high_52w is not None and low_52w is not None and high_52w > low_52w:
                 pos_pct = (price - low_52w) / (high_52w - low_52w) * 100
                 pos_str = f"位{pos_pct:.0f}%"
             else:
-                pos_str = f"低{low_52w:.1f}/高{high_52w:.1f}"
+                low_str = f"{low_52w:.1f}" if low_52w is not None else "未知"
+                high_str = f"{high_52w:.1f}" if high_52w is not None else "未知"
+                pos_str = f"低{low_str}/高{high_str}"
             lines.append(
                 f"{code}|{name}|{price:.2f}|{chg:+.1f}%|{turnover:.1f}%"
                 f"|{mkt_cap_yi:.0f}亿|{pe_str}|{pb_str}|{pos_str}"

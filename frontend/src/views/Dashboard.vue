@@ -1,7 +1,11 @@
 <template>
   <div>
+    <div class="brief-actions" style="margin-bottom:12px">
+      <el-tooltip content="刷新看板"><el-button :icon="Refresh" circle aria-label="刷新看板" :loading="refreshing" @click="refreshAll" /></el-tooltip>
+    </div>
+    <el-alert v-for="notice in loadNotices" :key="notice.key" :type="notice.error ? 'error' : 'info'" :title="notice.text" :closable="false" show-icon style="margin-bottom:12px" />
     <!-- 市场指数 -->
-    <el-row :gutter="16" style="margin-bottom:20px">
+    <el-row v-if="requestStates.dashboard?.loadedAt" :gutter="16" style="margin-bottom:20px">
       <el-col :span="8" v-for="idx in dashboard.indices" :key="idx.name">
         <div class="stat-card">
           <div style="font-size:13px;color:#909399;margin-bottom:8px">{{ idx.name }}</div>
@@ -20,20 +24,22 @@
       <div class="brief-header">
         <div>
           <div class="eyebrow">复盘速览</div>
-          <h3>今天最该记住什么</h3>
+          <h3>最近一次复盘</h3>
         </div>
         <div class="brief-actions">
           <el-tag v-if="latestRetrospect?.date" size="small" type="info">{{ latestRetrospect.date }}</el-tag>
           <el-tag v-if="retrospectQuality?.valid === false" size="small" type="warning">数据需复核</el-tag>
-          <el-tag v-else-if="latestRetrospect" size="small" type="success">数据完整</el-tag>
+          <el-tag v-else-if="reviewQuality === 'verified'" size="small" type="success">数据校验通过</el-tag>
+          <el-tag v-else-if="latestRetrospect" size="small" type="info">质量未验证</el-tag>
         </div>
       </div>
 
-      <div v-if="!latestRetrospect">
+      <div v-if="!latestRetrospect && requestStates.retrospect?.loadedAt">
         <el-empty description="暂无收盘复盘，生成复盘后这里会自动显示简明看板" :image-size="52" />
       </div>
 
-      <div v-else>
+      <div v-else-if="latestRetrospect">
+        <el-alert v-if="reviewQuality === 'unknown'" title="这份复盘没有明确的数据校验结果，结论仅供参考" type="info" :closable="false" show-icon style="margin-bottom:12px" />
         <el-alert
           v-if="retrospectQuality?.valid === false"
           type="warning"
@@ -120,7 +126,7 @@
       </div>
     </div>
 
-    <el-row :gutter="16">
+    <el-row v-if="requestStates.dashboard?.loadedAt" :gutter="16">
       <!-- 综合建议 -->
       <el-col :span="16">
         <div class="stat-card" style="margin-bottom:16px">
@@ -229,6 +235,17 @@
 <script setup lang="ts">
 import { computed, ref, onMounted } from 'vue'
 import { getDashboard, getLatestRetrospect } from '@/api'
+import { Refresh } from '@element-plus/icons-vue'
+import { useRequestState, qualityState } from '@/composables/useRequestState.js'
+
+const { states: requestStates, run: request } = useRequestState()
+const refreshing = computed(() => Object.values(requestStates).some((state: any) => state.loading))
+const loadNotices = computed(() => ['dashboard', 'retrospect'].flatMap(key => {
+  const state = requestStates[key]
+  if (!state?.loading && !state?.error) return []
+  const label = key === 'dashboard' ? '市场看板' : '复盘'
+  return [{ key, error: state.error, text: `${label}：${state.error || '加载中'}${state.loadedAt ? '；下方保留上次成功读取的结果，尚未更新' : '；数据尚不可用，不代表没有记录'}` }]
+}))
 
 const dashboard = ref<any>({
   indices: [],
@@ -242,22 +259,17 @@ const dashboard = ref<any>({
 const latestRetrospect = ref<any>(null)
 const scoringThresholds = computed(() => dashboard.value.scoring_thresholds || {})
 
-onMounted(async () => {
-  try {
-    const res: any = await getDashboard()
-    dashboard.value = res.data || {}
-  } catch (e) {
-    console.error('Failed to load dashboard:', e)
-  }
-
-  try {
-    const retrospectRes: any = await getLatestRetrospect()
-    latestRetrospect.value = retrospectRes?.data || null
-  } catch (e) {
-    console.error('Failed to load latest retrospect:', e)
-    latestRetrospect.value = null
-  }
-})
+function refreshAll() {
+  request('dashboard', getDashboard, (res: any) => {
+    if (!res.data || !Array.isArray(res.data.indices)) throw new Error('Invalid dashboard')
+    dashboard.value = res.data
+  })
+  request('retrospect', getLatestRetrospect, (res: any) => {
+    if (res.data !== null && (typeof res.data !== 'object' || Array.isArray(res.data))) throw new Error('Invalid retrospect')
+    latestRetrospect.value = res.data
+  })
+}
+onMounted(refreshAll)
 
 const retrospectSections = computed(() => {
   const r = latestRetrospect.value || {}
@@ -268,6 +280,7 @@ const retrospectQuality = computed(() => {
   const r = latestRetrospect.value || {}
   return r.data_quality || r.metrics?.data_quality || null
 })
+const reviewQuality = computed(() => qualityState(retrospectQuality.value))
 
 function normalizeSection(section: any) {
   return {

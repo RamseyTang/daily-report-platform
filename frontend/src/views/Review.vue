@@ -1,5 +1,10 @@
 <template>
   <div>
+    <el-alert v-if="Object.keys(readErrors).length" type="error" :closable="false" show-icon style="margin-bottom:16px">
+      <template #title>部分复盘数据读取失败，相关空白不代表没有记录</template>
+      <div v-for="(message, section) in readErrors" :key="section">{{ section }}：{{ message }}</div>
+      <el-button size="small" @click="loadAll" :loading="loading">重新读取</el-button>
+    </el-alert>
     <!-- ── Phase C：收盘复盘 ── -->
     <div class="stat-card" style="margin-bottom:16px">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">
@@ -812,6 +817,11 @@ const router = useRouter()
 
 const days = ref(30)
 const loading = ref(false)
+const readErrors = ref<Record<string, string>>({})
+function recordReadError(section: string, error: any) {
+  const status = error?.response?.status
+  readErrors.value[section] = status ? `读取失败（HTTP ${status}）` : '读取失败，请检查服务或网络'
+}
 const summary = ref<any>(null)
 const confidence = ref<any>({ cohorts: [], versions: [] })
 const confidenceVersion = ref('all')
@@ -1080,14 +1090,17 @@ function evidenceLevelTag(level: string): any {
 }
 
 async function loadSummary() {
+  delete readErrors.value['总体指标']
   try {
     const r: any = await getOutcomeSummary(days.value)
     summary.value = r.data
   } catch (e: any) {
+    recordReadError('总体指标', e)
     ElMessage.error(e?.response?.data?.detail || '加载总体指标失败')
   }
 }
 async function loadConfidence() {
+  delete readErrors.value['置信度']
   try {
     const r: any = await getOutcomeConfidence({
       days: Math.max(days.value, 90),
@@ -1095,43 +1108,53 @@ async function loadConfidence() {
     })
     confidence.value = r.data || { cohorts: [], versions: [] }
     confidenceVersionOptions.value = confidence.value.versions || []
-  } catch {
+  } catch (e: any) {
+    recordReadError('置信度', e)
     confidence.value = { cohorts: [], versions: [] }
   }
 }
 async function loadSector() {
+  delete readErrors.value['行业统计']
   try {
     const r: any = await getOutcomeBySector({ days: days.value, rec_type: sectorRecType.value })
     sectorRows.value = r.data?.items || []
   } catch (e: any) {
+    recordReadError('行业统计', e)
     sectorRows.value = []
   }
 }
 async function loadModel() {
+  delete readErrors.value['模型统计']
   try {
     const r: any = await getOutcomeByModel(days.value)
     modelRows.value = r.data?.items || []
   } catch (e: any) {
+    recordReadError('模型统计', e)
     modelRows.value = []
   }
 }
 async function loadRecent() {
+  delete readErrors.value['推荐明细']
   try {
     const r: any = await getOutcomeRecent({ days: days.value, rec_type: recentRecType.value, limit: 100 })
     recentRows.value = r.data || []
   } catch (e: any) {
+    recordReadError('推荐明细', e)
     recentRows.value = []
   }
 }
 async function loadTheses() {
+  delete readErrors.value['投资论点']
   try {
     const r: any = await getOutcomeTheses({ days: days.value, limit: 120 })
     thesisRows.value = r.data?.items || []
-  } catch {
+  } catch (e: any) {
+    recordReadError('投资论点', e)
     thesisRows.value = []
   }
 }
 async function loadReviewHistory() {
+  delete readErrors.value['复盘历史']
   try {
     const r: any = await getReviewHistory({
       days: days.value,
@@ -1145,10 +1168,12 @@ async function loadReviewHistory() {
       reviewHistTypeSummary.value = data.type_summary
     }
   } catch (e: any) {
+    recordReadError('复盘历史', e)
     reviewHistRows.value = []
   }
 }
 async function loadPostExit() {
+  delete readErrors.value['退出后跟踪']
   try {
     const [summaryRes, recentRes]: any[] = await Promise.all([
       getPostExitSummary({ days: days.value, source: postExitSource.value }),
@@ -1161,7 +1186,8 @@ async function loadPostExit() {
     ])
     postExitSummary.value = summaryRes.data || {}
     postExitRows.value = recentRes.data || []
-  } catch {
+  } catch (e: any) {
+    recordReadError('退出后跟踪', e)
     postExitRows.value = []
   }
 }
@@ -1219,6 +1245,7 @@ const retrospectIntegrationThoughts = computed(() => {
 })
 
 async function loadRetrospect(date?: string) {
+  delete readErrors.value['收盘复盘']
   try {
     if (date) {
       const found = retrospectList.value.find(r => r.date === date)
@@ -1230,16 +1257,19 @@ async function loadRetrospect(date?: string) {
     const r: any = await getLatestRetrospect()
     retrospect.value = r.data || null
     if (retrospect.value?.date) phaseCDate.value = retrospect.value.date
-  } catch {
+  } catch (e: any) {
+    recordReadError('收盘复盘', e)
     retrospect.value = null
   }
 }
 
 async function loadRetrospectList() {
+  delete readErrors.value['复盘日期列表']
   try {
     const r: any = await listRetrospects(60)
     retrospectList.value = r.data || []
-  } catch {
+  } catch (e: any) {
+    recordReadError('复盘日期列表', e)
     retrospectList.value = []
   }
 }

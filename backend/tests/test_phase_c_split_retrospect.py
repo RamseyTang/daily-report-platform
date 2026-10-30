@@ -58,6 +58,7 @@ def test_phase_c_quality_blocks_missing_run_and_snapshot(app_module, db):
 
 def test_phase_c_quality_accepts_completed_run_with_snapshot(app_module, db):
     from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
     from app.models.snapshot import StockSnapshot
     from app.services.phase_c_service import _assert_review_data_ready
 
@@ -71,6 +72,13 @@ def test_phase_c_quality_accepts_completed_run_with_snapshot(app_module, db):
         name="测试股",
         price=10.0,
         change_pct=1.23,
+        volume=100,
+        is_final=True,
+    ))
+    db.add(StockKline(
+        code="600000", name="测试股", date=review_date, year=review_date.year,
+        close=10.0, adjustment_basis="unadjusted",
+        source_dataset_version="test", is_active=True,
     ))
     db.commit()
 
@@ -421,7 +429,8 @@ def test_phase_c_source_health_fails_closed_for_invalid_records_and_kline(
     quality = phase_c_service.check_review_data_quality(db, review_date, run.id)
 
     health = quality["source_health"]
-    assert quality["valid"] is True
+    assert quality["valid"] is False
+    assert any("日K同步或收盘因子预热" in issue for issue in quality["issues"])
     assert health["status"] == "warning"
     assert health["stale_sections"] == [
         "news_sources", "market_data", "candidate_factors",

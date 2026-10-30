@@ -1,0 +1,5 @@
+Source platform: macOS
+Source Python: Python 3.14.3
+Source Node: v22.22.0
+Source npm: 11.11.0
+Created at: 2026-08-31 17:07:06 CST

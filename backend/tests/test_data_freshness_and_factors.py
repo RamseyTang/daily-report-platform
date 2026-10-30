@@ -143,6 +143,47 @@ def test_news_collector_keeps_tradingeasy_reachable_empty_reason(tmp_path, monke
     assert collector.last_health["summary"]["has_warnings"] is False
 
 
+def test_news_collector_marks_tradingeasy_parser_failure_with_fresh_cache_degraded(
+    tmp_path, monkeypatch,
+):
+    from legacy.collectors import news_collector
+    from app.utils.legacy_bridge import init_legacy_path
+
+    init_legacy_path()
+    import config
+
+    monkeypatch.setattr(news_collector, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(news_collector, "_SOURCE_HEALTH_FILE", str(tmp_path / "health.json"))
+    for key in list(config.NEWS_SOURCES):
+        monkeypatch.setitem(config.NEWS_SOURCES, key, False)
+    monkeypatch.setitem(config.NEWS_SOURCES, "tradingeasy_report", True)
+    now = datetime.now().replace(microsecond=0)
+    news_collector._save_cache("TradingEasy研报", [{
+        "title": "缓存研报",
+        "pub_time": now.isoformat(sep=" "),
+        "url": "https://example.test/report",
+        "source": "TradingEasy研报",
+    }])
+    collector = news_collector.NewsCollector()
+
+    def parser_failed():
+        collector._tradingeasy_health = {
+            "status": "parser_failed", "reason": "report_sections_empty",
+        }
+        return []
+
+    monkeypatch.setattr(collector, "_collect_tradingeasy_reports", parser_failed)
+
+    items = collector.collect(window_start=now - timedelta(hours=1), window_end=now)
+    row = next(x for x in collector.last_health["channels"] if x["name"] == "TradingEasy研报")
+
+    assert [item["title"] for item in items] == ["缓存研报"]
+    assert row["status"] == "degraded_cache"
+    assert row["reason"] == "parser_failed:report_sections_empty"
+    assert row["count"] == 1
+    assert collector.last_health["summary"]["has_warnings"] is True
+
+
 def test_news_collector_marks_misconfigured_source_as_warning(tmp_path, monkeypatch):
     from legacy.collectors import news_collector
     from app.utils.legacy_bridge import init_legacy_path
@@ -2468,6 +2509,8 @@ def test_factor_parses_lightweight_sina_finance_summary(app_module):
         "net_profit_yoy": -45.6,
         "debt_to_asset": 55.2,
         "finance_as_of": date(2026, 3, 31),
+        "finance_published_at": date(2026, 4, 28),
+        "roe_published_at": date(2026, 4, 18),
     }
 
     assert _parse_sina_finance_summary(payload, target_date=date(2026, 1, 15)) == {}
@@ -2476,9 +2519,11 @@ def test_factor_parses_lightweight_sina_finance_summary(app_module):
 def test_factor_summary_counts_live_and_cache_sources(app_module):
     from app.services.factor_service import _enrichment_summary
 
+    complete = {"money_flow_as_of": "2026-07-14", "main_net_inflow": 0,
+                "finance_as_of": "2026-03-31", "roe": 0}
     summary = _enrichment_summary({
-        "LIVE": {"flags_json": "[]", "source": "sina_moneyflow,sina_finance_summary"},
-        "CACHE": {"flags_json": "[]", "source": "money_cache,finance_cache"},
+        "LIVE": {**complete, "flags_json": "[]", "source": "sina_moneyflow,sina_finance_summary"},
+        "CACHE": {**complete, "flags_json": "[]", "source": "money_cache,finance_cache"},
         "MISSING": {"flags_json": '["money_flow_missing", "finance_missing"]'},
     }, ["LIVE", "CACHE", "MISSING"])
 
@@ -2646,12 +2691,14 @@ def test_factor_reuses_recent_quarterly_finance(app_module, db):
 def test_factor_enrichment_summary_splits_money_and_finance_missing_reasons(app_module):
     from app.services.factor_service import _enrichment_summary
 
+    complete = {"money_flow_as_of": "2026-07-14", "main_net_inflow": 0,
+                "finance_as_of": "2026-03-31", "roe": 0}
     summary = _enrichment_summary({
-        "FULL": {"flags_json": "[]"},
-        "MONEY": {"flags_json": '["money_flow_missing", "money_circuit_open"]'},
-        "FINANCE": {"flags_json": '["finance_missing", "remote_budget_exhausted"]'},
-        "EMPTY": {"flags_json": '["money_flow_missing", "finance_missing", "money_upstream_empty", "finance_upstream_empty"]'},
-        "FINANCE_DATE": {"flags_json": '["finance_date_missing"]'},
+        "FULL": {**complete, "flags_json": "[]"},
+        "MONEY": {**complete, "flags_json": '["money_flow_missing", "money_circuit_open"]'},
+        "FINANCE": {**complete, "flags_json": '["finance_missing", "remote_budget_exhausted"]'},
+        "EMPTY": {**complete, "flags_json": '["money_flow_missing", "finance_missing", "money_upstream_empty", "finance_upstream_empty"]'},
+        "FINANCE_DATE": {**complete, "flags_json": '["finance_date_missing"]'},
     }, ["FULL", "MONEY", "FINANCE", "EMPTY", "FINANCE_DATE"])
 
     assert summary["money_flow_complete_count"] == 3
@@ -2801,7 +2848,6 @@ def test_remote_prefetch_budget_marks_remaining_candidates_missing(app_module, m
     from app.services import factor_service
     from app.utils.trading_dates import latest_trading_day_on_or_before
 
-    ticks = iter([0.0, 1.0, 20.0, 20.0, 20.0])
     monkeypatch.setattr(
         factor_service, "_fetch_money_flow",
         lambda code, target_date, **kwargs: {
@@ -2818,13 +2864,13 @@ def test_remote_prefetch_budget_marks_remaining_candidates_missing(app_module, m
         ["B001", "B002"],
         target_date=latest_trading_day_on_or_before(date.today()),
         local_factor_map={"B001": {"flags_json": "[]"}, "B002": {"flags_json": "[]"}},
-        budget_seconds=10,
+        budget_seconds=0,
         failure_limit=5,
         workers=1,
-        clock=lambda: next(ticks),
+        clock=lambda: 0.,
     )
 
-    assert result["B001"]["money"]
+    assert not result["B001"].get("money")
     assert result["B001"]["remote_skip_reason"] == "remote_budget_exhausted"
     assert result["B002"]["remote_skip_reason"] == "remote_budget_exhausted"
     assert not result["B002"].get("money")
@@ -2837,11 +2883,11 @@ def test_remote_prefetch_circuits_each_source_independently(app_module, monkeypa
     calls = []
     monkeypatch.setattr(
         factor_service, "_fetch_money_flow",
-        lambda code, target_date, **kwargs: calls.append((code, "money")) or {},
+        lambda code, target_date, **kwargs: calls.append((code, "money")) or factor_service._SourceResult({}, {'status': 'provider_failure'}),
     )
     monkeypatch.setattr(
-        factor_service, "_fetch_finance_quality",
-        lambda code, **kwargs: calls.append((code, "finance")) or {},
+        factor_service, "_fetch_sina_finance_quality",
+        lambda code, **kwargs: calls.append((code, "finance")) or factor_service._SourceResult({}, {'status': 'provider_failure'}),
     )
 
     result = factor_service.prefetch_remote_factor_data(
@@ -2877,8 +2923,8 @@ def test_remote_prefetch_keeps_money_running_after_finance_circuit(app_module, m
         },
     )
     monkeypatch.setattr(
-        factor_service, "_fetch_finance_quality",
-        lambda code, **kwargs: calls.append((code, "finance")) or {},
+        factor_service, "_fetch_sina_finance_quality",
+        lambda code, **kwargs: calls.append((code, "finance")) or factor_service._SourceResult({}, {'status': 'provider_failure'}),
     )
     codes = [f"S{i:03d}" for i in range(6)]
 

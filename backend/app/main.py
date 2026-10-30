@@ -83,6 +83,9 @@ async def lifespan(app: FastAPI):
                 r.completed_at = r.completed_at or datetime.now()
             db.commit()
         start_trigger_execution_audit_reconciliation()
+        if settings.RESEARCH_OBSERVER_ENABLED:
+            from app.services.research_observer import start_research_observer
+            start_research_observer(settings.RESEARCH_OBSERVER_INTERVAL_SEC)
         if settings.TRIGGER_MONITOR_ENABLED:
             from app.services.trigger_monitor import start_trigger_monitor
             start_trigger_monitor(settings.TRIGGER_MONITOR_INTERVAL_SEC)
@@ -99,6 +102,9 @@ async def lifespan(app: FastAPI):
 
     yield
     # 关闭
+    if settings.RESEARCH_OBSERVER_ENABLED:
+        from app.services.research_observer import stop_research_observer
+        stop_research_observer()
     if settings.TRIGGER_MONITOR_ENABLED:
         from app.services.trigger_monitor import stop_trigger_monitor
         stop_trigger_monitor()

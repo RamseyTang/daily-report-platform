@@ -784,6 +784,44 @@ def test_early_expected_minute_warmup_does_not_make_whole_day_insufficient(
     assert result["counts"]["evidence_insufficient"] == 0
 
 
+def test_audit_flags_execution_before_minute_confirmation(app_module, db, monkeypatch):
+    from app.models.live_trading import LiveQuoteSample
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 28)
+    item = _item(audit_date, code="301085")
+    item["trigger_rule"] = {
+        "trigger_type": "breakout",
+        "breakout_price": 60.5,
+        "confirm_condition": "连续15分钟现价不低于60.50元",
+        "max_chase_pct": 5.0,
+    }
+    item["ref_price"] = 60.5
+    item["target_price"] = 70.0
+    item["stop_loss"] = 56.8
+    executed_at = datetime(2026, 8, 28, 9, 30, 49)
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [item])
+    monkeypatch.setattr(audit, "_buy_execution_evidence", lambda *args: {
+        item["id"]: [{
+            "item_id": item["id"], "code": item["code"],
+            "time": executed_at, "precision": "microsecond",
+        }],
+    })
+    db.add(LiveQuoteSample(
+        code=item["code"], name=item["name"], price=62.28,
+        sampled_at=executed_at,
+    ))
+    db.commit()
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    buy = result["scopes"]["tracker_buy"]
+    assert buy["status"] == "error"
+    assert buy["counts"]["executed_without_confirmed_trigger"] == 1
+    assert buy["items"][0]["state"] == "executed_without_confirmed_trigger"
+    assert "样本不足" in buy["items"][0]["reason"]
+
+
 def test_sell_scope_reports_missed_execution_without_mixing_buy_counts(
     app_module, db, monkeypatch,
 ):
@@ -835,6 +873,42 @@ def test_sell_scope_accepts_only_matching_post_trigger_execution(
     assert sell["status"] == "ok"
     assert sell["counts"]["triggered_and_executed"] == 1
     assert sell["counts"]["triggered_but_not_executed"] == 0
+
+
+def test_sell_outbox_completion_wins_when_minute_samples_are_missing(
+    app_module, db, monkeypatch,
+):
+    from app.services import trigger_execution_audit as audit
+
+    audit_date = date(2026, 8, 28)
+    item = _sell_item(audit_date, code="300857", position_id="pos_yakang")
+    item.update({"status": "executed", "executed_date": str(audit_date)})
+    quoted_at = datetime(2026, 8, 28, 10, 15)
+    committed_at = datetime(2026, 8, 28, 10, 15, 1, 123456)
+    state = {
+        "pending_sells": [], "pending_sells_archive": [item], "open": [], "closed": [],
+        "execution_outbox": [{
+            "kind": "pending_sell", "item_id": item["id"],
+            "position_id": item["position_id"], "code": item["code"],
+            "quote_at": quoted_at.isoformat(), "committed_at": committed_at.isoformat(),
+        }],
+    }
+    monkeypatch.setattr(audit, "_tracker_items", lambda _date, _state=None: [])
+    monkeypatch.setattr(audit.position_repo, "load_full", lambda: state)
+
+    result = audit.audit_tracker_trigger_execution(db, audit_date)
+
+    sell = result["scopes"]["tracker_sell"]
+    assert sell["counts"]["triggered_and_executed"] == 1
+    assert sell["items"][0]["trigger"] is None
+    assert sell["items"][0]["execution_evidence"]["committed_at"] == committed_at
+    assert sell["outbox_consistency"] == {
+        "execution_outbox_count": 1,
+        "outbox_triggered_and_executed_count": 1,
+        "triggered_and_executed_count": 1,
+        "consistent": True,
+        "unreconciled_outbox_count": 0,
+    }
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import threading
 import time
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -17,14 +18,15 @@ def test_lock_blocks_another_process(app_module, tmp_path, monkeypatch):
             sys.executable,
             "-c",
             (
-                "import fcntl,time; "
+                "import time; from app.utils.file_lock import lock_file; "
                 f"f=open({str(lock_path)!r},'a+'); "
-                "fcntl.flock(f.fileno(),fcntl.LOCK_EX); "
+                "lock_file(f); "
                 "print('ready',flush=True); time.sleep(10)"
             ),
         ],
         stdout=subprocess.PIPE,
         text=True,
+        cwd=Path(__file__).parents[1],
     )
     try:
         assert child.stdout.readline().strip() == "ready"

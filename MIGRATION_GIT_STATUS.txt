@@ -1,0 +1,41 @@
+ M PROJECT_STATE.md
+ M backend/app/api/diagnostics.py
+ M backend/app/api/pipeline.py
+ M backend/app/api/stock_search.py
+ M backend/app/services/live_account_lock.py
+ M backend/app/services/manual_ai_service.py
+ M backend/app/services/phase_c_service.py
+ M backend/app/services/pipeline_service.py
+ M backend/app/services/trigger_execution_audit.py
+ M backend/app/services/trigger_monitor.py
+ M backend/legacy/collectors/cninfo_collector.py
+ M backend/legacy/collectors/news_collector.py
+ M backend/legacy/tracker/position_tracker.py
+ M backend/scripts/backfill_tracker_performance.py
+ M backend/tests/test_data_freshness_and_factors.py
+ M backend/tests/test_manual_ai_tasks.py
+ M backend/tests/test_operational_diagnostics.py
+ M backend/tests/test_phase_c_split_retrospect.py
+ M backend/tests/test_pipeline_cleanup_outcomes.py
+ M backend/tests/test_pipeline_lock.py
+ M backend/tests/test_trigger_execution_audit.py
+ M backend/tests/test_trigger_monitor.py
+ M manual-analysis/README.md
+?? WINDOWS_MIGRATION.md
+?? backend/app/services/scoring_health.py
+?? backend/app/utils/file_lock.py
+?? backend/tests/test_scoring_health.py
+?? backend/tests/test_stock_search_history.py
+?? reports/daily/2026-08-17.md
+?? reports/daily/2026-08-20.md
+?? reports/daily/2026-08-21.md
+?? reports/daily/2026-08-23.md
+?? reports/daily/2026-08-24.md
+?? reports/daily/2026-08-25.md
+?? reports/daily/2026-08-26.md
+?? reports/daily/2026-08-27.md
+?? reports/daily/2026-08-28.md
+?? reports/daily/2026-08-30.md
+?? reports/weekly/2026-08-17_2026-08-23.md
+?? reports/weekly/2026-08-24_2026-08-30.md
+?? windows/

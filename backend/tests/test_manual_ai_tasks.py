@@ -471,6 +471,76 @@ def test_manual_audit_fingerprint_tracks_outcomes_and_previous_retrospect(app_mo
         assert _audit_fingerprint(audit) != _audit_fingerprint(retrospect_content_changed)
 
 
+def test_manual_audit_fingerprint_ignores_intraday_price_ticks(app_module):
+    from copy import deepcopy
+    from app.services.manual_ai_service import _audit_fingerprint
+
+    audit = {
+        "live_account_current": {
+            "cash_balance": 185.5,
+            "total_value": 350000.0,
+            "holdings": [{
+                "code": "600048", "quantity": 67900,
+                "avg_cost": 6.801, "current_price": 4.95,
+            }],
+        },
+        "tracker_current": {
+            "open_positions": [{
+                "id": "pos-1", "code": "000100", "entry_price": 4.66,
+                "current_price": 5.06, "target_price": 5.25,
+                "stop_loss": 4.39,
+            }],
+            "active_watchlist": [{
+                "id": "watch-1", "code": "000001", "status": "watching",
+                "ref_price": 10.0, "current_price": 10.1,
+                "target_price": 12.0, "stop_loss": 9.0,
+                "trigger_condition": "突破10.50元",
+                "trigger_rule": {"trigger_type": "breakout", "breakout_price": 10.5},
+            }],
+            "pending_sells": [{
+                "id": "sell-1", "position_id": "pos-1", "code": "000100",
+                "exit_price": 4.39, "current_price": 5.06, "status": "pending",
+                "trigger_condition": "现价低于或跌破4.39元",
+                "trigger_eval_note": "自动止损未触发",
+                "last_eval": {"action": "pending", "price": 5.06},
+            }],
+        },
+        "latest_live_advice": {},
+        "recent_live_trades": [],
+        "live_trigger_candidates": {"pending": [{
+            "id": 8, "run_id": 126, "code": "000001", "status": "pending",
+            "ref_price": 10.0, "last_price": 10.1,
+            "target_price": 12.0, "stop_loss": 9.0,
+            "trigger_condition": "突破10.50元",
+            "trigger_rule": {"trigger_type": "breakout", "breakout_price": 10.5},
+        }]},
+        "current_active_live_trigger_candidates": {},
+        "run_recommendation_outcomes": [],
+        "previous_retrospect": {},
+    }
+    ticked = deepcopy(audit)
+    ticked["live_account_current"]["total_value"] = 351000.0
+    ticked["live_account_current"]["holdings"][0]["current_price"] = 4.98
+    ticked["tracker_current"]["open_positions"][0]["current_price"] = 5.08
+    ticked["tracker_current"]["active_watchlist"][0]["current_price"] = 10.2
+    ticked["tracker_current"]["pending_sells"][0].update({
+        "current_price": 5.08,
+        "trigger_eval_note": "自动止损未触发：现价5.08元",
+        "last_eval": {"action": "pending", "price": 5.08},
+    })
+    ticked["live_trigger_candidates"]["pending"][0]["last_price"] = 10.2
+
+    assert _audit_fingerprint(audit) == _audit_fingerprint(ticked)
+
+    traded = deepcopy(ticked)
+    traded["live_account_current"]["cash_balance"] = 1185.5
+    assert _audit_fingerprint(audit) != _audit_fingerprint(traded)
+
+    triggered = deepcopy(ticked)
+    triggered["live_trigger_candidates"]["pending"][0]["status"] = "triggered"
+    assert _audit_fingerprint(audit) != _audit_fingerprint(triggered)
+
+
 @pytest.mark.parametrize(
     ("master_industries", "stock_names", "reason"),
     [
@@ -731,6 +801,7 @@ def test_manual_pipeline_decision_waits_for_live_advice_task(app_module, db, mon
 
 def test_build_phase_c_input_uses_review_date_position_snapshot(app_module, db):
     from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
     from app.models.position import Position
     from app.models.snapshot import StockSnapshot
     from app.services.manual_ai_service import build_phase_c_input
@@ -758,6 +829,13 @@ def test_build_phase_c_input_uses_review_date_position_snapshot(app_module, db):
         name="包钢股份",
         price=11.0,
         change_pct=2.0,
+        volume=100,
+        is_final=True,
+    ))
+    db.add(StockKline(
+        code="600010", name="包钢股份", date=review_date, year=review_date.year,
+        close=11.0, adjustment_basis="unadjusted",
+        source_dataset_version="test", is_active=True,
     ))
     db.commit()
 
@@ -1164,7 +1242,9 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
             "scoring.high_value_threshold": 9.0,
             "scoring.mid_value_threshold": 8.0,
         })
-        monkeypatch.setattr(position_repo, "list_open", lambda: [])
+        monkeypatch.setattr(position_repo, "list_open", lambda: [
+            {"code": "000002", "name": "直连科技"},
+        ])
         monkeypatch.setattr(position_repo, "list_watchlist", lambda: [])
 
         def fake_factors(db, codes, **kwargs):
@@ -1208,6 +1288,9 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
         assert payload["news_selection"]["high_selected"] == 1
         assert payload["news_selection"]["mid_selected"] == 1
         assert payload["mid_news"][0]["score"] == 8.4
+        assert payload["holder_news"][0]["title"] == "直连科技签订重大订单"
+        assert payload["holder_news"][0]["matched_holdings"][0]["account_scopes"] == ["tracker"]
+        assert payload["holder_news_coverage"]["covered_codes"] == ["000002"]
         assert payload["candidate_pool"][0]["code"] == "000002"
         assert payload["candidate_pool"][0]["factor"]["composite_score"] == 68
         assert payload["candidate_pool_health"]["status"] == "ok"
@@ -1217,6 +1300,15 @@ def test_manual_pipeline_decision_input_includes_ranked_candidates_mid_news_and_
         assert recorded_health[-1] == ("candidate_factors", payload["candidate_pool_health"], run.id)
         assert StageCache(cache_path).get("candidate_data_health")["status"] == "ok"
         assert payload["snapshot_sample"][0][0] == "000002"
+        assert payload["research_watch"]["available"] is True
+        assert payload["research_watch"]["due_ids"] == []
+        assert set(payload["research_decision_contract"]["codes"]) == {"000001", "000002"}
+        assert payload["research_ranking_shadow"]["production_ranking_unchanged"] is True
+        assert payload["research_ranking_shadow"]["execution_allowed"] is False
+        assert payload["research_ranking_shadow"]["market_date"] == "2026-06-19"
+        assert payload["research_ranking_shadow"]["comparison"]["production_codes"] == [
+            row["code"] for row in payload["candidate_pool"]
+        ]
 
         def broken_factors(*args, **kwargs):
             raise RuntimeError("factor unavailable")
@@ -2010,6 +2102,7 @@ def test_manual_stock_analysis_task_id_is_unique(app_module, db):
 
 def test_build_phase_c_input_uses_latest_completed_run_only(app_module, db):
     from app.models.analysis import AnalysisRun
+    from app.models.kline import StockKline
     from app.models.snapshot import StockSnapshot
     from app.services.manual_ai_service import build_phase_c_input
 
@@ -2026,6 +2119,13 @@ def test_build_phase_c_input_uses_latest_completed_run_only(app_module, db):
         name="测试股",
         price=10.0,
         change_pct=1.0,
+        volume=100,
+        is_final=True,
+    ))
+    db.add(StockKline(
+        code="600000", name="测试股", date=review_date, year=review_date.year,
+        close=10.0, adjustment_basis="unadjusted",
+        source_dataset_version="test", is_active=True,
     ))
     db.commit()
 
@@ -2058,7 +2158,7 @@ def test_build_phase_c_input_rejects_weekend(app_module, db):
         build_phase_c_input(db, sunday, run_date=sunday)
 
 
-def test_manual_phase_c_derives_overall_verdict_from_tracking_and_live(app_module, db):
+def test_manual_phase_c_derives_overall_verdict_from_tracking_and_live(app_module, db, monkeypatch):
     import json
     from app.models.daily_retrospect import DailyRetrospect
     from app.services.manual_ai_service import (
@@ -2069,6 +2169,16 @@ def test_manual_phase_c_derives_overall_verdict_from_tracking_and_live(app_modul
     )
 
     review_date = date(2026, 6, 25)
+    calls = []
+
+    def backfill(session, *, as_of_date):
+        calls.append((session, as_of_date))
+        return {"status": "completed", "updated": 7, "execution_claimed": False}
+
+    monkeypatch.setattr(
+        "app.services.candidate_shadow_experiments.record_candidate_counterfactual_audit",
+        backfill,
+    )
     task = create_task(
         db,
         TASK_PHASE_C,
@@ -2103,3 +2213,5 @@ def test_manual_phase_c_derives_overall_verdict_from_tracking_and_live(app_modul
     assert "实盘运营：实盘运营观望合理" in rec.verdict
     assert metrics["retrospect_sections"]["integration_thoughts"] == ["tracker 参考度需量化"]
     assert metrics["trigger_execution_audit"]["scope"] == "tracker"
+    assert calls == [(db, review_date)]
+    assert metrics["candidate_counterfactual_audit"]["updated"] == 7

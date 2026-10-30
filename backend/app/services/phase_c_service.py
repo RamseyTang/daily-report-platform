@@ -234,10 +234,18 @@ SYSTEM_RETROSPECT_TRACKING = """你是 A 股持仓追踪复盘专家。只复盘
   "verdict": "持仓追踪复盘结论（≤80字）",
   "highlights": ["亮点 1", "亮点 2"],
   "lessons": ["反思 1"],
-  "tomorrow_focus": ["下一交易日持仓追踪关注 1", "下一交易日持仓追踪关注 2"]
+  "tomorrow_focus": ["下一交易日持仓追踪关注 1", "下一交易日持仓追踪关注 2"],
+  "feedback_evaluation": [
+    {"source_type": "tomorrow_focus", "source_index": 1, "status": "fulfilled", "evidence": "本日可核验事实"},
+    {"source_type": "lesson", "source_index": 1, "status": "corrected", "evidence": "本日行为或结果证据"}
+  ]
 }
 
 highlights 2-4 条，lessons 1-3 条，tomorrow_focus 2-3 条。
+如果前一次复盘提供了 [F1..] / [L1..] 编号，feedback_evaluation 必须逐条返回：
+- tomorrow_focus 状态只能是 fulfilled / partial / missed / pending / not_observable；
+- lesson 状态只能是 corrected / partial / repeated / pending / not_observable；
+- evidence 只能引用本轮输入中的客观事实。没有前次项目时返回空数组。
 """
 
 USER_RETROSPECT_TRACKING = """【时间信号】
@@ -287,10 +295,18 @@ SYSTEM_RETROSPECT_LIVE = """你是 A 股实盘运营复盘专家。只复盘「�
   "verdict": "实盘运营复盘结论（≤80字）",
   "highlights": ["亮点 1", "亮点 2"],
   "lessons": ["反思 1"],
-  "tomorrow_focus": ["下一交易日实盘运营关注 1", "下一交易日实盘运营关注 2"]
+  "tomorrow_focus": ["下一交易日实盘运营关注 1", "下一交易日实盘运营关注 2"],
+  "feedback_evaluation": [
+    {"source_type": "tomorrow_focus", "source_index": 1, "status": "fulfilled", "evidence": "本日可核验事实"},
+    {"source_type": "lesson", "source_index": 1, "status": "corrected", "evidence": "本日行为或结果证据"}
+  ]
 }
 
 highlights 2-4 条，lessons 1-3 条，tomorrow_focus 2-3 条。
+如果前一次复盘提供了 [F1..] / [L1..] 编号，feedback_evaluation 必须逐条返回：
+- tomorrow_focus 状态只能是 fulfilled / partial / missed / pending / not_observable；
+- lesson 状态只能是 corrected / partial / repeated / pending / not_observable；
+- evidence 只能引用本轮输入中的客观事实。没有前次项目时返回空数组。
 """
 
 USER_RETROSPECT_LIVE = """【时间信号】
@@ -364,7 +380,69 @@ def _as_text_list(value, limit: int = 0) -> list[str]:
     return items[:limit] if limit and len(items) > limit else items
 
 
-def _normalize_review_section(value) -> dict:
+def _normalize_feedback_evaluation(value, previous_summary: Optional[dict] = None) -> list[dict]:
+    """Normalize model feedback and bind it to server-owned previous-review text."""
+    raw_items = value if isinstance(value, list) else []
+    normalized = {}
+    source_aliases = {
+        "focus": "tomorrow_focus",
+        "tomorrow_focus": "tomorrow_focus",
+        "lesson": "lesson",
+        "lessons": "lesson",
+    }
+    allowed = {
+        "tomorrow_focus": {"fulfilled", "partial", "missed", "pending", "not_observable"},
+        "lesson": {"corrected", "partial", "repeated", "pending", "not_observable"},
+    }
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        source_type = source_aliases.get(str(item.get("source_type") or "").strip().lower())
+        try:
+            source_index = int(item.get("source_index") or 0)
+        except (TypeError, ValueError):
+            source_index = 0
+        status = str(item.get("status") or "").strip().lower()
+        if not source_type or source_index < 1 or status not in allowed[source_type]:
+            continue
+        normalized[(source_type, source_index)] = {
+            "source_type": source_type,
+            "source_index": source_index,
+            "status": status,
+            "evidence": str(item.get("evidence") or "").strip()[:300],
+        }
+
+    # Without server context this is an intermediate parse. Binding happens
+    # after the exact previous-review summary is known.
+    if previous_summary is None:
+        return list(normalized.values())
+
+    previous_summary = previous_summary if isinstance(previous_summary, dict) else {}
+    if previous_summary.get("missing_section"):
+        return []
+    source_date = str(previous_summary.get("date") or "")
+    sources = (
+        ("tomorrow_focus", _as_text_list(previous_summary.get("tomorrow_focus"))),
+        ("lesson", _as_text_list(previous_summary.get("lessons"))),
+    )
+    bound = []
+    for source_type, texts in sources:
+        for source_index, source_text in enumerate(texts[:3], 1):
+            item = normalized.get((source_type, source_index)) or {
+                "source_type": source_type,
+                "source_index": source_index,
+                "status": "not_observable",
+                "evidence": "本轮未提供结构化评估",
+            }
+            bound.append({
+                **item,
+                "source_date": source_date,
+                "source_text": source_text[:300],
+            })
+    return bound
+
+
+def _normalize_review_section(value, previous_summary: Optional[dict] = None) -> dict:
     """兼容 AI 偶发缺字段，统一成前端可直接消费的分区复盘结构。"""
     if not isinstance(value, dict):
         value = {}
@@ -373,6 +451,9 @@ def _normalize_review_section(value) -> dict:
         "highlights": _as_text_list(value.get("highlights"), 4),
         "lessons": _as_text_list(value.get("lessons"), 3),
         "tomorrow_focus": _as_text_list(value.get("tomorrow_focus"), 3),
+        "feedback_evaluation": _normalize_feedback_evaluation(
+            value.get("feedback_evaluation"), previous_summary,
+        ),
     }
 
 
@@ -877,6 +958,11 @@ def check_review_data_quality(db: Session, review_date: date, run_id: Optional[i
 
     source_health, source_warnings = _review_source_health(db, review_date, run_id)
     warnings.extend(source_warnings)
+    if not (source_health.get("daily_kline_sync") or {}).get("ok"):
+        issues.append(
+            f"{review_date} 日K同步或收盘因子预热尚未形成完整终态，"
+            "复盘会使用不完整的技术与执行证据"
+        )
 
     open_codes = [p.code for p in positions_as_of(db, review_date) if p.code]
     covered_positions = 0
@@ -998,12 +1084,12 @@ def _build_previous_retrospect_text(
         lines.append(f"  - 当时结论: {prev_verdict}")
     if prev_lessons:
         lines.append(f"  - ⚠ 当时反思:")
-        for x in prev_lessons[:3]:
-            lines.append(f"    - {str(x)[:80]}")
+        for index, x in enumerate(prev_lessons[:3], 1):
+            lines.append(f"    - [L{index}] {str(x)[:80]}")
     if prev_tomorrow_focus:
         lines.append(f"  - 🔍 当时给下一日的关注事件（**本次必须逐条评估兑现度**）:")
-        for x in prev_tomorrow_focus[:3]:
-            lines.append(f"    - {str(x)[:80]}")
+        for index, x in enumerate(prev_tomorrow_focus[:3], 1):
+            lines.append(f"    - [F{index}] {str(x)[:80]}")
 
     summary = {
         "date":            str(prev.date),
@@ -1646,14 +1732,14 @@ def run_for_date(
             post_exit_review.run_for_today(db)
         except Exception as e:
             logger.warning(f"[phase-c] 卖后复盘回填失败（不影响主流程）: {e}")
+        from app.services.candidate_shadow_experiments import record_candidate_counterfactual_audit
+        candidate_counterfactual_audit = record_candidate_counterfactual_audit(
+            db, as_of_date=review_date,
+        )
 
         # ── Step 2: 拼装客观指标（全部基于 review_date）──
-        try:
-            init_legacy_path()
-            import config as legacy_config
-            high_th = float(getattr(legacy_config, "HIGH_VALUE_THRESHOLD", 8.0))
-        except Exception:
-            high_th = 8.0
+        from app.services.run_scoring_policy import thresholds_for_run
+        high_th, _ = thresholds_for_run(db, run)
 
         indices_text = _build_indices_text(db, review_date)
         news_text    = _build_news_text(db, review_date, run_id, high_th)
@@ -1749,6 +1835,12 @@ def run_for_date(
             system=SYSTEM_RETROSPECT_LIVE,
             stage="phase_c_live",
         )
+        tracking_review["feedback_evaluation"] = _normalize_feedback_evaluation(
+            tracking_review.get("feedback_evaluation"), prev_tracking_summary,
+        )
+        live_review["feedback_evaluation"] = _normalize_feedback_evaluation(
+            live_review.get("feedback_evaluation"), prev_live_summary,
+        )
 
         integration_msg = USER_RETROSPECT_INTEGRATION.format(
             run_date=run_date,
@@ -1822,7 +1914,8 @@ def run_for_date(
             "retrospect_sections": retrospect_sections,
             "data_quality": data_quality,
             "trigger_execution_audit": trigger_execution_audit,
-            "retrospect_schema_version": 2,
+            "candidate_counterfactual_audit": candidate_counterfactual_audit,
+            "retrospect_schema_version": 3,
             "ai_input_sizes": {
                 "tracking": len(tracking_msg),
                 "live": len(live_msg),
@@ -1840,6 +1933,9 @@ def run_for_date(
                 "live_review": prev_live_summary,
             },
         }
+        from app.services.tracker_nav import nav_payload, record_tracker_daily_nav
+        nav_rows = record_tracker_daily_nav(db, review_date, run_id=run_id)
+        metrics["tracker_nav"] = [nav_payload(row) for row in nav_rows]
         if existing:
             existing.run_id         = run_id
             existing.verdict        = verdict
@@ -1985,6 +2081,10 @@ def _push_to_dingtalk(
             scope: report.get("counts", {}).get("executed_outside_eligible_window", 0)
             for scope, report in scopes.items()
         }
+        unconfirmed_by_scope = {
+            scope: report.get("counts", {}).get("executed_without_confirmed_trigger", 0)
+            for scope, report in scopes.items()
+        }
         labels = {"tracker_buy": "待买", "tracker_sell": "待卖"}
         missed_summary = "、".join(
             f"{labels.get(scope, scope)} {count} 个"
@@ -1993,6 +2093,10 @@ def _push_to_dingtalk(
         invalid_summary = "、".join(
             f"{labels.get(scope, scope)} {count} 个"
             for scope, count in invalid_window_by_scope.items() if count
+        )
+        unconfirmed_summary = "、".join(
+            f"{labels.get(scope, scope)} {count} 个"
+            for scope, count in unconfirmed_by_scope.items() if count
         )
         if missed_summary:
             md.append(
@@ -2003,6 +2107,11 @@ def _push_to_dingtalk(
             md.append(
                 f"\n**非交易窗口成交告警**：发现 tracker {invalid_summary}候选在当日尚不具备资格时成交；"
                 "需核对执行链路并修正账户记录。"
+            )
+        if unconfirmed_summary:
+            md.append(
+                f"\n**未确认即成交告警**：发现 tracker {unconfirmed_summary}候选未能复现完整触发条件却已成交；"
+                "需按执行违规复盘，不能归因成正常策略亏损。"
             )
         for scope, report in scopes.items():
             for item in (
@@ -2016,6 +2125,16 @@ def _push_to_dingtalk(
                     f"{trigger.get('time') or '时间缺失'} @ "
                     f"{float(trigger.get('price') or 0):.2f}；"
                     f"{trigger.get('reason') or item.get('reason') or '执行链路未落仓'}"
+                )
+            for item in (
+                row for row in report.get("items", [])
+                if row.get("state") == "executed_without_confirmed_trigger"
+            ):
+                evidence = item.get("execution_evidence") or {}
+                md.append(
+                    f"- [{labels.get(scope, scope)}] "
+                    f"{item.get('name') or item.get('code')}({item.get('code')}) "
+                    f"{evidence.get('time') or '成交时间缺失'}；{item.get('reason') or '未确认即成交'}"
                 )
             for item in (
                 row for row in report.get("items", [])

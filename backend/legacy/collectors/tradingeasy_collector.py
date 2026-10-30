@@ -8,10 +8,13 @@ TradingEasy 登录后研报采集器。
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import os
 import re
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
+from itertools import islice
 from typing import Dict, List
 from urllib.parse import quote, urljoin
 
@@ -25,6 +28,22 @@ logger = logging.getLogger(__name__)
 _SPACE_RE = re.compile(r"\s+")
 _CLUE_PREFIX_RE = re.compile(r"^[^\w\u4e00-\u9fff]*线索\s*\d+\s*[：:]\s*")
 _STAR_ONLY_RE = re.compile(r"^[★☆⭐🔥🔴🟡🟢\s]+$")
+_EVIDENCE_KEY_LIMIT = 20
+_EVIDENCE_PUBLIC_KEYS = frozenset({
+    "cn", "us", "weekend", "items", "reports", "date", "filename",
+    "insights", "stars", "summary", "title", "content",
+})
+
+
+def _evidence_key(key, index):
+    # Dynamic names can themselves contain credentials; only fixed schema names
+    # may survive in either stats or the nested shape.
+    return key if key in _EVIDENCE_PUBLIC_KEYS else f"redacted_key_{index}"
+
+
+def _evidence_keys(keys):
+    return [_evidence_key(key, index) for index, key in
+            enumerate(islice(keys, _EVIDENCE_KEY_LIMIT))]
 
 
 def _env_int(name: str, default: int) -> int:
@@ -204,6 +223,7 @@ class TradingEasyCollector:
                 self._set_health(
                     "parser_failed", "preview_structure_or_dates_unrecognized",
                     **preview_stats,
+                    structure_evidence=_structure_evidence(payload),
                 )
                 return []
 
@@ -216,7 +236,13 @@ class TradingEasyCollector:
             logger.warning("  [TradingEasy研报] 采集失败: %s", reason)
             return []
 
-        if not reports:
+        if preview_stats["structure_failed"]:
+            self._set_health(
+                "parser_failed", "preview_structure_or_dates_unrecognized",
+                report_count=len(reports), item_count=len(items), **preview_stats,
+                structure_evidence=_structure_evidence(payload),
+            )
+        elif not reports:
             self._set_health(
                 "reachable_no_new", "no_report_in_collection_window",
                 report_count=0, **preview_stats,
@@ -235,7 +261,10 @@ class TradingEasyCollector:
     ) -> List[Dict]:
         reports: List[Dict] = []
         for market in ("cn", "us"):
-            for raw in payload.get(market) or []:
+            rows = payload.get(market)
+            for raw in rows if isinstance(rows, list) else []:
+                if not isinstance(raw, dict):
+                    continue
                 report_dt = self._parse_report_date(raw.get("date"))
                 if report_dt and window_start <= report_dt <= window_end:
                     reports.append({**raw, "_market": market, "_datetime": report_dt})
@@ -265,15 +294,17 @@ class TradingEasyCollector:
             not expected_keys_present
             or invalid_container_keys
             or unknown_nonempty_keys
-            or (raw_rows and parseable_dates == 0)
+            or any(not isinstance(row, dict) for key in ("cn", "us")
+                   for row in (payload.get(key) if isinstance(payload.get(key), list) else []))
+            or len(raw_rows) > parseable_dates
         )
         return {
             "structure_failed": structure_failed,
             "raw_report_count": len(raw_rows),
             "parseable_date_count": parseable_dates,
             "invalid_date_count": len(raw_rows) - parseable_dates,
-            "invalid_container_keys": invalid_container_keys,
-            "unknown_nonempty_keys": unknown_nonempty_keys,
+            "invalid_container_keys": _evidence_keys(iter(invalid_container_keys)),
+            "unknown_nonempty_keys": _evidence_keys(iter(unknown_nonempty_keys)),
         }
 
     def _collect_report(self, session, report: Dict) -> List[Dict]:
@@ -333,3 +364,38 @@ class TradingEasyCollector:
             except ValueError:
                 continue
         return None
+
+
+def _structure_evidence(payload):
+    """Retain bounded shape and fingerprint, never response values or credentials."""
+    remaining_nodes = 80
+
+    def shape(value, depth=0):
+        nonlocal remaining_nodes
+        remaining_nodes -= 1
+        if depth >= 4:
+            return {"type": type(value).__name__}
+        if isinstance(value, dict):
+            fields = {}
+            for index, (key, item) in enumerate(islice(value.items(), _EVIDENCE_KEY_LIMIT)):
+                if remaining_nodes <= 0:
+                    break
+                fields[_evidence_key(key, index)] = shape(item, depth + 1)
+            return {"type": "object", "count": len(value), "fields": fields,
+                    "omitted_count": len(value) - len(fields)}
+        if isinstance(value, list):
+            samples = []
+            for item in value[:3]:
+                if remaining_nodes <= 0:
+                    break
+                samples.append(shape(item, depth + 1))
+            return {"type": "array", "count": len(value),
+                    "sample_shapes": samples, "omitted_count": len(value) - len(samples)}
+        return {"type": type(value).__name__}
+
+    return {"captured_at": datetime.now().isoformat(timespec="seconds"),
+            "endpoint": "api/reports-preview",
+            "payload_sha256": hashlib.sha256(json.dumps(
+                payload, sort_keys=True, ensure_ascii=True,
+            ).encode("utf-8")).hexdigest(),
+            "shape": shape(payload)}

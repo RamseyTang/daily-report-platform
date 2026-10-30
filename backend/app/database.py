@@ -86,7 +86,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 43   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 50   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -131,6 +131,8 @@ def init_db():
         snapshot, analysis, position, config, task_log,
         stock_analysis, live_trading, recommendation_outcome,
         daily_retrospect, factor, manual_ai, kline, post_exit_outcome,
+        strategy_metrics,
+        historical_research,
     )
     _ensure_sqlite_wal()
     Base.metadata.create_all(bind=engine)
@@ -1574,6 +1576,78 @@ def _migrate_runtime_columns():
                         )
         _set_schema_version(43)
         log.info("[schema] 升级到 v43（移除日K冗余单列索引）")
+
+    if v < 44:
+        # Base.metadata.create_all creates the additive v44 tables before this
+        # marker advances. Historical tracker rows remain untouched.
+        _set_schema_version(44)
+        log.info("[schema] upgraded to v44 (tracker NAV and candidate feature snapshots)")
+
+    if v < 45:
+        # Base.metadata.create_all creates the additive experiment tables.
+        # They are shadow-only and never rewrite historical strategy records.
+        _set_schema_version(45)
+        log.info("[schema] upgraded to v45 (candidate shadow experiments)")
+
+    if v < 46:
+        _ensure_column("live_quote_samples", "quote_at", "DATETIME")
+        _set_schema_version(46)
+        log.info("[schema] upgraded to v46 (provider quote time; no historical backfill)")
+
+    if v < 47:
+        _ensure_column("live_accounts", "auto_execution_paused", "BOOLEAN NOT NULL DEFAULT 1")
+        _ensure_column("live_accounts", "auto_execution_version", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column("live_accounts", "auto_execution_updated_at", "DATETIME")
+        _ensure_column("live_accounts", "auto_execution_reason", "TEXT")
+        _ensure_column("live_trigger_candidates", "evidence_level", "VARCHAR(20) NOT NULL DEFAULT 'unknown'")
+        _ensure_column("live_trigger_candidates", "execution_constraints_json", "TEXT")
+        _ensure_column("live_trigger_candidates", "execution_constraints_version", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column("recommendation_outcomes", "measurement_meta_json", "TEXT")
+        _ensure_column("recommendation_outcomes", "backfill_retry_at", "DATETIME")
+        if inspect(engine).has_table("recommendation_outcomes"):
+            with engine.begin() as conn:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_recommendation_outcomes_backfill_retry_at ON recommendation_outcomes(backfill_retry_at)"))
+        from app.models.live_trading import LiveAutomationAudit
+        LiveAutomationAudit.__table__.create(bind=engine, checkfirst=True)
+        if inspect(engine).has_table("live_accounts"):
+            from app.utils.time_utils import local_now
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    INSERT INTO live_automation_audit(account_id, version, paused, reason, actor, created_at)
+                    SELECT id, auto_execution_version, auto_execution_paused,
+                           '迁移安全默认：暂停自动执行', 'schema_v47', :created_at
+                    FROM live_accounts a
+                    WHERE NOT EXISTS (SELECT 1 FROM live_automation_audit h
+                                      WHERE h.account_id=a.id AND h.version=a.auto_execution_version)
+                """), {"created_at": local_now()})
+        # Historical rules cannot establish missing evidence or execution context.
+        # Keep them unknown until an authoritative tracker item resynchronizes them.
+        _set_schema_version(47)
+        log.info("[schema] upgraded to v47 (persistent live pause and execution constraints)")
+
+    if v < 48:
+        from app.models.manual_ai import (
+            ManualReportBatch, ManualReportReceipt, ManualReportSendRequest, ManualReportAttempt,
+        )
+        for model in (ManualReportBatch, ManualReportReceipt, ManualReportSendRequest, ManualReportAttempt):
+            model.__table__.create(bind=engine, checkfirst=True)
+        _set_schema_version(48)
+        log.info("[schema] upgraded to v48 (independent saved-report delivery receipts)")
+
+    if v < 49:
+        from app.models.historical_research import HistoricalResearchProjection, HistoricalResearchAssessment
+        for model in (HistoricalResearchProjection, HistoricalResearchAssessment):
+            model.__table__.create(bind=engine, checkfirst=True)
+        _set_schema_version(49)
+        log.info("[schema] upgraded to v49 (isolated historical research evidence and assessments)")
+
+
+    if v < 50:
+        _ensure_column("analyzed_news", "scoring_metadata_json", "TEXT")
+        from app.models.analysis import ScoringReviewBlock
+        ScoringReviewBlock.__table__.create(bind=engine, checkfirst=True)
+        _set_schema_version(50)
+        log.info("[schema] upgraded to v50 (explicit news review terminals and resolution audit)")
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

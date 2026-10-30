@@ -16,17 +16,19 @@
 from __future__ import annotations
 
 import logging
+import json
+import math
 from datetime import date, datetime, timedelta
 from typing import Optional, List
 
 from sqlalchemy.orm import Session
-from sqlalchemy import asc, or_
+from sqlalchemy import asc, or_, func
 
 from app.database import SessionLocal
 from app.models.position import Position
 from app.models.recommendation_outcome import RecommendationOutcome
 from app.models.snapshot import DailyIndex, StockSnapshot
-from app.utils.trading_dates import is_trading_day_safe, next_trading_day_safe
+from app.utils.trading_dates import verified_trading_day
 from app.utils.time_utils import local_now, local_today
 
 logger = logging.getLogger(__name__)
@@ -44,33 +46,48 @@ def _set_if_changed(obj, attr: str, value) -> bool:
     return True
 
 
-def _trading_dates_after(db: Session, code: str, rec_date: date, max_count: int = 12) -> List[date]:
-    """返回该 code 在 rec_date 之后（不含当日）按时间升序的快照日期列表，最多 max_count 个。
+MEASUREMENT_VERSION = "fixed-session-final-v2"
 
-    用 StockSnapshot 直接当交易日历——只要那天有快照就视为交易日。
+
+def _valid_source(source) -> bool:
+    text = str(source or "").strip().lower()
+    return bool(text) and not any(token in text for token in ("synthetic", "placeholder", "simulated", "fallback"))
+
+
+def _trading_dates_after(db: Session, code: str, rec_date: date, max_count: int = 12) -> List[date]:
+    """Fixed calendar sessions, never dates selected by stock availability.
+
+    Unknown calendar halts the sequence: a later known session cannot prove
+    its ordinal position after an unverified day.
     """
-    rows = (
-        db.query(StockSnapshot.date)
-          .filter(StockSnapshot.code == code, StockSnapshot.date > rec_date)
-          .order_by(asc(StockSnapshot.date))
-          .limit(max_count * 3)
-          .all()
-    )
-    return [r[0] for r in rows if is_trading_day_safe(r[0])][:max_count]
+    dates = []
+    cursor = rec_date + timedelta(days=1)
+    for _ in range(90):
+        if cursor > local_today() or len(dates) >= max_count:
+            break
+        valid, _source = verified_trading_day(cursor)
+        if valid is None:
+            break
+        if valid:
+            dates.append(cursor)
+        cursor += timedelta(days=1)
+    return dates
+
+
+def _final_snapshot(db, code, target_date):
+    snap = db.query(StockSnapshot).filter_by(code=code, date=target_date, is_final=True).first()
+    if not snap or not _valid_source(snap.source):
+        return None
+    try:
+        value = float(snap.price)
+    except (TypeError, ValueError):
+        return None
+    return snap if math.isfinite(value) and value > 0 else None
 
 
 def _price_on(db: Session, code: str, target_date: date) -> Optional[float]:
-    snap = (
-        db.query(StockSnapshot.price)
-          .filter(StockSnapshot.code == code, StockSnapshot.date == target_date)
-          .first()
-    )
-    if not snap or snap[0] is None:
-        return None
-    try:
-        return float(snap[0])
-    except (TypeError, ValueError):
-        return None
+    snap = _final_snapshot(db, code, target_date)
+    return float(snap.price) if snap else None
 
 
 def _benchmark_name_for_code(code: str) -> str:
@@ -87,6 +104,7 @@ def _benchmark_return(
     index_name: str,
     start_date: date,
     end_date: date,
+    *, require_final: bool = False,
 ) -> tuple[Optional[float], str]:
     """Return benchmark close return and reject visibly broken index series."""
     rows = (
@@ -96,6 +114,9 @@ def _benchmark_return(
           .order_by(asc(DailyIndex.date))
           .all()
     )
+    if require_final:
+        rows = [row for row in rows if row.is_final is True and _valid_source(row.source)
+                and row.price is not None and math.isfinite(float(row.price)) and row.price > 0]
     by_date = {row.date: row for row in rows}
     start = by_date.get(start_date)
     end = by_date.get(end_date)
@@ -120,13 +141,14 @@ def _benchmark_return(
 def _envelope(db: Session, code: str, start_date: date, end_date: date) -> tuple:
     """返回 [start, end] 区间内最高/最低收盘价。"""
     rows = (
-        db.query(StockSnapshot.date, StockSnapshot.price)
+        db.query(StockSnapshot.date, StockSnapshot.price, StockSnapshot.source)
           .filter(StockSnapshot.code == code,
                   StockSnapshot.date > start_date,
-                  StockSnapshot.date <= end_date)
+                  StockSnapshot.date <= end_date,
+                  StockSnapshot.is_final.is_(True))
           .all()
     )
-    prices = [float(r[1]) for r in rows if r[1] is not None and is_trading_day_safe(r[0])]
+    prices = [float(r[1]) for r in rows if r[1] is not None and math.isfinite(float(r[1])) and r[1] > 0 and _valid_source(r[2]) and verified_trading_day(r[0])[0] is True]
     if not prices:
         return None, None
     return max(prices), min(prices)
@@ -154,8 +176,7 @@ def _clear_trade_metrics(oc: RecommendationOutcome, note: str = None) -> bool:
 def _matching_position(db: Session, oc: RecommendationOutcome) -> Optional[Position]:
     """找 buy 推荐对应的真实建仓记录。
 
-    新逻辑里 buy 先进入待触发池，触发后才写入 Position。这里按 code + 推荐日之后
-    的最早建仓记录进行保守匹配，避免把旧持仓错当成本次 buy 的执行结果。
+    必须有 Position ID 或源候选 ID。股票代码和接近的日期不能证明执行身份。
     """
     if not oc.code or not oc.rec_date:
         return None
@@ -163,6 +184,7 @@ def _matching_position(db: Session, oc: RecommendationOutcome) -> Optional[Posit
         return (
             db.query(Position)
               .filter(Position.id == oc.position_id)
+              .filter(Position.code == oc.code, Position.entry_date >= oc.rec_date)
               .filter(Position.entry_price.isnot(None))
               .filter(Position.entry_price > 0)
               .first()
@@ -177,16 +199,8 @@ def _matching_position(db: Session, oc: RecommendationOutcome) -> Optional[Posit
               .order_by(asc(Position.entry_date), asc(Position.created_at), asc(Position.id))
               .first()
         )
-    return (
-        db.query(Position)
-          .filter(Position.code == oc.code)
-          .filter(Position.entry_date.isnot(None))
-          .filter(Position.entry_date >= oc.rec_date)
-          .filter(Position.entry_price.isnot(None))
-          .filter(Position.entry_price > 0)
-          .order_by(asc(Position.entry_date), asc(Position.created_at), asc(Position.id))
-          .first()
-    )
+    return None
+
 
 
 def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Optional[date], Optional[float], bool, bool]:
@@ -201,8 +215,15 @@ def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Op
             updated |= _set_if_changed(oc, "execution_status", "signal")
             updated |= _set_if_changed(oc, "execution_source", "signal_review")
         effective_date = oc.effective_date or oc.rec_date
-        if not is_trading_day_safe(effective_date):
-            effective_date = next_trading_day_safe(effective_date)
+        valid, _calendar_source = verified_trading_day(effective_date)
+        for _ in range(30):
+            if valid is not False:
+                break
+            effective_date += timedelta(days=1)
+            valid, _calendar_source = verified_trading_day(effective_date)
+        if valid is not True or effective_date > local_today():
+            updated |= _set_if_changed(oc, "evaluation_price_source", "calendar_pending")
+            return None, None, updated, True
         updated |= _set_if_changed(oc, "effective_date", effective_date)
         if effective_date > (oc.market_data_date or oc.rec_date):
             effective_price = _price_on(db, oc.code, effective_date)
@@ -240,8 +261,15 @@ def _resolve_execution_basis(db: Session, oc: RecommendationOutcome) -> tuple[Op
         updated |= _clear_trade_metrics(oc, PENDING_BUY_NOTE)
         return None, None, updated, True
 
+    from app.services.tracker_asof import position_as_of
     exec_date = pos.entry_date
-    exec_price = float(pos.entry_price)
+    if exec_date is None:
+        return None, None, False, True
+    state = position_as_of(pos, exec_date)
+    exec_price = state["entry"]
+    cost_errors = [error for error in state["errors"] if "cost" in error or error in {"event_date_unknown", "invalid_event_history"}]
+    if cost_errors or not exec_price:
+        return None, None, False, True
     basis_changed = (
         oc.execution_status != "executed"
         or oc.execution_date != exec_date
@@ -292,8 +320,10 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
             oc.last_calc_at = local_now()
         return updated
 
-    if entry <= 0:
-        return False
+    if not start_date or entry is None or not math.isfinite(float(entry)) or entry <= 0:
+        return updated
+    if verified_trading_day(start_date)[0] is not True or start_date > local_today():
+        return updated
 
     # 拿到起算日之后的交易日序列。buy 用真实建仓日；非 buy 保持推荐日信号评估。
     trading_dates = _trading_dates_after(db, oc.code, start_date, max_count=max(WINDOWS) + 2)
@@ -306,6 +336,16 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
     benchmark_name = oc.benchmark_name or _benchmark_name_for_code(oc.code)
     updated |= _set_if_changed(oc, "benchmark_name", benchmark_name)
     benchmark_qualities = []
+    try:
+        meta = json.loads(oc.measurement_meta_json or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    meta.update({"contract": MEASUREMENT_VERSION, "basis": {
+        "date": str(start_date), "price": entry,
+        "scope": "tracker_execution" if oc.rec_type == "buy" else "signal_review",
+        "source": oc.execution_source if oc.rec_type == "buy" else oc.evaluation_price_source,
+    }})
+    windows = meta.setdefault("windows", {})
 
     for n in WINDOWS:
         if len(trading_dates) < n:
@@ -316,23 +356,44 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
         benchmark_attr = f"benchmark_{n}d"
         excess_attr = f"excess_{n}d"
 
+        prior = windows.get(str(n), {})
         if getattr(oc, pnl_attr) is None:
-            price = _price_on(db, oc.code, target_date)
-            if price is not None and price > 0:
+            snap = _final_snapshot(db, oc.code, target_date)
+            windows[str(n)] = {"target_market_session": str(target_date),
+                               "status": "final_snapshot_missing", "version": MEASUREMENT_VERSION}
+            if snap is not None:
+                price = float(snap.price)
                 pnl_pct = round((price - entry) / entry * 100.0, 2)
                 updated |= _set_if_changed(oc, f"price_{n}d", price)
                 updated |= _set_if_changed(oc, pnl_attr, pnl_pct)
+                windows[str(n)].update({"status": "verified", "source": snap.source,
+                    "price_time": snap.quote_at.isoformat() if snap.quote_at else None,
+                    "is_final": True, "snapshot_id": snap.id, "price": price})
+        elif prior.get("version") != MEASUREMENT_VERSION:
+            windows[str(n)] = {"status": "legacy_unverified", "target_market_session": str(target_date)}
+            # No new excess or benchmark shall certify old unvalidated returns.
+            continue
 
         pnl_pct = getattr(oc, pnl_attr)
         if pnl_pct is None:
             continue
         if getattr(oc, benchmark_attr) is None:
             benchmark_pct, quality = _benchmark_return(
-                db, benchmark_name, start_date, target_date,
+                db, benchmark_name, start_date, target_date, require_final=True,
             )
             benchmark_qualities.append(quality)
             if benchmark_pct is not None:
                 updated |= _set_if_changed(oc, benchmark_attr, benchmark_pct)
+                points = db.query(DailyIndex).filter(
+                    DailyIndex.index_name == benchmark_name,
+                    DailyIndex.date.in_([start_date, target_date]),
+                    DailyIndex.is_final.is_(True),
+                ).all()
+                windows[str(n)]["benchmark_evidence"] = [{
+                    "date": str(point.date), "price": point.price,
+                    "source": point.source, "is_final": True,
+                    "price_time": point.quote_at.isoformat() if point.quote_at else None,
+                } for point in points]
 
         benchmark_pct = getattr(oc, benchmark_attr)
         if benchmark_pct is not None:
@@ -351,11 +412,13 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
             quality = "missing"
         updated |= _set_if_changed(oc, "benchmark_quality", quality)
 
+    meta["legacy_windows_unverified"] = any(item.get("status") == "legacy_unverified" for item in windows.values())
+
     # 命中 target / stop / 包络收益：基于"目前能看到的最远窗口"实时更新
     # 避免等满 10 个交易日才标记（早期触及目标价/止损都应及时反映）
     last_window_date = trading_dates[min(len(trading_dates), 10) - 1]
     hi, lo = _envelope(db, oc.code, start_date, last_window_date)
-    if hi is not None and lo is not None:
+    if hi is not None and lo is not None and not meta["legacy_windows_unverified"]:
         updated |= _set_if_changed(oc, "envelope_source", "snapshot_close")
         new_max_gain = round((hi - entry) / entry * 100.0, 2)
         new_max_loss = round((lo - entry) / entry * 100.0, 2)
@@ -373,72 +436,53 @@ def backfill_one(db: Session, oc: RecommendationOutcome) -> bool:
             oc.hit_stop = True
             updated = True
 
+    updated |= _set_if_changed(oc, "measurement_meta_json", json.dumps(meta, ensure_ascii=False, sort_keys=True))
     if updated:
         oc.last_calc_at = local_now()
     return updated
 
 
-def run_for_today(db: Session = None, max_age_days: int = 30) -> dict:
-    """
-    扫所有"近 N 天内、pnl_10d 还没回填完"的 outcome 做一次性回填。
+def run_for_today(db: Session = None, max_age_days: int = 30, *, batch_size: int = 100) -> dict:
+    """Bounded persistent retry across all ages; old gaps retain a fair place.
 
-    Args:
-        db: 可选；不传时自建临时 session
-        max_age_days: 只处理最近 N 天的推荐（避免反复扫陈年记录）
-
-    Returns: 统计字典 {scanned, updated, fully_done}
+    max_age_days remains a reporting/caller compatibility option, not an
+    exclusion of old debt. Old non-null legacy windows are never recomputed.
     """
-    own_db = False
-    if db is None:
+    own_db = db is None
+    if own_db:
         db = SessionLocal()
-        own_db = True
-
+    now = local_now()
     cutoff_date = local_today() - timedelta(days=max_age_days)
-
     try:
-        recent_window = or_(
-            RecommendationOutcome.rec_date >= cutoff_date,
-            RecommendationOutcome.execution_date >= cutoff_date,
-        )
-        targets = (
-            db.query(RecommendationOutcome)
-              .filter(recent_window)
-              .filter(or_(
-                  RecommendationOutcome.pnl_10d.is_(None),
-                  RecommendationOutcome.benchmark_10d.is_(None),
-              ))
-              .all()
-        )
-        scanned = len(targets)
+        incomplete = or_(*[
+            getattr(RecommendationOutcome, f"{kind}_{n}d").is_(None)
+            for n in WINDOWS for kind in ("pnl", "benchmark")
+        ])
+        targets = (db.query(RecommendationOutcome).filter(incomplete)
+            .filter(or_(RecommendationOutcome.execution_status.is_(None), RecommendationOutcome.execution_status != "skipped"))
+            .filter(or_(RecommendationOutcome.backfill_retry_at.is_(None), RecommendationOutcome.backfill_retry_at <= now))
+            .order_by(func.coalesce(RecommendationOutcome.backfill_retry_at,
+                                    RecommendationOutcome.created_at).asc(), RecommendationOutcome.id.asc())
+            .limit(max(1, min(int(batch_size), 1000))).all())
         updated_n = 0
         for oc in targets:
             try:
-                if backfill_one(db, oc):
-                    updated_n += 1
-            except Exception as e:
-                logger.warning(f"[outcome] code={oc.code} 回填失败: {type(e).__name__} {e}")
-
-        if updated_n:
+                # Savepoint isolates a malformed row and keeps retry debt durable.
+                with db.begin_nested():
+                    if backfill_one(db, oc):
+                        updated_n += 1
+            except Exception as error:
+                logger.warning("[outcome] id=%s backfill failed: %s", oc.id, type(error).__name__)
+            # Missing evidence is never retried on each pipeline invocation.
+            oc.backfill_retry_at = now + timedelta(days=1)
+        if targets:
             db.commit()
-
-        # 统计已完成（pnl_10d 不为空）的总量
-        fully_done = (
-            db.query(RecommendationOutcome)
-              .filter(recent_window)
-              .filter(RecommendationOutcome.pnl_10d.isnot(None))
-              .count()
-        )
-
-        logger.info(
-            f"[outcome] backfill: 扫描 {scanned} 条 / 本次更新 {updated_n} 条 / "
-            f"近 {max_age_days} 天已完成 {fully_done} 条"
-        )
-        return {
-            "scanned": scanned,
-            "updated": updated_n,
-            "fully_done": fully_done,
-            "max_age_days": max_age_days,
-        }
+        fully_done = (db.query(RecommendationOutcome)
+            .filter(or_(RecommendationOutcome.rec_date >= cutoff_date, RecommendationOutcome.execution_date >= cutoff_date))
+            .filter(RecommendationOutcome.pnl_10d.isnot(None)).count())
+        return {"scanned": len(targets), "updated": updated_n, "fully_done": fully_done,
+                "max_age_days": max_age_days, "batch_size": batch_size,
+                "retry_policy": "all_ages_bounded_daily", "legacy_recomputed": False}
     finally:
         if own_db:
             db.close()

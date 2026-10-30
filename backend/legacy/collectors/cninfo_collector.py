@@ -460,7 +460,7 @@ class CninfoCollector:
                             break
                     if not recovered:
                         stop_reason = "repeated_page"
-                        logger.warning(
+                        logger.info(
                             "  [巨潮公告 %s] p%s 重试后仍重复（pageSize=%s，totalpages=%s）",
                             label, page, page_size, total_pages or "未知",
                         )
@@ -490,7 +490,7 @@ class CninfoCollector:
         primary = collect_partition("szse", "", "全市场")
         partitions = [primary]
         if not primary["complete"] and os.getenv("CNINFO_SEGMENT_RECOVERY", "1").lower() not in ("0", "false", "no", "off"):
-            logger.warning("  [巨潮公告] 全市场分页不完整，改按沪/深/北分区补采")
+            logger.info("  [巨潮公告] 全市场分页未闭合，改按沪/深/北分区补采")
             partitions.extend([
                 collect_partition("szse", "sz", "深市"),
                 collect_partition("sse", "sh", "沪市"),

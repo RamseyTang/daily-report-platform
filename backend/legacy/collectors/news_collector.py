@@ -424,6 +424,9 @@ class NewsCollector:
             fresh_count = 0
             used_cached_fallback = False
             cache_updated = False
+            fresh = []
+            transport_error = ""
+            transport_status = "not_attempted"
             try:
                 logger.info(f"  [{name}] 开始采集")
                 # 缓存是增量采集的种子，不是“当天永不再拉”的终止条件。
@@ -435,7 +438,10 @@ class NewsCollector:
                     try:
                         fresh = func()
                         fresh_count = len(fresh or [])
-                    except Exception:
+                        transport_status = "ok"
+                    except Exception as exc:
+                        transport_status = "failed"
+                        transport_error = f"{type(exc).__name__}: {exc}"[:240]
                         if not cached:
                             raise
                         logger.warning(f"  [{name}] 增量采集失败，保留已有缓存")
@@ -491,6 +497,10 @@ class NewsCollector:
                     if self.window_start.timestamp() <= ts <= self.window_end.timestamp()
                 )
                 latest_ts = max((ts for ts, _ in parseable), default=0)
+                fresh_in_window_count = sum(
+                    1 for item in fresh or []
+                    if _is_in_collection_window(item.get("pub_time", ""), self.window_start, self.window_end)
+                )
                 baseline = baselines.get(name, 0.0)
                 if not items:
                     status = "empty"
@@ -509,8 +519,22 @@ class NewsCollector:
                     status = "low"
                 channel_health = self._tradingeasy_health if name == "TradingEasy研报" else {}
                 if channel_health:
-                    status = str(channel_health.get("status") or status)
-                reason = str(channel_health.get("reason") or {
+                    collector_status = str(channel_health.get("status") or status)
+                    if (
+                        collector_status in {
+                            "auth_failed", "parser_failed", "network_error", "misconfigured",
+                        }
+                        and cached_count > 0
+                        and in_window_count > 0
+                    ):
+                        status = "degraded_cache"
+                    else:
+                        status = collector_status
+                reason = str((
+                    f"{channel_health.get('status')}:{channel_health.get('reason')}"
+                    if channel_health and status == "degraded_cache" else
+                    channel_health.get("reason") if channel_health else ""
+                ) or {
                     "empty": "no_items_returned",
                     "degraded_cache": "fresh_collection_failed_using_cache",
                     "unparseable": "items_missing_parseable_publish_time",
@@ -525,7 +549,13 @@ class NewsCollector:
                     "reason": reason,
                     "count": in_window_count,
                     "fetched_count": fresh_count,
-                    "fresh_count": in_window_count,
+                    "fresh_count": fresh_in_window_count,
+                    "available_in_window_count": in_window_count,
+                    "data_origin": "mixed" if cached and fresh else "cache" if cached else "fresh",
+                    "transport_status": transport_status,
+                    "transport_error": transport_error,
+                    "window_start": self.window_start.isoformat(),
+                    "window_end": self.window_end.isoformat(),
                     "unparseable_count": len(items) - len(parseable),
                     "total_available_count": len(items),
                     "cached_count": cached_count,
@@ -550,6 +580,8 @@ class NewsCollector:
                     "reason": "collection_exception",
                     "count": 0,
                     "fresh_count": fresh_count,
+                    "fetched_count": fresh_count,
+                    "transport_status": "failed",
                     "cached_count": cached_count,
                     "baseline_count": round(baselines.get(name, 0.0), 1),
                     "latest_pub_time": "",
@@ -703,13 +735,10 @@ class NewsCollector:
 
         fn = getattr(ak, func_name, None)
         if fn is None:
-            logger.debug(f"  [{source}] 当前 AkShare 缺少 {func_name}，跳过")
-            return []
-        try:
-            df = no_proxy_call(fn, timeout=10)
-        except Exception as e:
-            logger.debug(f"  [{source}] {func_name} 失败: {type(e).__name__} {e}")
-            return []
+            raise RuntimeError(f"AkShare collector unavailable: {func_name}")
+        # Preserve failed transport as a failed attempt, even when collect() can
+        # still supply valid cached research items.
+        df = no_proxy_call(fn, timeout=10)
         if df is None or df.empty:
             return []
 

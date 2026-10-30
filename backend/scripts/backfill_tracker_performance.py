@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -23,6 +22,7 @@ from app.models.stock_analysis import Recommendation  # noqa: E402
 from app.services import post_exit_review  # noqa: E402
 from tracker import position_tracker  # noqa: E402
 from tracker.position_tracker import PositionTracker  # noqa: E402
+from app.utils.file_lock import lock_file, unlock_file  # noqa: E402
 
 
 def _position_pct(text) -> float:
@@ -70,11 +70,11 @@ def _backup_inputs() -> str:
     if os.path.exists(positions_path):
         lock_path = f"{positions_path}.lock"
         with open(lock_path, "a+", encoding="utf-8") as lock_handle:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            lock_file(lock_handle)
             try:
                 shutil.copy2(positions_path, os.path.join(backup_dir, "positions.json"))
             finally:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                unlock_file(lock_handle)
     _prune_managed_backups(os.path.dirname(backup_dir))
     return backup_dir
 

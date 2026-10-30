@@ -1,0 +1,37 @@
+{
+  "schema_version": "tracker-gap-audit-v1",
+  "account_scope": "tracker",
+  "captured_at_utc": "2026-10-04T13:37:30.644666+00:00",
+  "source_hash": "c43fc520f03d9a8375fb2e8e202ab37665b812a912da538c705342e221ccc3dc",
+  "capture_is_atomic": false,
+  "historical_market_asof": null,
+  "position_count": 32,
+  "record_issues": [
+    {
+      "id": "002138_2026-06-03_2",
+      "code": "002138",
+      "name": "顺络电子",
+      "status": "closed",
+      "strategy_version": "",
+      "entry_date": "2026-06-03",
+      "exit_date": "2026-06-26",
+      "reason": "closed_contribution_missing",
+      "required_evidence": "Original snapshot executions, initial weight and all partial exits; do not substitute simple price return."
+    }
+  ],
+  "aggregate_reconciliation": {
+    "db_only_position_count": 0,
+    "json_only_position_count": 0,
+    "open_notes_malformed_count": 0,
+    "open_notes_mismatch_count": 0
+  },
+  "unresolved_evidence": [
+    "Actual fee ledger",
+    "Snapshot versus fill slippage reconciliation",
+    "Dividend and corporate-action reconciliation",
+    "Capital/cash-flow NAV denominator"
+  ],
+  "net_return_verified": false,
+  "trading_authorized": false,
+  "notice": "Collection time is not market time. Zero record issues does not establish complete net returns. No account writes."
+}

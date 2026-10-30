@@ -1,10 +1,22 @@
 from datetime import date, timedelta
 import json
+import pytest
+
+
+TEST_TODAY = date(2026, 9, 21)
+
+
+@pytest.fixture(autouse=True)
+def fixed_review_clock(monkeypatch):
+    from app.services import post_exit_review
+    from app.api import outcome
+    monkeypatch.setattr(post_exit_review, 'local_today', lambda: TEST_TODAY)
+    monkeypatch.setattr(outcome, 'local_today', lambda: TEST_TODAY)
 
 
 def _recent_monday() -> date:
-    """Keep fixed-session scenarios within the production 30-day review window."""
-    today = date.today()
+    """Use a known trading week, independent of holidays on the execution date."""
+    today = TEST_TODAY
     return today - timedelta(days=today.weekday() + 14)
 
 
@@ -170,7 +182,7 @@ def test_post_exit_review_skips_zero_reduce_events(app_module, db):
     from app.services import post_exit_review
 
     _reset(db)
-    exit_day = date.today() - timedelta(days=4)
+    exit_day = TEST_TODAY - timedelta(days=4)
     db.add(Position(
         id="noop_reduce_1",
         code="000008",
@@ -272,7 +284,7 @@ def test_post_exit_api_separates_cycles_from_partial_reductions(client, db):
     from app.models.post_exit_outcome import PostExitOutcome
 
     _reset(db)
-    day = date.today() - timedelta(days=2)
+    day = TEST_TODAY - timedelta(days=2)
     db.add_all([
         PostExitOutcome(
             source="tracker_closed", source_ref="cycle-1", code="000001",

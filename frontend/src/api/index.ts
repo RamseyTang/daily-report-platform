@@ -148,6 +148,14 @@ export const submitManualAITask = (id: number, output: any) =>
 export const applyManualAITask = (id: number, pushDingtalk = true) =>
   api.post(`/manual-ai/tasks/${id}/apply`, null, { params: { push_dingtalk: pushDingtalk } })
 export const cancelManualAITask = (id: number) => api.post(`/manual-ai/tasks/${id}/cancel`)
+export const recoverManualAITask = (id: number) => api.post(`/manual-ai/tasks/${id}/recover`)
+export const syncManualAIResearch = (id: number, data: { expected_revision: number; reason: string }) =>
+  api.post(`/manual-ai/tasks/${id}/research-sync`, data)
+export const getManualAINotification = (id: number) => api.get(`/manual-ai/tasks/${id}/notification`)
+export const prepareManualAINotification = (id: number, data: { request_id: string; reason: string }) =>
+  api.post(`/manual-ai/tasks/${id}/notification/prepare`, data)
+export const sendManualAINotification = (id: number, data: { batch_id: string; request_id: string; confirm_unknown: boolean; reason: string }) =>
+  api.post(`/manual-ai/tasks/${id}/notification/send`, data)
 
 // Snapshots
 export const getSnapshotDates = () => api.get('/snapshots')
@@ -162,6 +170,9 @@ export const getLogs = (params: any) => api.get('/logs', { params })
 
 // Live Trading
 export const getLiveAccount = () => api.get('/live-trading/account')
+export const getLiveAutomation = () => api.get('/live-trading/account/automation')
+export const updateLiveAutomation = (data: { paused: boolean; expected_version: number; reason: string }) =>
+  api.put('/live-trading/account/automation', data)
 export const initLiveAccount = (data: { initial_capital: number; name?: string }) =>
   api.post('/live-trading/account', data)
 export const executeLiveTrade = (data: {
@@ -181,6 +192,24 @@ export const getLiveTriggerCandidates = (status = 'active', limit = 100) =>
 export const getHealth = () => api.get('/health')
 export const getDiagnostics = () => api.get('/diagnostics')
 export const getTradingStatus = () => api.get('/trading-calendar/status')
+
+// Strategy measurement
+export const getTimingShadow = () =>
+  api.get('/strategy-metrics/timing-shadow', { params: { days: 120, limit: 500 } })
+export const getStrategyExperiments = (params: { days?: number; top_k?: number; window?: number } = {}) =>
+  api.get('/strategy-metrics/experiments', {
+    params: { days: params.days ?? 120, top_k: params.top_k ?? 20, window: params.window ?? 5 },
+  })
+export const getStrategyFeedback = (days = 90) =>
+  api.get('/strategy-metrics/feedback', { params: { days } })
+export const getStrategyReport = (params: { period?: string; top_k?: number; window?: number } = {}) =>
+  api.get('/strategy-metrics/report', {
+    params: {
+      period: params.period ?? 'monthly',
+      top_k: params.top_k ?? 20,
+      window: params.window ?? 5,
+    },
+  })
 
 // Phase C：收盘复盘
 export const triggerPhaseC = (params: { target_date?: string; push_dingtalk?: boolean } = {}) =>

@@ -1,0 +1,456 @@
+{
+  "position": {
+    "id": "002138_2026-06-03_2",
+    "entry_price": 47.79,
+    "initial_position_pct": 5.0,
+    "exit_price": 69.08,
+    "realized_pnl": 44.55,
+    "realized_account_contribution_pct": null,
+    "performance_confidence": "low",
+    "performance_basis": "terminal_exit_only"
+  },
+  "archives": [
+    {
+      "path": "backend\\legacy\\data\\positions.json",
+      "june5_notes": [
+        {
+          "date": "2026-06-05",
+          "action": "reduce",
+          "reason": "今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。",
+          "size": "3%",
+          "previous_position_pct": 5.0,
+          "new_position_pct": 3.0,
+          "reduced_position_pct": 2.0,
+          "execution_status": "executed"
+        }
+      ]
+    },
+    {
+      "path": "backend\\data\\archive\\reduce_invariant_20260714_184910\\positions.json",
+      "june5_notes": [
+        {
+          "date": "2026-06-05",
+          "action": "reduce",
+          "reason": "今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。",
+          "size": "3%"
+        }
+      ]
+    },
+    {
+      "path": "backend\\data\\archive\\tracker_performance_20260714_162751\\positions.json",
+      "june5_notes": [
+        {
+          "date": "2026-06-05",
+          "action": "reduce",
+          "reason": "今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。",
+          "size": "3%"
+        }
+      ]
+    },
+    {
+      "path": "backend\\data\\archive\\tracker_performance_20260714_185425\\positions.json",
+      "june5_notes": [
+        {
+          "date": "2026-06-05",
+          "action": "reduce",
+          "reason": "今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。",
+          "size": "3%"
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "date": "2026-06-05",
+      "action": "reduce",
+      "reason": "今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。",
+      "size": "3%",
+      "previous_position_pct": 5.0,
+      "new_position_pct": 3.0,
+      "reduced_position_pct": 2.0,
+      "execution_status": "executed"
+    },
+    {
+      "date": "2026-06-10",
+      "action": "reduce",
+      "reason": "TLVR/AI服务器电源链逻辑已连续兑现，今日涨停至61.23，已高于上修目标59.5；剩余仓位从3%降至1%，保留观察权同时锁定利润。；盘中触发：待卖条件满足：现价 61.52 >= 61.00",
+      "size": "剩余1%",
+      "ref_price": 61.52,
+      "previous_position_pct": 3.0,
+      "new_position_pct": 1.0,
+      "reduced_position_pct": 2.0,
+      "execution_status": "executed",
+      "entry_price_at_execution": 47.79,
+      "realized_pnl_pct_on_reduced_part": 28.7299,
+      "realized_account_contribution_pct": 0.5746
+    },
+    {
+      "date": "2026-06-11",
+      "action": "reduce",
+      "reason": "已超越原目标价，复盘明确要求按61元上方减仓，今日虽未触发但浮盈+21.99%且换手9.74%显示分歧加大，建议在61元上方将仓位降至约2%锁定大部分利润。；盘中触发：待卖条件满足：现价 58.34 >= 58.30",
+      "size": "2%",
+      "ref_price": 58.34,
+      "previous_position_pct": 1.0,
+      "new_position_pct": 1.0,
+      "reduced_position_pct": 0.0,
+      "execution_status": "noop",
+      "reconstruction_note": "目标仓位未低于当前仓位，没有实际减仓"
+    },
+    {
+      "date": "2026-06-17",
+      "action": "reduce",
+      "reason": "减仓/锁利优先；盘中触发：待卖条件满足：现价 61.57 >= 61.29",
+      "size": "剩余0-1%观察仓",
+      "ref_price": 61.57,
+      "previous_position_pct": 1.0,
+      "new_position_pct": 1.0,
+      "reduced_position_pct": 0.0,
+      "execution_status": "noop",
+      "reconstruction_note": "目标仓位未低于当前仓位，没有实际减仓"
+    },
+    {
+      "date": "2026-06-18",
+      "action": "reduce",
+      "reason": "AI服务器元件逻辑兑现充分，今日+8.53%、换手9.49%，已有大幅浮盈；高位继续锁利而不是扩大风险暴露。；盘中触发：待卖条件满足：现价 67.60 >= 66.00",
+      "size": "剩余0-1%观察仓",
+      "ref_price": 67.6,
+      "previous_position_pct": 1.0,
+      "new_position_pct": 1.0,
+      "reduced_position_pct": 0.0,
+      "execution_status": "noop",
+      "reconstruction_note": "目标仓位未低于当前仓位，没有实际减仓"
+    },
+    {
+      "date": "2026-06-22",
+      "action": "reduce",
+      "reason": "AI服务器元件逻辑继续被市场验证，但价格接近52周高位，PE/PB和拥挤度上升，继续锁定前期超额收益。；盘中触发：待卖条件满足：现价 72.32 >= 70.00",
+      "size": "剩余0-1%观察仓",
+      "ref_price": 72.32,
+      "previous_position_pct": 1.0,
+      "realized_pnl_pct_on_reduced_part": 51.3287,
+      "reported_previous_position_pct": 2.0,
+      "reconstruction_note": "历史记录仓位冲突，按生命周期顺序重建",
+      "new_position_pct": 1.0,
+      "reduced_position_pct": 0.0,
+      "execution_status": "noop"
+    },
+    {
+      "date": "2026-06-23",
+      "action": "reduce",
+      "reason": "盈利幅度已大，AI硬件主线虽未证伪但交易拥挤，先保护胜率和收益曲线。；盘中触发：待卖条件满足：现价 70.50 <= 70.80",
+      "size": "保留0.5%-1%观察仓",
+      "ref_price": 70.5,
+      "previous_position_pct": 1.0,
+      "new_position_pct": 0.5,
+      "realized_pnl_pct_on_reduced_part": 47.5204,
+      "reported_previous_position_pct": 2.0,
+      "reconstruction_note": "历史记录仓位冲突，按生命周期顺序重建",
+      "reduced_position_pct": 0.5,
+      "execution_status": "executed",
+      "entry_price_at_execution": 47.79,
+      "realized_account_contribution_pct": 0.2376
+    }
+  ],
+  "recommendations": [
+    {
+      "id": 9,
+      "run_id": 45,
+      "rec_type": "buy",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reason\": \"公司公告TLVR结构电感已在数据中心市场批量出售，直接对应AI服务器电源链需求；相比纯概念CPO股，事件更偏订单/出货验证，但今日涨幅已较大，必须等价格确认后执行。\", \"position_size\": \"轻仓5%\", \"position_pct\": 5, \"holding_type\": \"中线1-3月\", \"target_price\": 56.5, \"stop_loss\": 45.0, \"trigger_condition\": \"回踩48.0-49.0缩量企稳，或放量突破50.0且AI硬件/半导体资金继续流入\", \"invalidate_condition\": \"跌破45.0，或AI服务器电源链订单不及预期，或AI硬件板块连续两日明显退潮\", \"catalyst\": \"TLVR结构电感在数据中心市场批量出售，AI服务器电源链需求兑现\", \"related_news\": \"顺络电子：TLVR结构电感已在数据中心市场领域批量出售\", \"max_active_days\": 10, \"entry_price\": 48.85, \"candidate_status\": \"accepted\", \"watchlist_item_id\": \"watch_002138_2026-06-02_run45\", \"live_candidate_id\": 9}",
+      "created_at": "2026-06-02 19:47:18"
+    },
+    {
+      "id": 20,
+      "run_id": 46,
+      "rec_type": "hold",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"继续持有\", \"reason\": \"顺络已由待触发池买入，今日快照价47.8，略低于实盘均价和推荐价附近，但TLVR结构电感批量出货逻辑未被证伪，仍属于AI服务器电源链的订单验证标的。\", \"suggestion\": \"维持轻仓验证，不加仓；若放量收复49-50区间再提高信心，若跌破45或AI硬件板块连续退潮则执行退出纪律。\", \"target_price\": 56.5, \"stop_loss\": 45.0, \"urgency\": \"medium\", \"related_news\": \"AI硬件和算力设备主线延续，但高位股拥挤，需要顺络自身放量确认。\", \"current_price\": 47.8}",
+      "created_at": "2026-06-03 20:39:00"
+    },
+    {
+      "id": 26,
+      "run_id": 47,
+      "rec_type": "hold",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"继续持有\", \"reason\": \"今日快照价50.55，已收复49-50确认区间并显著跑赢市场，TLVR和AI服务器电源链逻辑得到价格验证。\", \"suggestion\": \"继续持有，维持目标56.5；保护位可上移至47.8附近，若AI硬件板块退潮或跌回成本区再降低仓位预期。\", \"target_price\": 56.5, \"stop_loss\": 45.0, \"urgency\": \"medium\", \"related_news\": \"沪电订单、半导体/PCB、AI硬件链继续强化。\", \"current_price\": 50.55}",
+      "created_at": "2026-06-04 20:25:06"
+    },
+    {
+      "id": 34,
+      "run_id": 48,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"建议减仓\", \"reduce_to\": \"3%\", \"reduce_reason\": \"今日涨停至55.61，距离目标56.5只剩约1.6%，TLVR/AI服务器电源链逻辑已经明显兑现，短线宜锁定部分利润。\", \"keep_reason\": \"AI服务器电源链中期逻辑仍在，保留底仓观察能否放量突破目标价并打开新空间。\", \"urgency\": \"medium\", \"exit_price\": 55.61}",
+      "created_at": "2026-06-05 19:23:21"
+    },
+    {
+      "id": 49,
+      "run_id": 49,
+      "rec_type": "hold",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"继续持有底仓\", \"logic_valid\": true, \"logic_reason\": \"TLVR/AI服务器电源链与今日PCB/电子布涨价主线同属AI硬件，逻辑继续增强；已减至剩余3%，风险可控。\", \"price_analysis\": \"55.66接近56.5原目标且换手16.8%，强但波动会加大。\", \"time_analysis\": \"前期减仓后保留底仓合理，等待是否打开新空间。\", \"news_impact\": \"AI服务器硬件材料涨价强化上游景气，对顺络有间接正反馈。\", \"suggestion\": \"继续底仓观察；若突破59.5可上修目标，否则跌破53.8锁定剩余利润。\", \"target_price\": 59.5, \"stop_loss\": 53.8, \"urgency\": \"low\", \"current_price\": 55.66}",
+      "created_at": "2026-06-08 20:09:42"
+    },
+    {
+      "id": 59,
+      "run_id": 50,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"锁定利润\", \"reduce_to\": \"剩余1%\", \"reduce_reason\": \"TLVR/AI服务器电源链逻辑已连续兑现，今日涨停至61.23，已高于上修目标59.5；剩余仓位从3%降至1%，保留观察权同时锁定利润。\", \"keep_reason\": \"AI硬件链仍强，保留极小底仓观察是否继续趋势加速。\", \"urgency\": \"high\", \"trigger_condition\": \"现价高于或站上 61.0 元\", \"counter_evidence\": \"若放量跌破58，说明高位兑现结束。\", \"exit_price\": 61.23}",
+      "created_at": "2026-06-09 17:54:37"
+    },
+    {
+      "id": 89,
+      "run_id": 52,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余1%\", \"reduce_reason\": \"前期涨幅已大且今日回落，尾仓用短线低点保护利润，跌破则继续降低风险敞口。\", \"urgency\": \"medium\", \"trigger_condition\": \"现价跌破54.30元\", \"exit_price\": 55.63}",
+      "created_at": "2026-06-11 21:54:41"
+    },
+    {
+      "id": 103,
+      "run_id": 53,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余1%或只留观察仓\", \"reduce_reason\": \"接近目标价且换手较高，主线虽未证伪但利润保护优先。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中价跌破54.30触发锁利；若反抽56.50上方但无法放量延续，也锁利至剩余1%。\", \"exit_price\": 56.16}",
+      "created_at": "2026-06-13 00:02:00"
+    },
+    {
+      "id": 118,
+      "run_id": 54,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余1%观察仓\", \"reduce_reason\": \"已接近56.50目标区，AI服务器电源链逻辑兑现到价格，若无法放量延续应锁定收益。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中价反抽56.50上方但无法放量延续，或跌破54.30。\", \"exit_price\": 56.16}",
+      "created_at": "2026-06-14 19:26:25"
+    },
+    {
+      "id": 135,
+      "run_id": 55,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余0-1%观察仓\", \"exit_price\": 61.29, \"reduce_reason\": \"AI服务器电源链逻辑已充分兑现，当前高于原目标区，锁定收益优先。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中冲高62.50不能站稳，或跌破58.50时减仓。\"}",
+      "created_at": "2026-06-16 18:05:14.103104"
+    },
+    {
+      "id": 157,
+      "run_id": 56,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余0-1%观察仓\", \"reduce_reason\": \"AI服务器元件逻辑兑现充分，今日+8.53%、换手9.49%，已有大幅浮盈；高位继续锁利而不是扩大风险暴露。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中价高于66.00继续减仓；若跌破63.50且不能快速收回，也减仓保护利润。\", \"account_scope\": \"tracker\", \"exit_price\": 66.52}",
+      "created_at": "2026-06-17 19:37:56.001861"
+    },
+    {
+      "id": 168,
+      "run_id": 57,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"剩余0-1%观察仓\", \"reduce_reason\": \"AI服务器元件逻辑继续被市场验证，但价格接近52周高位，PE/PB和拥挤度上升，继续锁定前期超额收益。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中价高于70继续减仓；若跌破67.50且不能收回也减仓。\", \"thesis_validation\": \"主线成立但进入兑现区。\", \"exit_price\": 71.16}",
+      "created_at": "2026-06-18 19:51:24.322520"
+    },
+    {
+      "id": 178,
+      "run_id": 58,
+      "rec_type": "hold",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"action\": \"维持既有锁利纪律\", \"thesis_validation\": \"AI元件/被动元件链条仍被存储和AI基建主线支撑，但当前浮盈约48.9%，已不是新增风险收益比最好的阶段。\", \"counter_evidence\": \"跌破67.50且不能快速收回，或AI硬件高位集体退潮。\", \"account_scope\": \"tracker\", \"current_price\": 71.16}",
+      "created_at": "2026-06-21 13:43:13.913413"
+    },
+    {
+      "id": 188,
+      "run_id": 59,
+      "rec_type": "reduce",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"reduce_to\": \"保留0.5%-1%观察仓\", \"reduce_reason\": \"盈利幅度已大，AI硬件主线虽未证伪但交易拥挤，先保护胜率和收益曲线。\", \"urgency\": \"medium\", \"trigger_condition\": \"盘中跌破70.80且5/15分钟不能快速收回，或冲高75.50附近放量滞涨时减仓锁利。\", \"account_scope\": \"tracker\", \"exit_price\": 73.44}",
+      "created_at": "2026-06-22 18:13:46.455588"
+    },
+    {
+      "id": 201,
+      "run_id": 60,
+      "rec_type": "sell",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"sell_reason\": \"顺络今日snapshot约66.10、跌停，已低于前次70.80锁利触发线；且系统里position_size显示剩余0%但仍为open，建议若仍有残余仓则清尾，若实际已无仓则归档关闭口径。\", \"urgency\": \"high\", \"trigger_condition\": \"若次日不能快速收回70.80，残余仓清尾；若实际仓位已为0，则关闭open记录避免继续进入复盘。\", \"account_scope\": \"tracker\", \"exit_price\": 66.1}",
+      "created_at": "2026-06-23 16:36:02.916564"
+    },
+    {
+      "id": 211,
+      "run_id": 61,
+      "rec_type": "sell",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"sell_reason\": \"系统已显示position_size为剩余0%，但状态仍为open。若实际已无仓应直接关闭记录；若仍有未同步残仓，收盘67.78仍未收回70.80，应清尾。\", \"urgency\": \"high\", \"trigger_condition\": \"实际仓位为0则关闭open记录；实际仍有残仓且次日不能收回70.80则清尾。\", \"account_scope\": \"tracker\", \"exit_price\": 67.78}",
+      "created_at": "2026-06-24 20:34:14.512079"
+    },
+    {
+      "id": 219,
+      "run_id": 62,
+      "rec_type": "sell",
+      "rec_json": "{\"code\": \"002138\", \"name\": \"顺络电子\", \"sell_reason\": \"系统position_size已显示剩余0%，但status仍为open。应关闭记录；若实际仍有未同步尾仓，今日收盘71.19已高于原目标，完成锁利。\", \"urgency\": \"high\", \"trigger_condition\": \"实际仓位为0则直接关闭open；如仍有尾仓，下一交易时段不低于70.00时退出，跌破68.00则风控退出。\", \"account_scope\": \"tracker\", \"exit_price\": 71.19}",
+      "created_at": "2026-06-25 19:11:52.057531"
+    }
+  ],
+  "june5_snapshots": [
+    {
+      "date": "2026-06-05",
+      "price": 55.61,
+      "quote_at": "2026-06-05 15:00:00",
+      "captured_at": "2026-06-05 19:17:57",
+      "source": "legacy_snapshot"
+    }
+  ],
+  "outcomes": [
+    {
+      "id": 9,
+      "rec_date": "2026-06-02",
+      "rec_type": "buy",
+      "execution_status": "executed",
+      "execution_date": "2026-06-03",
+      "execution_price": 47.79,
+      "execution_source": "positions",
+      "position_id": "002138_2026-06-03_2"
+    },
+    {
+      "id": 20,
+      "rec_date": "2026-06-03",
+      "rec_type": "hold",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 26,
+      "rec_date": "2026-06-04",
+      "rec_type": "hold",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 34,
+      "rec_date": "2026-06-05",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 49,
+      "rec_date": "2026-06-08",
+      "rec_type": "hold",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 59,
+      "rec_date": "2026-06-09",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 89,
+      "rec_date": "2026-06-11",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 103,
+      "rec_date": "2026-06-12",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 118,
+      "rec_date": "2026-06-14",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 135,
+      "rec_date": "2026-06-16",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 157,
+      "rec_date": "2026-06-17",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 168,
+      "rec_date": "2026-06-18",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 178,
+      "rec_date": "2026-06-21",
+      "rec_type": "hold",
+      "execution_status": "signal",
+      "execution_date": "2026-06-22",
+      "execution_price": 73.44,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 188,
+      "rec_date": "2026-06-22",
+      "rec_type": "reduce",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 201,
+      "rec_date": "2026-06-23",
+      "rec_type": "sell",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 211,
+      "rec_date": "2026-06-24",
+      "rec_type": "sell",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    },
+    {
+      "id": 219,
+      "rec_date": "2026-06-25",
+      "rec_type": "sell",
+      "execution_status": "signal",
+      "execution_date": null,
+      "execution_price": null,
+      "execution_source": "signal_review",
+      "position_id": null
+    }
+  ]
+}

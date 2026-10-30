@@ -11,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from legacy.collectors.range_52w import sanitize_52w
 from app.models.analysis import AnalysisRun, AnalyzedNews, AISummary
 from app.models.snapshot import StockSnapshot, DailyIndex
 from app.models.stock_analysis import Recommendation
@@ -152,13 +153,14 @@ def _save_snapshots(db: Session, snapshot: dict, target_date: date = None):
             "market_phase": str(data.get("market_phase") or default_meta["market_phase"]),
             "is_final": bool(data.get("is_final")) if has_final else default_meta["is_final"],
         }
+        range_info = sanitize_52w(data)
         batch.append({
             "date": today, "code": code, "name": data.get("name", ""),
             "price": data.get("price", 0), "change_pct": data.get("change_pct", 0),
             "volume": data.get("volume", 0), "turnover": data.get("turnover", 0),
             "mkt_cap": data.get("mkt_cap", 0), "pe": data.get("pe", 0),
-            "pb": data.get("pb", 0), "high_52w": data.get("high_52w", 0),
-            "low_52w": data.get("low_52w", 0), **item_meta,
+            "pb": data.get("pb", 0), "high_52w": range_info["high_52w"],
+            "low_52w": range_info["low_52w"], **item_meta,
         })
 
     if db.get_bind().dialect.name == "sqlite":
@@ -218,6 +220,7 @@ def _save_analysis(db: Session, run_id: int, analyzed_news: list, summary, risks
     db.query(AISummary).filter(AISummary.run_id == run_id).delete(synchronize_session=False)
     db.flush()
 
+    from app.services.scoring_terminal import AUDIT_FIELDS
     for news in analyzed_news:
         try:
             source_count = max(1, int(news.get("source_count") or 1))
@@ -231,7 +234,8 @@ def _save_analysis(db: Session, run_id: int, analyzed_news: list, summary, risks
             merged_sources=json.dumps(news.get("merged_sources") or [], ensure_ascii=False),
             source_count=source_count,
             pub_time=_parse_pub_time(news.get("pub_time")), url=news.get("url", ""),
-            score=news.get("score", 0), sector=news.get("sector", ""),
+            score=news.get("score"), sector=news.get("sector", ""),
+            scoring_metadata_json=json.dumps({key: news[key] for key in AUDIT_FIELDS if key in news}, ensure_ascii=False),
             sentiment=news.get("sentiment", ""), brief=news.get("brief", ""),
             market_direction=news.get("market_direction", ""),
             market_stance=news.get("market_stance", ""),

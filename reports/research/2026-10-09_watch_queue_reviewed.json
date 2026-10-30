@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-10-09T23:42:37+08:00",
+  "supplement_budget": 3,
+  "candidates": [
+    {
+      "id": "watch-300450", "code": "300450", "name": "先导智能", "base_score": 0,
+      "decision_at": "2026-10-09T23:42:37+08:00", "review_due_at": "2026-10-12T18:00:00+08:00", "expires_at": "2026-10-19T18:00:00+08:00", "disposition": "watch",
+      "thesis": "复核已有经营现金支撑与新合同增量兑现的区别。本记录仅登记旧审查遗留问题，不证明当前错价。",
+      "why_not_buy": "当前估值空间、新合同增量现金及新增风险尚未核验；历史技术分与后续上涨不构成买入证据。",
+      "source_ref": "reports/research/2026-10-09_missed_opportunity_review.md#先导智能；历史证据截止10月8日，本次仅复核待办",
+      "review_condition": "取得当前报价并核时间；测算估值，核合同收入、应收预收与毛利，以及审查后新增风险，再形成独立研究结论。",
+      "invalidation_condition": "订单延期、现金质量恶化或价格透支增长时否决升级；到期未补齐仍不交易。",
+      "checks": [{"field":"current_quote","required":true,"status":"missing"},{"field":"current_price_and_valuation","required":true,"status":"missing"},{"field":"contract_incremental_cash","required":true,"status":"missing"},{"field":"event_risk_review","required":true,"status":"missing"}], "events": []
+    },
+    {
+      "id": "watch-002487", "code": "002487", "name": "大金重工", "base_score": 0,
+      "decision_at": "2026-10-09T23:42:37+08:00", "review_due_at": "2026-10-12T18:00:00+08:00", "expires_at": "2026-10-19T18:00:00+08:00", "disposition": "watch",
+      "thesis": "复核海工交付与现金改善的可持续性，区分客户回款增加和采购付款减少。尚未完成当前估值。",
+      "why_not_buy": "缺当前价格估值与交付现金质量核验，旧高RSI提示不能因事后上涨追认买点。",
+      "source_ref": "reports/research/2026-10-09_missed_opportunity_review.md#大金重工；历史证据截止10月8日，本次仅复核待办",
+      "review_condition": "补出口订单验收、收付款节奏、资本开支与当前估值，核新增风险后再复核。",
+      "invalidation_condition": "交付延迟、汇率损失或付款回升侵蚀现金时否决升级；到期未补齐仍不交易。",
+      "checks": [{"field":"current_quote","required":true,"status":"missing"},{"field":"current_price_and_valuation","required":true,"status":"missing"},{"field":"delivery_cash_quality","required":true,"status":"missing"},{"field":"event_risk_review","required":true,"status":"missing"}], "events": []
+    },
+    {
+      "id": "watch-600276", "code": "600276", "name": "恒瑞医药", "base_score": 0,
+      "decision_at": "2026-10-09T23:42:37+08:00", "review_due_at": "2026-10-12T18:00:00+08:00", "expires_at": "2026-10-19T18:00:00+08:00", "disposition": "watch",
+      "thesis": "复核财务缺失及授权首付款协议与真实到账的差别；数据阻塞不等于投资论点已否决。",
+      "why_not_buy": "财务、资金与授权兑现证据不足；旧默认分不是实测中性，当前估值及风险未核。",
+      "source_ref": "reports/research/2026-10-09_missed_opportunity_review.md#恒瑞医药；历史证据截止10月8日，本次仅复核待办",
+      "review_condition": "取得有效财务及资金字段，核授权条款、到账和持续盈利，结合当前估值及新增风险再决定。",
+      "invalidation_condition": "授权不能兑现、持续盈利不足或估值无空间时否决升级；未补齐不交易。",
+      "checks": [{"field":"current_quote","required":true,"status":"missing"},{"field":"current_price_and_valuation","required":true,"status":"missing"},{"field":"finance_and_license","required":true,"status":"missing"},{"field":"money_flow","required":true,"status":"missing"},{"field":"event_risk_review","required":true,"status":"missing"}], "events": []
+    },
+    {
+      "id": "watch-600938", "code": "600938", "name": "中国海油", "base_score": 0,
+      "decision_at": "2026-10-09T23:42:37+08:00", "review_due_at": "2026-10-12T18:00:00+08:00", "expires_at": "2026-10-19T18:00:00+08:00", "disposition": "watch",
+      "thesis": "保留原审查中不按事后收益挑选的研究对照；经营因子强不自动证明低估。",
+      "why_not_buy": "尚无当前估值、油价敏感度及风险预算验证；原能源冲突与成本风险不能忽略。",
+      "source_ref": "reports/research/2026-10-09_missed_opportunity_review.md#中国海油；历史证据截止10月8日，本次仅复核待办",
+      "review_condition": "核实现售价、成本、资本开支及分红可持续性，建立油价情景估值并复核新增风险。",
+      "invalidation_condition": "油价下行或成本上升破坏现金及分红假设时否决升级；到期未补齐不交易。",
+      "checks": [{"field":"current_quote","required":true,"status":"missing"},{"field":"oil_sensitivity_and_valuation","required":true,"status":"missing"},{"field":"event_risk_review","required":true,"status":"missing"}], "events": []
+    }
+  ]
+}

@@ -413,7 +413,7 @@ def test_diagnostics_counts_missed_sell_execution_from_scoped_audit(
             "value": {
                 "audit_date": "2026-08-02", "status": "error",
                 "message": "检测到 tracker 待卖条件满足但未执行",
-                        "audit_completed": True, "audit_schema_version": 3,
+                "audit_completed": True, "audit_schema_version": diagnostics.TRIGGER_AUDIT_SCHEMA_VERSION,
                 "counts": {"triggered_but_not_executed": 0},
                 "scopes": {"tracker_buy": {}, "tracker_sell": {}},
                 "counts_by_scope": {
@@ -477,10 +477,11 @@ def test_diagnostics_distinguishes_audit_failure_from_evidence_warning(
     db.commit()
 
 
-def test_diagnostics_candidate_active_excludes_executed_and_expired():
+def test_diagnostics_candidate_active_excludes_executed_and_expired(monkeypatch):
     from app.services.trigger_monitor import is_live_candidate_active
+    from app.services import trigger_monitor
 
-    now = datetime.now()
+    now = datetime(2026, 9, 18, 16)
     active = SimpleNamespace(
         status="pending", lifecycle_status="watching", live_trade_id=None,
         candidate_valid_days=21, max_active_days=21, created_at=now - timedelta(days=2),
@@ -493,6 +494,10 @@ def test_diagnostics_candidate_active_excludes_executed_and_expired():
         status="pending", lifecycle_status="watching", live_trade_id=None,
         candidate_valid_days=3, max_active_days=3, created_at=now - timedelta(days=5),
     )
+
+    # This tests the active-state gate; calendar aging has its own tests.
+    ages = {active.created_at: 2, expired.created_at: 5}
+    monkeypatch.setattr(trigger_monitor, "_age_days", lambda created: ages[created])
 
     assert is_live_candidate_active(active) is True
     assert is_live_candidate_active(executed) is False
@@ -538,7 +543,10 @@ def test_diagnostics_counts_persisted_blocked_candidates(
 
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(
+        id=1, name="测试账户", initial_capital=100000, cash_balance=100000,
+        created_at=datetime.now() - timedelta(days=60),
+    ))
     db.add(LiveTriggerCandidate(
         account_id=1, code="000107", name="阻塞股", status="blocked",
         lifecycle_status=None, lifecycle_reason="规则待补",
@@ -569,7 +577,10 @@ def test_diagnostics_keeps_expired_unarchived_blocked_candidates_visible(
 
     db.query(LiveTriggerCandidate).delete()
     db.query(LiveAccount).delete()
-    db.add(LiveAccount(id=1, name="测试账户", initial_capital=100000, cash_balance=100000))
+    db.add(LiveAccount(
+        id=1, name="测试账户", initial_capital=100000, cash_balance=100000,
+        created_at=datetime.now() - timedelta(days=60),
+    ))
     db.add(LiveTriggerCandidate(
         account_id=1, code="000108", name="历史阻塞股", status="blocked",
         lifecycle_status="blocked", lifecycle_reason="触发但现金不足",
@@ -587,6 +598,36 @@ def test_diagnostics_keeps_expired_unarchived_blocked_candidates_visible(
     assert check["status"] == "warning"
     assert check["observed"]["blocked_live"] == 1
     assert check["details"]["terminal_history"]["blocked_history"] == 0
+
+
+def test_diagnostics_moves_pre_account_epoch_blocked_candidate_to_history(
+    client, db, auth_headers, monkeypatch,
+):
+    from app.api import diagnostics
+    from app.models.live_trading import LiveAccount, LiveTriggerCandidate
+
+    db.query(LiveTriggerCandidate).delete()
+    db.query(LiveAccount).delete()
+    db.add(LiveAccount(
+        id=1, name="重置后账户", initial_capital=100000, cash_balance=100000,
+        created_at=datetime.now(),
+    ))
+    db.add(LiveTriggerCandidate(
+        account_id=1, code="000109", name="重置前阻塞股", status="blocked",
+        lifecycle_status="blocked", created_at=datetime.now() - timedelta(days=30),
+    ))
+    db.commit()
+    monkeypatch.setattr(diagnostics.position_repo, "load_full", lambda: {
+        "open": [], "closed": [], "pending_sells": [], "execution_outbox": [],
+        "watchlist": [], "watchlist_archive": [],
+    })
+
+    response = client.get("/api/diagnostics", headers=auth_headers)
+    check = next(row for row in response.json()["data"]["checks"] if row["id"] == "trigger_candidates")
+
+    assert check["status"] == "ok"
+    assert check["observed"]["blocked_live"] == 0
+    assert check["details"]["terminal_history"]["blocked_history"] >= 1
 
 
 def test_diagnostics_snapshot_separates_tradable_coverage_from_holding_price(

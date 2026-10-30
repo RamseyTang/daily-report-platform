@@ -15,7 +15,6 @@ import re
 import threading
 import time
 import json
-import fcntl
 import uuid
 from datetime import date, datetime, time as dt_time, timedelta
 from math import floor, isfinite
@@ -42,6 +41,7 @@ from app.repositories import position_repo
 from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
 from app.services.live_trade_rules import infer_trade_bucket, strategy_buy_limit_error
 from app.utils.legacy_bridge import init_legacy_path
+from app.utils.file_lock import lock_file, unlock_file
 from app.utils.time_utils import local_now, local_now_iso, local_today
 from app.utils.trading_dates import (
     is_trading_day_safe,
@@ -319,6 +319,7 @@ def _record_quote_history(
             volume=_f(quote.get("volume")),
             source=str(quote.get("quote_source") or quote.get("source") or "trigger_monitor")[:30],
             sampled_at=datetime.fromtimestamp(float(now_ts)),
+            quote_at=_parse_provider_quote_time(quote.get("ts")),
         ))
 
 
@@ -391,9 +392,12 @@ def _minute_hold_confirmation(
     这个确认只依赖 trigger_monitor 自己轮询出来的候选股价格轨迹，不再依赖
     AKShare/东财分钟线；样本不足时宁愿 pending，不冒进自动买。
     """
-    text = str(rule.get("confirm_condition") or "")
-    if "分钟" not in text or not any(k in text for k in ("不破", "企稳", "站稳")):
+    raw_text = str(rule.get("confirm_condition") or "")
+    if "分钟" not in raw_text:
         return None
+    text = _normalize_minute_confirmation(raw_text)
+    if not text:
+        return False, "分钟确认无法规范化，已阻止自动成交", True
     minutes: list[int] = []
     m = re.search(r"(\d+)\s*/\s*(\d+)\s*分钟", text)
     if m:
@@ -439,6 +443,13 @@ def _minute_hold_confirmation(
         return False, f"分钟确认样本不足：已观察 {observed} / {max(minutes)} 分钟", True
     start = boundary_rows[-1]
     observed_rows = [start] + [row for row in rows if row[0] > start[0]]
+    start_at = datetime.fromtimestamp(start[0])
+    now_at = datetime.fromtimestamp(float(now_ts))
+    if not _same_trading_session(start_at, now_at) or any(
+        not _same_trading_session(start_at, datetime.fromtimestamp(row[0]))
+        for row in observed_rows
+    ):
+        return False, "分钟确认样本跨交易时段，已阻止自动成交", True
     gaps = [
         later[0] - earlier[0]
         for earlier, later in zip(observed_rows, observed_rows[1:])
@@ -452,7 +463,7 @@ def _minute_hold_confirmation(
             True,
         )
 
-    confirm_text = str(rule.get("confirm_condition") or "")
+    confirm_text = text
     floor_match = re.search(
         r"(?:不破|守住|不低于|企稳于|企稳|站稳)\s*(\d+(?:\.\d+)?)",
         confirm_text,
@@ -956,6 +967,17 @@ def _normalize_minute_confirmation(text: Any) -> str:
     if _SUPPORTED_MINUTE_CONFIRM_RE.fullmatch(clean):
         return clean
 
+    current_price_floor = re.fullmatch(
+        r"(?:连续\s*)?(\d+(?:\s*/\s*\d+)?)\s*分钟\s*"
+        r"(?:(?:现价|当前价|股价|价格)\s*)?"
+        r"(?:不低于|不小于|不少于|至少|大于等于|>=|≥)\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:元)?",
+        clean,
+    )
+    if current_price_floor:
+        minutes, price = current_price_floor.groups()
+        return f"连续{minutes.replace(' ', '')}分钟站稳{price}"
+
     prefixed = re.fullmatch(
         r"(?:放量\s*)?(?:突破|站上|重新站上)\s*(\d+(?:\.\d+)?)\s*(?:元)?\s*[，,；;]\s*(.+)",
         clean,
@@ -1103,8 +1125,13 @@ def _condition_semantic_issue(text: Any, *, allow_minute: bool = False) -> str:
     condition = _normalize_condition_text(text)
     if not condition:
         return "缺少明确条件"
-    if allow_minute and _SUPPORTED_MINUTE_CONFIRM_RE.fullmatch(condition):
-        return ""
+    if "分钟" in condition:
+        normalized_minute = _normalize_minute_confirmation(condition)
+        if not normalized_minute:
+            return "分钟确认无法规范化，不能降级为单点价格条件"
+        if allow_minute and _SUPPORTED_MINUTE_CONFIRM_RE.fullmatch(normalized_minute):
+            return ""
+        return "分钟确认只能作为结构化确认条件执行"
     clauses = _condition_clauses(condition)
     if len(clauses) > 1:
         for clause in clauses:
@@ -1878,6 +1905,11 @@ def _evaluate_structured_trigger_rule(
                 return False, f"已达突破价，但确认条件暂无法机器判定：{confirm_condition[:40]}", True
             if not hit:
                 return False, f"已达突破价，但确认条件未满足：{reason}", True
+            return (
+                True,
+                f"结构化突破规则满足：现价 {price:.2f} >= {breakout_price:.2f}；确认：{reason}",
+                True,
+            )
         return True, f"结构化突破规则满足：现价 {price:.2f} >= {breakout_price:.2f}", True
 
     if typ in ("pullback", "retest", "dip"):
@@ -1999,6 +2031,13 @@ def evaluate_trigger_candidate(
         "lifecycle_reason": "",
     }
 
+    if db is not None:
+        from app.services.scoring_terminal import exposure_block_reason
+        blocked = exposure_block_reason(db)
+        if blocked:
+            return {**base, "reason": blocked, "lifecycle_status": "blocked",
+                    "lifecycle_reason": blocked, "wait_reason": "unresolved_news_evidence", "retryable": True}
+
     def _missing_entry_confirmation() -> Optional[Dict[str, Any]]:
         evidence = str(item.get("evidence_level") or "").upper()
         if evidence in {"S1", "S2", "S3"} and volume_ratio <= 0:
@@ -2006,8 +2045,10 @@ def evaluate_trigger_candidate(
             return {
                 **base,
                 "reason": reason,
-                "lifecycle_status": "blocked",
+                "lifecycle_status": "watching",
                 "lifecycle_reason": reason,
+                "wait_reason": "volume_baseline_missing",
+                "retryable": True,
             }
         return None
 
@@ -2272,6 +2313,34 @@ def _evaluate_auto_stop_loss_candidate(
     }
 
 
+def _pending_sell_condition_hit(item, quote, *, volume_ratio=0.0, factor=None):
+    """Structured replacements are explicit; legacy text keeps its original parser."""
+    if "trigger_rule" in item:
+        init_legacy_path()
+        from tracker.pending_sell_rules import validate_price_rule
+
+        try:
+            rule = validate_price_rule(item["trigger_rule"])
+        except (ValueError, TypeError) as exc:
+            return False, f"待卖条件不可安全自动判定：{exc}", False
+        price = _f(quote.get("price"))
+        if not isfinite(price) or price <= 0:
+            return False, "缺少有效现价", False
+        value = rule["value"]
+        hit = price >= value if rule["operator"] == "gte" else price <= value
+        symbol = ">=" if rule["operator"] == "gte" else "<="
+        return hit, f"现价 {price:.2f} {symbol} {value:.2f}", True
+    condition = _normalize_condition_text(
+        item.get("trigger_condition") or _default_pending_sell_condition(item)
+    )
+    if not condition:
+        return False, "缺少参考卖价/触发条件，暂不自动卖出", False
+    issue = machine_condition_issue(condition, mode="trigger")
+    if issue:
+        return False, f"待卖条件不可安全自动判定：{issue}", False
+    return _condition_hit(condition, quote, volume_ratio=volume_ratio, factor=factor, mode="trigger")
+
+
 def evaluate_pending_sell_candidate(
     item: Dict[str, Any],
     quote: Dict[str, Any],
@@ -2287,14 +2356,24 @@ def evaluate_pending_sell_candidate(
     base = {
         "action": "pending",
         "reason": "",
+        "rule_status": "not_met",
         "price": price,
         "change_pct": change_pct,
         "volume_ratio": volume_ratio,
     }
 
+    if item.get("effective_at"):
+        effective_at = _parse_datetime(item["effective_at"])
+        quote_at = _parse_provider_quote_time(quote.get("ts"))
+        if not effective_at or not quote_at or quote_at < effective_at:
+            return {**base, "rule_status": "not_effective", "reason": "缺少规则生效后的可信行情时间"}
+
     auto_stop = _evaluate_auto_stop_loss_candidate(item, quote, volume_ratio=volume_ratio)
     if auto_stop is not None:
         return auto_stop
+
+    if max_days > 0 and age_days >= max_days:
+        return {**base, "rule_status": "expired", "reason": f"超过待卖有效期 {max_days} 个交易日，需人工复核"}
 
     if _is_true(item.get("execute_on_next_quote")):
         if price > 0:
@@ -2305,32 +2384,18 @@ def evaluate_pending_sell_candidate(
             }
         return {**base, "reason": "下一有效行情退出：现价缺失，等待刷新"}
 
-    if max_days > 0 and age_days >= max_days:
-        return {**base, "reason": f"超过待卖有效期 {max_days} 个交易日，需人工复核"}
-
-    trigger_condition = str(item.get("trigger_condition") or "").strip()
-    if not trigger_condition:
-        trigger_condition = _default_pending_sell_condition(item)
-    if not trigger_condition:
-        return {**base, "reason": "缺少参考卖价/触发条件，暂不自动卖出"}
-
-    trigger_condition = _normalize_condition_text(trigger_condition)
-    condition_issue = machine_condition_issue(trigger_condition, mode="trigger")
-    if condition_issue:
+    hit, reason, parsed = _pending_sell_condition_hit(
+        item, quote, volume_ratio=volume_ratio, factor=factor,
+    )
+    if not parsed:
         return {
             **base,
-            "reason": f"待卖条件不可安全自动判定：{condition_issue}",
+            "rule_status": "unparseable",
+            "reason": reason,
             "notify_warning": not bool(item.get("unparseable_notified")),
             "pending_update": {"unparseable_notified": True},
         }
 
-    hit, reason, parsed = _condition_hit(
-        trigger_condition,
-        quote,
-        volume_ratio=volume_ratio,
-        factor=factor,
-        mode="trigger",
-    )
     if hit:
         if item.get("early_exit_guard"):
             confirmations = list(dict.fromkeys(item.get("exit_guard_confirm_dates") or []))
@@ -2356,11 +2421,11 @@ def evaluate_pending_sell_candidate(
                 "reason": f"待卖条件连续 {required} 个交易日尾盘确认：{reason}",
                 "pending_update": update,
             }
-        return {**base, "action": "trigger", "reason": f"待卖条件满足：{reason}"}
+        return {**base, "action": "trigger", "rule_status": "met", "reason": f"待卖条件满足：{reason}"}
     if parsed:
         update = {"exit_guard_confirm_dates": []} if item.get("exit_guard_confirm_dates") else {}
         return {**base, "reason": f"待卖未触发：{reason}", "pending_update": update}
-    reason = reason or f"待卖条件暂无法机器判定：{trigger_condition[:60]}"
+    reason = reason or "待卖条件暂无法机器判定"
     return {
         **base,
         "reason": reason,
@@ -2824,9 +2889,17 @@ def upsert_live_trigger_candidate(
     row.invalidate_condition = watch_item.get("invalidate_condition", "")
     normalized_rule = normalize_trigger_rule(watch_item)
     row.trigger_rule_json = _json_dumps_compact(normalized_rule)
+    row.evidence_level = str(watch_item.get("evidence_level") or "unknown").strip().upper()
+    # Freeze the complete source context, including date anchors, top-level
+    # confirmations, volume/chase limits and future execution fields. Dedicated
+    # columns remain authoritative when evaluating the projection.
+    row.execution_constraints_json = _json_dumps_compact({**watch_item, "trigger_rule": normalized_rule})
+    row.execution_constraints_version = 1
     rule_issue = candidate_automation_issue(
         {**watch_item, "trigger_rule": normalized_rule}, normalized_rule,
     )
+    if row.evidence_level not in {"S1", "S2", "S3"}:
+        rule_issue = rule_issue or "候选证据等级未知，需从原研究候选重新确认"
     blocked = (
         str(watch_item.get("status") or "") == "blocked"
         or str(watch_item.get("lifecycle_status") or "") == "blocked"
@@ -2867,7 +2940,11 @@ def upsert_live_trigger_candidate(
 
 def _live_candidate_item(candidate: LiveTriggerCandidate) -> Dict[str, Any]:
     """Build the monitor input from the persisted live candidate without merging accounts."""
+    context = _json_loads_maybe(candidate.execution_constraints_json, default={})
+    if not isinstance(context, dict):
+        context = {}
     return {
+        **context,
         "code": candidate.code,
         "name": candidate.name,
         "ref_price": candidate.ref_price,
@@ -2881,7 +2958,9 @@ def _live_candidate_item(candidate: LiveTriggerCandidate) -> Dict[str, Any]:
         "candidate_valid_days": candidate.candidate_valid_days,
         "is_add_position": bool(candidate.is_add_position),
         "position_semantics_known": bool(candidate.position_semantics_known),
-        "created_at": candidate.created_at,
+        "evidence_level": candidate.evidence_level or "unknown",
+        "execution_constraints_known": bool(candidate.execution_constraints_version == 1 and context),
+        "created_at": context.get("created_at") or candidate.created_at,
     }
 
 
@@ -2891,7 +2970,26 @@ def _execute_live_buy(
     quote: Dict[str, Any],
     reason: str,
 ) -> Optional[LiveTrade]:
-    acc = db.query(LiveAccount).filter(LiveAccount.id == candidate.account_id).first()
+    # Also protect direct/internal callers; the lock is reentrant for monitor.
+    with live_account_write_lock():
+        return _execute_live_buy_unlocked(db, candidate, quote, reason)
+
+
+def _execute_live_buy_unlocked(db, candidate, quote, reason):
+    from app.services.live_automation import automation_block_reason, fresh_automation_account
+    from app.services.scoring_terminal import exposure_block_reason
+    blocked = automation_block_reason(db, candidate.account_id)
+    blocked = blocked or exposure_block_reason(db)
+    item = _live_candidate_item(candidate)
+    if not item["execution_constraints_known"] or item["evidence_level"] not in {"S1", "S2", "S3"}:
+        blocked = blocked or "候选执行约束或证据等级未知，需从原研究候选重新同步"
+    if blocked:
+        candidate.lifecycle_status = "blocked"
+        candidate.lifecycle_reason = blocked
+        candidate.archive_reason = blocked
+        # Pause is reversible and must not require rewriting the candidate rule.
+        return None
+    acc = fresh_automation_account(db, candidate.account_id)
     if not acc:
         candidate.status = "blocked"
         candidate.archive_reason = "实盘账户不存在"
@@ -3383,11 +3481,13 @@ def run_trigger_monitor_once(
             "live_triggered": 0,
         }
     lock_handle = None
+    process_lock_acquired = False
     try:
         os.makedirs(os.path.dirname(_PROCESS_LOCK_FILE), exist_ok=True)
         lock_handle = open(_PROCESS_LOCK_FILE, "a+", encoding="utf-8")
         try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lock_handle, blocking=False)
+            process_lock_acquired = True
         except BlockingIOError:
             return {
                 "skipped": True,
@@ -3420,7 +3520,8 @@ def run_trigger_monitor_once(
     finally:
         if lock_handle is not None:
             try:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                if process_lock_acquired:
+                    unlock_file(lock_handle)
             finally:
                 lock_handle.close()
         _run_lock.release()
@@ -3512,7 +3613,13 @@ def _run_trigger_monitor_once_unlocked(
     )
     live_blocked = 0
     for candidate in live_candidates:
-        issue = candidate_automation_issue(_live_candidate_item(candidate))
+        source_item = next((w for w in tracker_items if str(w.get("id") or "") == str(candidate.tracker_item_id or "") and str(w.get("code") or "") == candidate.code), None)
+        if source_item:
+            upsert_live_trigger_candidate(db, source_item, run_id=candidate.run_id)
+        projected = _live_candidate_item(candidate)
+        issue = candidate_automation_issue(projected)
+        if not projected["execution_constraints_known"] or projected["evidence_level"] not in {"S1", "S2", "S3"}:
+            issue = issue or "候选执行约束或证据等级未知，需从原研究候选重新同步"
         if not issue:
             continue
         reason = f"自动候选规则不可执行：{issue}"
@@ -3642,6 +3749,8 @@ def _run_trigger_monitor_once_unlocked(
                 "price": decision.get("price"),
                 "change_pct": decision.get("change_pct"),
                 "volume_ratio": decision.get("volume_ratio"),
+                "wait_reason": decision.get("wait_reason", ""),
+                "retryable": bool(decision.get("retryable", False)),
                 "trigger_rule_source": decision.get("trigger_rule_source", ""),
                 "max_chase_pct": decision.get("max_chase_pct"),
                 "max_chase_anchor": decision.get("max_chase_anchor"),
@@ -3727,6 +3836,7 @@ def _run_trigger_monitor_once_unlocked(
                 "price": decision.get("price"),
                 "change_pct": decision.get("change_pct"),
                 "volume_ratio": decision.get("volume_ratio"),
+                "rule_status": decision.get("rule_status"),
             },
         ):
             pending_sell_checked += 1
@@ -3780,6 +3890,15 @@ def _run_trigger_monitor_once_unlocked(
 
     tracker_item_by_id = {str(w.get("id") or ""): w for w in tracker_items}
     for candidate in live_candidates:
+        from app.services.live_automation import automation_block_reason
+        paused_reason = automation_block_reason(db, candidate.account_id)
+        if paused_reason:
+            candidate.lifecycle_status = "blocked"
+            candidate.lifecycle_reason = paused_reason
+            candidate.last_eval_json = _json_dumps_compact({"action": "pending", "reason": paused_reason, "automation_paused": True})
+            _mark_outcome_live_status(db, candidate, "blocked", paused_reason)
+            live_blocked += 1
+            continue
         quote = quote_map.get(candidate.code)
         if not quote:
             continue

@@ -31,7 +31,7 @@ def test_quant_topn_picks_and_excludes():
     details = [_item("600001", 30), _item("600002", 25, chg=9.9), _item("600003", 20, bucket="market_factor"),
                _item("600004", 18, name="*ST坏"), _item("600005", 15), _item("600006", 12),
                _item("600007", 11), _item("600008", 10), _item("600009", 9)]
-    res = quant_topn(details, existing_codes=["600005"], config={"top_n": 5})
+    res = quant_topn(details, existing_codes=["600005"], config={"top_n": 5, "sector_cap": 0})  # 同行业样本，关闭行业上限
     codes = [r["code"] for r in res["buy_recommendations"]]
     assert codes == ["600001", "600006", "600007", "600008", "600009"]
     ex = res["admission_stats"]["excluded"]

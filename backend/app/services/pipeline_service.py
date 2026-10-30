@@ -1165,6 +1165,17 @@ def run_full_pipeline(
 
             tracker.update_prices(snapshot)
 
+            # Phase 3 统一短线离场规则（量化模式，模拟盘按收盘价执行并记录原因）
+            try:
+                from app.services.quant_topn import is_quant_mode as _iqm
+                if _iqm(db):
+                    from app.services.short_strategy import apply_exit_rules, load_strategy
+                    _exits = apply_exit_rules(tracker, snapshot, analyzed_news, load_strategy(db))
+                    for _x in _exits:
+                        logger.info(f"  [策略离场] {_x['name']}({_x['code']}) @{_x['price']}: {_x['reason']}")
+            except Exception as e:
+                logger.warning(f"  统一离场规则执行失败（忽略）: {e}")
+
             # 先计算是否交易日，买卖都要共享这个判断
             today_is_trading = is_trading_day()
             next_td = next_trading_day()
@@ -1381,7 +1392,11 @@ def run_full_pipeline(
                     _top_n = int(_get_cfg(db, "admission.top_n") or 5)
                 except (TypeError, ValueError):
                     _top_n = 5
-                rec_result = quant_topn(_details, existing_codes=_existing, config={"top_n": _top_n}, factor_map=factor_map)
+                from app.services.short_strategy import load_strategy as _ls
+                _st = _ls(db)
+                _qcfg = {"top_n": _top_n, "position_pct": _st["position_pct"], "stop_loss_pct": _st["stop_loss_pct"],
+                         "sector_cap": _st["sector_cap"], "max_hold_days": _st["max_hold_days"]}
+                rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
             else:
                 rec_result = recommender.recommend_buys(

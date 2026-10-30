@@ -863,6 +863,16 @@ class PositionTracker:
             approved_position_size = ""
             lifecycle_status = "blocked"
             lifecycle_reason = "仓位必须是大于0的有限百分比，不能自动补成默认仓位"
+        elif isinstance(trigger_rule, dict) and trigger_rule.get("source") == "quant_topn":
+            # 统一短线策略：量化候选固定单票仓位（strategy.position_pct），不再叠加证据/风险预算缩仓
+            sizing = {
+                "requested_position_pct": round(requested_position_pct, 1),
+                "approved_position_pct": round(requested_position_pct, 1),
+                "stop_distance_pct": None,
+                "risk_budget_pct": None,
+                "position_adjustment_reason": "",
+            }
+            approved_position_size = self._format_position_pct(requested_position_pct)
         else:
             sizing = approve_initial_position(
                 requested_position_pct,

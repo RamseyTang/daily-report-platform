@@ -24,6 +24,8 @@ DEFAULTS = {
     "max_change_pct": 9.0,   # 当日涨幅 >=9% 视为追高/涨停买不进
     "min_score": 0.0,
     "gap_penalty": 4.0,      # 数据完全缺失时最多扣的分
+    "sector_cap": 2,         # 同一行业每日最多入选数
+    "max_hold_days": 10,
 }
 
 
@@ -109,7 +111,8 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
             "version": 1,
             "source": "quant_topn",
         },
-        "invalidate_condition": f"收盘跌破{stop}元",  # 10日时间退出由持仓规则处理（Phase 3）
+        "invalidate_condition": f"收盘跌破{stop}元",
+        "exit_plan": f"硬止损收盘-{cfg['stop_loss_pct']:g}%；涨超8%后自高点回撤4%止盈；最长持有{int(cfg.get('max_hold_days', 10))}个交易日；利空新闻离场",
         "quant_score": round(_num(item.get("_adj_score", item.get("score"))), 3),
         "raw_score": round(_num(item.get("score")), 3),
         "data_completeness": completeness.get("score"),
@@ -129,6 +132,7 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
     existing = {str(c) for c in existing_codes if c}
     excluded: Dict[str, int] = {}
     picks: List[Dict] = []
+    eligible: List[Dict] = []
     scored = []
     for item in details:
         item = dict(item)
@@ -146,8 +150,12 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
         if why:
             excluded[why] = excluded.get(why, 0) + 1
             continue
-        if len(picks) < int(cfg["top_n"]):
-            picks.append(build_rec(item, cfg))
+        eligible.append(item)
+    from app.services.short_strategy import apply_sector_cap
+    chosen, capped = apply_sector_cap(eligible, int(cfg["top_n"]), int(cfg.get("sector_cap") or 0))
+    picks = [build_rec(item, cfg) for item in chosen]
+    if capped:
+        excluded["sector_cap"] = len(capped)
     return {
         "buy_recommendations": picks,
         "market_view": "量化TopN模式：按新闻+行情综合分排序（数据缺口降权），模拟盘执行",

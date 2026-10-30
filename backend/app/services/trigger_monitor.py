@@ -2728,6 +2728,18 @@ def _mark_outcome_live_status(
     return len(rows)
 
 
+def _strategy_max_positions_reached(db, tracker, code: str, item: Dict[str, Any]) -> bool:
+    """统一短线策略：量化候选受同时持仓上限约束（加仓不受限）。"""
+    try:
+        rule = item.get("trigger_rule") if isinstance(item.get("trigger_rule"), dict) else {}
+        if item.get("is_add_position") or rule.get("source") != "quant_topn":
+            return False
+        from app.services.short_strategy import load_strategy, max_positions_reached
+        return max_positions_reached(tracker.get_open_positions(), str(code), load_strategy(db))
+    except Exception:
+        return False
+
+
 def _mark_outcome_archived(
     db: Session,
     *,
@@ -3772,6 +3784,9 @@ def _run_trigger_monitor_once_unlocked(
                     watchlist_item_id=str(item.get("id") or ""),
                     reason=decision["reason"],
                 )
+        elif decision["action"] == "trigger" and _strategy_max_positions_reached(db, tracker, code, item):
+            tracker_blocked += 1
+            logger.info(f"  [策略] {code} 已到价但同时持仓已达上限，暂不买入")
         elif decision["action"] == "trigger":
             result = tracker.trigger_watchlist_item(
                 item.get("id", ""),

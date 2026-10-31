@@ -17,7 +17,12 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Dict, Iterable, List, Optional
+
+from app.services.sentiment import is_veto
+
+logger = logging.getLogger(__name__)
 
 STRATEGY_DEFAULTS = {
     "position_pct": 10.0,
@@ -176,7 +181,7 @@ def negative_codes_from_news(analyzed_news: Iterable[Dict], positions: Iterable[
     for n in analyzed_news or []:
         if not isinstance(n, dict):
             continue
-        if str(n.get("sentiment") or "") not in ("利空", "negative", "bearish"):
+        if not is_veto(n.get("sentiment")):      # 规范值 利空/风险（含别名，见 app.services.sentiment）
             continue
         if _num(n.get("score")) < min_score:
             continue
@@ -196,10 +201,18 @@ def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[
     neg = (negative_codes_from_news(analyzed_news or [], positions, c["negative_news_min_score"])
            | set(sell_signal_codes or []) | set(extra_negative_codes or []))
     closed = []
+    from app.utils.time_utils import local_today
+    _today = str(local_today())[:10]
     for p in positions:
         code = str(p.get("code") or "")
+        if str(p.get("entry_date") or "")[:10] == _today:
+            continue        # p6 T+1：买入当日收盘不判离场（回测同样次日才可卖）
         q = (snapshot or {}).get(code) or {}
-        close = _num(q.get("price")) or _num(p.get("current_price"))
+        close = _num(q.get("price"))
+        if close <= 0:
+            close = _num(p.get("current_price"))
+            logger.warning(f"[离场判定] {p.get('name', '')}({code}) 收盘快照缺价，回退使用持仓存储价 {close}"
+                           f"（更新于 {p.get('last_updated') or p.get('current_price_at') or '未知'}），结果可能过时")
         d = exit_decision(p.get("entry_price"), close, p.get("highest_price"), p.get("days_held") or 0,
                           negative_news=code in neg, cfg=c, features=(features or {}).get(code))
         if not d:
@@ -267,18 +280,23 @@ def price_features(db, codes: Iterable[str], as_of, snapshot: Optional[Dict] = N
     as_of = str(as_of)[:10]
     for code in {str(c) for c in codes if c}:
         rows = db.execute(text(
-            "select date, high, low, close, adjustment_basis from stock_klines where code=:c and date<=:d "
+            "select date, high, low, close, adjustment_basis, change_pct from stock_klines where code=:c and date<=:d "
             "and is_active=1 order by date desc limit 150"), {"c": code, "d": as_of}).fetchall()
         by_d = {}
-        for d, h, l, cl, b in rows:
+        for d, h, l, cl, b, chg in rows:
             if not cl:
                 continue
             if d not in by_d or pri.get(b, 9) < by_d[d][3]:
-                by_d[d] = (h or cl, l or cl, cl, pri.get(b, 9))
-        snap_px = _num(((snapshot or {}).get(code) or {}).get("price"))
+                by_d[d] = (h or cl, l or cl, cl, pri.get(b, 9), chg)
+        snap = (snapshot or {}).get(code) or {}
+        snap_px = _num(snap.get("price"))
         if as_of not in by_d and snap_px > 0:
-            by_d[as_of] = (snap_px, snap_px, snap_px, 0)
-        bars = [by_d[d][:3] for d in sorted(by_d)][-120:]
+            by_d[as_of] = (snap_px, snap_px, snap_px, 0, snap.get("change_pct"))
+        seq = [by_d[d] for d in sorted(by_d)][-120:]
+        # p6：与回测同一复权算法（app.services.price_adjust），避免除权/送转跳空造成假破位/假涨幅
+        from app.services.price_adjust import adjust_factors
+        fac = adjust_factors([x[2] for x in seq], [x[4] for x in seq])
+        bars = [(x[0] * k, x[1] * k, x[2] * k) for x, k in zip(seq, fac)]
         f = compute_features(bars)
         if f:
             out[code] = f
@@ -361,11 +379,13 @@ def recent_negative_codes(db, items: Iterable[tuple], as_of, days: int, min_scor
     end = _date.fromisoformat(str(as_of)[:10])
     start = end - timedelta(days=int(days) * 7 // 5 + 2)
     rows = db.execute(text(
-        "select title, coalesce(brief,'') from analyzed_news where score>=:s and sentiment in ('利空','negative','bearish') "
+        "select title, coalesce(brief,''), sentiment from analyzed_news where score>=:s and coalesce(sentiment,'')<>'' "
         "and substr(coalesce(pub_time, created_at),1,10) between :a and :b"),
         {"s": float(min_score), "a": start.isoformat(), "b": end.isoformat()}).fetchall()
     out = set()
-    for title, brief in rows:
+    for title, brief, snt in rows:
+        if not is_veto(snt):
+            continue
         text_ = f"{title or ''} {brief}"
         for code, name in items:
             if code in text_ or (len(name) >= 2 and name in text_):

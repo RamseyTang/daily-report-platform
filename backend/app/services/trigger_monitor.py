@@ -2239,6 +2239,12 @@ def _evaluate_auto_stop_loss_candidate(
         return {**base, "reason": "自动止损待卖：止损价缺失，暂不触发"}
 
     now = local_now()
+    # p6 T+1：position_id = <code>_<entry_date>_<uuid>，买入当日不可卖（与回测一致）
+    _pid_parts = str(item.get("position_id") or "").split("_")
+    if len(_pid_parts) >= 3 and _pid_parts[1] == now.date().isoformat() and price <= stop_price:
+        return {**base, "reason": f"自动止损：现价 {price:.2f} <= 止损 {stop_price:.2f}，但当日买入受 T+1 限制，次一交易日执行"}
+    # p6：盘中 -8% 保险止损与回测口径一致——触价即卖（按触发时现价成交），不做连续确认
+    immediate = "保险止损" in str(item.get("exit_reason") or "")
     prev_hits = _continuous_stop_hits(item, now)
     quote_at = _parse_provider_quote_time(quote.get("ts")) or now
     last_quote_at = _parse_datetime(item.get("stop_guard_last_quote_at"))
@@ -2283,7 +2289,9 @@ def _evaluate_auto_stop_loss_candidate(
     }
 
     trigger_reason = ""
-    if hits >= required_hits:
+    if immediate:
+        trigger_reason = "盘中保险止损触价即卖（不做连续确认，与回测一致）"
+    elif hits >= required_hits:
         trigger_reason = f"连续 {hits}/{required_hits} 次低于止损"
     elif strong_volume:
         trigger_reason = f"跌破止损且盘中估算量比 {volume_ratio:.2f}x >= {volume_threshold:.2f}x"

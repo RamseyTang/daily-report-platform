@@ -97,8 +97,9 @@ def run_stock(code, S, ind, *, mode, start, end):
     return out
 
 
-def portfolio(orders, slots_fn, cal_pos):
-    """按信号日顺序（同日按新闻分降序）准入；占用 = 持仓 + 未成交挂单（同模拟盘 regime 槽位口径）。"""
+def portfolio(orders, slots_fn, cal_pos, sector_of=None, sector_cap=0):
+    """按信号日顺序（同日按新闻分降序）准入；占用 = 持仓 + 未成交挂单（同模拟盘 regime 槽位口径）。
+    p7 B6：sector_cap>0 时同时模拟生产的“同行业≤N”（行业来自 short_strategy.industry_map；无行业不限）。"""
     orders = sorted(orders, key=lambda t: (t["sig"], -t["score"], t["code"]))
     active, keep = [], []
     for t in orders:
@@ -106,6 +107,10 @@ def portfolio(orders, slots_fn, cal_pos):
         active = [a for a in active if a["end"] >= d]
         if any(a["code"] == t["code"] for a in active):
             continue
+        if sector_cap and sector_of:
+            sec = sector_of.get(t["code"], "")
+            if sec and sum(1 for a in active if sector_of.get(a["code"], "") == sec) >= sector_cap:
+                continue
         if len(active) < slots_fn(cal_pos[d]):
             keep.append(t)
             active.append(t)
@@ -170,8 +175,10 @@ def main():
                     "bad_runs_excluded": sorted(BAD_RUNS), "bad_dates_excluded": BAD_DATES,
                     "tuned_on_oos": "是：5/2 槽位、宽度45%、盘中-8% 是在 8692fac 的研究里同时看过 IS 与 OOS 后选定的；"
                                     "因此 2026-07..10 的 OOS 已不是真正样本外。干净留出期从 2026-11-02 开始（见 docs/MANUAL_AI.md）。",
-                    "not_modeled": ["行业上限 2 只", "分钟级止损确认（p6 起模拟盘保险止损也改为触价即卖）"]},
+                    "not_modeled": ["分钟级止损确认（p6 起模拟盘保险止损也改为触价即卖）"]},
            "results": []}
+    from app.services.short_strategy import industry_map
+    imap = industry_map()
     for setname, (arrays, _) in sets.items():
         for mode in ("news", "ind_veto", "ind"):
             if mode == "ind" and setname != "all_news":
@@ -186,8 +193,10 @@ def main():
                     if mode == "news" and not ind["pos"].any():
                         continue
                     T += run_stock(code, S, ind, mode=mode, start=s, end=e)
-                for slot_name, fn in (("无槽位限制", lambda si: 10 ** 6), ("好5/差2(含挂单)", lambda si: 5 if fav[si] else 2)):
-                    P = T if slot_name == "无槽位限制" else portfolio(T, fn, cal_pos)
+                for slot_name, fn, cap in (("无槽位限制", lambda si: 10 ** 6, 0),
+                                           ("好5/差2(含挂单)", lambda si: 5 if fav[si] else 2, 0),
+                                           ("好5/差2+同行业≤2", lambda si: 5 if fav[si] else 2, 2)):
+                    P = T if slot_name == "无槽位限制" else portfolio(T, fn, cal_pos, imap, cap)
                     m = stats(P, bench, cal_pos)
                     m.update(news_set=setname, mode=mode, period=pn, start=s, end=e, slots=slot_name)
                     res["results"].append(m)

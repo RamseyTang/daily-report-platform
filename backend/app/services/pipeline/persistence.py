@@ -29,7 +29,9 @@ from app.utils.quote_quality import is_trusted_quote_time_quality
 
 logger = logging.getLogger(__name__)
 
-MANUAL_OUTCOME_MODEL_NAME = "manual/codex"
+# 2026-10-31：新写入的手动归因用 manual/grok；历史 manual/codex 行保持原样（含 database.py v7 迁移字面量），不做展示映射。
+MANUAL_OUTCOME_MODEL_NAME = "manual/grok"
+LEGACY_MANUAL_OUTCOME_MODEL_NAMES = ("manual/codex",)
 
 
 def _quote_datetime(value) -> datetime | None:

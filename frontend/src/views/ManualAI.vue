@@ -233,7 +233,7 @@
                 type="info"
                 :closable="false"
                 style="margin-bottom:12px"
-                title="这里可以粘贴 Codex/人工分析出的 JSON。提交只保存草稿；应用才会真正写入系统。"
+                title="这里可以粘贴手动分析（人工/助手）得出的 JSON。提交只保存草稿；应用才会真正写入系统。"
               />
               <el-input
                 v-model="outputText"

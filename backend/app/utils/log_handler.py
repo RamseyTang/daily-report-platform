@@ -16,6 +16,14 @@ _PERSISTED_INFO_RE = re.compile(
     r"^\s*(?:\[(?:A|B|C)\d+/\d+\]|\[manual-ai\]|\[续跑\]|流程(?:启动|完成)|等待手动 AI)"
 )
 
+# DB 写日志失败计数（不再静默吞掉：写 stderr 并计数，可经 get_db_log_failures() 查询）
+_db_log_failures = 0
+
+
+def get_db_log_failures() -> int:
+    return _db_log_failures
+
+
 # 当前活跃的 run_id
 _current_run_id: Optional[int] = None
 
@@ -80,8 +88,14 @@ class DBLogHandler(logging.Handler):
                         db.commit()
                     finally:
                         db.close()
-                except Exception:
-                    pass  # 日志写入失败不影响主流程
+                except Exception as exc:  # 日志写入失败不影响主流程，但要可见
+                    global _db_log_failures
+                    _db_log_failures += 1
+                    try:
+                        import sys
+                        sys.stderr.write(f"[log_handler] task_logs 写入失败 #{_db_log_failures}: {exc!r}\n")
+                    except Exception:
+                        pass
 
         except Exception:
             self.handleError(record)
@@ -91,6 +105,9 @@ def setup_logging(session_factory=None):
     """配置全局日志"""
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
+    # 幂等：重复调用（API lifespan + CLI）不叠加 handler
+    if any(isinstance(h, DBLogHandler) for h in root_logger.handlers):
+        return root_logger
 
     # 控制台输出
     console_handler = logging.StreamHandler()

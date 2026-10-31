@@ -38,6 +38,9 @@ os.environ.pop("DRP_PAID_LLM_ENABLED", None)        # 本工具永不调用付�
 from app.utils.legacy_bridge import init_legacy_path  # noqa: E402
 init_legacy_path()
 from app.database import SessionLocal  # noqa: E402
+# 2026-10-31 p7 A3：CLI 跑 pipeline 时也挂 DB 日志 handler，否则 run 在 task_logs 中 0 行
+from app.utils.log_handler import setup_logging  # noqa: E402
+setup_logging(SessionLocal)
 from app.models.manual_ai import ManualAITask  # noqa: E402
 from app.models.analysis import AnalysisRun  # noqa: E402
 

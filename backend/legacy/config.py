@@ -65,26 +65,27 @@ MID_VALUE_THRESHOLD  = 6.5
 
 # ── 新闻采集配置 ─────────────────────────────────────────────
 # 东方财富财经新闻（AkShare）
+# p7：兜底默认值，已与 system_config news.* 实际值同步（2026-10-31）；运行时以 system_config 为准（legacy_bridge 覆盖）
 NEWS_SOURCES = {
-    "eastmoney_news":        True,   # 东方财富主题/个股快讯
-    "eastmoney_global_news": True,   # 东方财富7x24全局快讯
-    "eastmoney_breakfast":   True,   # 东方财富财经早餐
-    "ths_news":              True,   # 同花顺快讯
-    "cninfo_news":           True,   # 巨潮资讯快讯/公告
+    "eastmoney_news":        False,   # 东方财富主题/个股快讯
+    "eastmoney_global_news": False,   # 东方财富7x24全局快讯
+    "eastmoney_breakfast":   False,   # 东方财富财经早餐
+    "ths_news":              True ,   # 同花顺快讯
+    "cninfo_news":           True ,   # 巨潮资讯快讯/公告
     "cls_telegraph":         False,  # 旧直连接口已失效，默认停用
-    "announcement":          True,   # 上市公司公告
-    "research_report":       True,   # 研报摘要
-    "tradingeasy_report":    True,   # TradingEasy 登录后短线挖掘研报
-    "sina_rss":              True,   # 新浪财经RSS
-    "sina_global_news":      True,   # 新浪7x24全局快讯
-    "futu_news":             True,   # 富途快讯
-    "wallstreetcn":          True,   # 华尔街见闻
+    "announcement":          False,   # 上市公司公告
+    "research_report":       True ,   # 研报摘要
+    "tradingeasy_report":    True ,   # TradingEasy 登录后短线挖掘研报
+    "sina_rss":              True ,   # 新浪财经RSS
+    "sina_global_news":      False,   # 新浪7x24全局快讯
+    "futu_news":             False,   # 富途快讯
+    "wallstreetcn":          True ,   # 华尔街见闻
     "sse_announcements":     False,  # 旧接口已失效，已由巨潮公告覆盖
     "szse_announcements":    False,  # 旧接口已失效，已由巨潮公告覆盖
     "tushare_news":          False,  # Tushare新闻（需 Token 且开通 news 权限）
     # ── 国际财经API（需填写对应 API Key 才会生效）──
     "alpha_vantage_news": False,  # Alpha Vantage 全球财经新闻+情感分析
-    "finnhub_news":       False,  # Finnhub 全球市场新闻
+    "finnhub_news":       True ,  # Finnhub 全球市场新闻
 }
 
 # ── 外部新闻 API 密钥 ─────────────────────────────────────────

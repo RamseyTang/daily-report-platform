@@ -6,6 +6,29 @@ import os
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def load_backend_dotenv(path: str | None = None) -> bool:
+    """进程启动时尽早把 backend/.env 载入 os.environ（override=False，已有环境变量优先）。
+
+    pydantic 的 env_file 只填充 Settings，不写 os.environ；而 DRP_NOTIFICATIONS_ENABLED 等开关
+    由 os.getenv 读取（trading_mode.notifications_enabled）。原先只有 import legacy config 时才
+    load_dotenv，后端进程中可能晚于首次判断。测试（DRP_ENV_SECRETS=off）不读取真实 .env。
+    """
+    if os.getenv("DRP_ENV_SECRETS", "on").strip().lower() == "off":
+        return False
+    try:
+        from dotenv import load_dotenv
+    except Exception:  # pragma: no cover
+        return False
+    p = path or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    if not os.path.exists(p):
+        return False
+    load_dotenv(p, override=False)
+    return True
+
+
+load_backend_dotenv()
+
+
 class Settings(BaseSettings):
     RESEARCH_COMPLETED_WORK_BUDGET: int = 12
     model_config = SettingsConfigDict(

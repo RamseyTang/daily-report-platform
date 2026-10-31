@@ -66,6 +66,10 @@ EARN_FLIP = re.compile(r"扭亏|转亏|由盈转亏|首亏|预增|预减|预亏|
 CNINFO_KEY = re.compile(r"预案|报告书|问询函(?!.{0,6}回复)|立案|处罚|终止上市|退市|风险警示|中标|重大.{0,4}合同|回购(股份)?方案|"
                         r"减持计划|增持计划|增持.{0,4}(结果|完成)|解除限售|上市流通|停牌|复牌|业绩预告|业绩快报|获得.{0,8}(批|证)|"
                         r"临床|重大资产|控制权|吸收合并|收购报告")
+# p6 召回兜底：被“低优先级/超上限/例行公告”丢弃、但命中这些重要词的新闻必须送去逐条打分
+RESCUE_RE = re.compile(r"亏损|由盈转亏|转亏|首亏|预亏|预减|减持|冻结|问询函|立案|重整|退市|终止上市|风险警示|质押|违约|"
+                       r"处罚|被查|留置|破产|诉讼|仲裁|业绩大增|大增|预增|扭亏|(?<!评级)增持|回购|中标|重大合同")
+RESCUABLE = ("low_priority_", "over_hard_cap", "routine_announcement")
 CNINFO_WEAK = re.compile(r"法律意见|核查意见|律师|独立财务顾问|摘要|英文|修订稿|说明|声明|承诺|专户|注销完成")
 _NAMES_RX = None
 _NAMES_KEY = None
@@ -130,6 +134,10 @@ def _jac(a: set, b: set) -> float:
 
 def _text(news: Dict) -> str:
     return str(news.get("title") or "") + " " + str(news.get("content") or "")[:300]
+
+
+def _same_figures(a: set, b: set) -> bool:
+    return not a or not b or a == b
 
 
 def _yoy(s: str) -> List[float]:
@@ -216,9 +224,12 @@ def prefilter_with_stats(raw_news: List[Dict], max_items: int = 300, hard_cap: i
         threshold = 0.6 if ent else 0.8
         earn = "earnings" in hits or "earnings_big" in hits
         fuzzy_ok = bool(ent) or len(norm) >= 12   # 无主体的短标题只做精确去重，避免误合并
+        # p6：同主体业绩新闻只有在同比数字一致（或一方无数字）时才合并；口径不同（Q3 vs 前三季度）各自保留
+        yoy_t = set(_yoy(str(news.get("title") or "")))
         dup_of = next((ri for b, ri in bucket if (fuzzy_ok and _jac(bg, b) >= threshold)
                        or (ent and earn and ("earnings" in rows[ri]["hits"] or "earnings_big" in rows[ri]["hits"])
-                           and not (set(hits) - {"earnings", "earnings_big"}))), None)
+                           and not (set(hits) - {"earnings", "earnings_big"})
+                           and _same_figures(yoy_t, set(_yoy(str(rows[ri]["news"].get("title") or "")))))), None)
         if dup_of is not None:
             prev = rows[dup_of]
             # 同一事件保留信息更多的一条，层级取较高
@@ -247,10 +258,22 @@ def prefilter_with_stats(raw_news: List[Dict], max_items: int = 300, hard_cap: i
     top += rest[:room]
     for r in rest[room:]:
         dropped.append((r["news"], f"low_priority_{r['tier']}"))
+    rescued = []
+    keep_drop = []
+    pos_of = {id(n): i for i, n in enumerate(raw_news)}
+    for news, why in dropped:
+        if why.startswith(RESCUABLE) and RESCUE_RE.search(str(news.get("title") or "")):
+            rescued.append(dict(idx=pos_of.get(id(news), 10 ** 9), news=news, tier="R",
+                                weight=0.0, hits=["rescue:" + why]))
+        else:
+            keep_drop.append((news, why))
+    dropped[:] = keep_drop
+    top += rescued
     top.sort(key=lambda r: r["idx"])
     stats = {
         "cap": cap, "raised": raised, "must_keep": len(a), "unique": len(rows),
-        "kept_by_tier": {t: sum(1 for r in top if r["tier"] == t) for t in "ABC"},
+        "kept_by_tier": {t: sum(1 for r in top if r["tier"] == t) for t in "ABCR"},
+        "rescued": len(rescued),
         "reason": (f"必保留重大事件 {len(a)} 条超过基础上限 {max_items}，上限提高到 {cap}" if raised else ""),
     }
     for r in top:

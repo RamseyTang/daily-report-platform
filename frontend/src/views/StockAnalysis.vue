@@ -214,8 +214,8 @@ import {
   getManualAIModes,
   getStockAnalysisDetail,
   getStockAnalysisHistory,
+  searchStocks, getStockKlineHistory,
 } from '@/api'
-import api from '@/api'
 import StockChart from '@/components/stock/StockChart.vue'
 
 const stockCode = ref('')
@@ -284,7 +284,7 @@ const deleteGroup = async (group: any) => {
 const searchStock = async (query: string, cb: Function) => {
   if (!query || query.length < 1) { cb([]); return }
   try {
-    const res: any = await api.get('/stock/search', { params: { q: query, limit: 10 } })
+    const res: any = await searchStocks(query, 10)
     const items = (res.data || []).map((s: any) => ({
       ...s,
       value: s.code,
@@ -303,7 +303,7 @@ const onSelectStock = (item: any) => {
 
 const loadPriceHistory = async (code: string) => {
   try {
-    const res: any = await api.get(`/stock/${code}/history`, { params: { days: 60 } })
+    const res: any = await getStockKlineHistory(code, 60)
     priceHistory.value = res.data || []
   } catch {
     priceHistory.value = []

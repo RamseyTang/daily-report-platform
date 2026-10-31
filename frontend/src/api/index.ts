@@ -161,6 +161,9 @@ export const sendManualAINotification = (id: number, data: { batch_id: string; r
 export const getSnapshotDates = () => api.get('/snapshots')
 export const getSnapshot = (date: string, params?: any) => api.get(`/snapshots/${date}`, { params })
 export const getStockHistory = (code: string) => api.get(`/snapshots/stock/${code}`)
+// p7 B4：个股搜索/日K 历史统一走 api 层（原在 StockAnalysis.vue 直调）
+export const searchStocks = (q: string, limit = 10) => api.get('/stock/search', { params: { q, limit } })
+export const getStockKlineHistory = (code: string, days = 60) => api.get(`/stock/${code}/history`, { params: { days } })
 export const refreshSnapshot = (params: { code?: string; target_date?: string; include_indices?: boolean }) =>
   api.post('/snapshots/refresh', null, { params })
 export const getSnapshotRefreshStatus = () => api.get('/snapshots/refresh/status')

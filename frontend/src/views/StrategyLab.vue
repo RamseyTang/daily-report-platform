@@ -2,7 +2,7 @@
   <div class="strategy-lab">
     <div class="lab-toolbar">
       <div>
-        <h2>策略实验</h2>
+        <h2>策略实验 <small style="font-size:12px;font-weight:400;color:var(--el-text-color-secondary)">研究只读 · 不影响模拟盘下单</small></h2>
         <span>{{ report.start_date || '—' }} 至 {{ report.end_date || '—' }}</span>
       </div>
       <div class="lab-controls">

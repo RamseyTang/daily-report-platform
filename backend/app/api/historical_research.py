@@ -1,4 +1,7 @@
-"""Explicit research-only projections; routes never complete an original run."""
+"""Explicit research-only projections; routes never complete an original run.
+
+p7 D5：admin/CLI 专用（需 ADMIN_TOKEN），有意不做前端页面；见 docs/RESEARCH_BOUNDARY.md。
+"""
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session

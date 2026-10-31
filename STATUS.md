@@ -15,6 +15,12 @@
 - 手工 AI 精简格式新增可选 `ch`/`up` 字段（向后兼容），持久化到 scoring_metadata。
 - 策略开关 `strategy.supply_chain`（默认 off）。回测 `backtest_multihorizon.py --supply-chain`：OOS 5 日 b/c/d 均劣于直连基线，故**未启用**，未写库、无需回滚。
 
+## 2026-10-31 p7 平台整理（不改策略行为）
+- 新 outcome 归因 `manual/grok`（历史 `manual/codex` 保持原样）；CLI 跑 pipeline 也写 `task_logs`；`/api/health` 增加只读 `runtime_flags`
+- 持仓真源 positions.json（DB watchlist 退役）；新闻源以 system_config 为准；README 重写；研究边界见 `docs/RESEARCH_BOUNDARY.md`
+- 离场利空窗口统一：仅影子日志 `[影子离场]`（holdout 后评估）；trail_*/supply_chain 配置保留且关闭
+- 归档：`D:\A\_archive\20261031_p7_cleanup\`（.run 测试残留 109 个目录、空 app.db、weekend 隔离表导出副本）；备份 `D:\A\backups\20261031_plan_impl_pre\`
+
 ## 2026-10-31 大盘环境过滤 + 盘中保险止损（p5，已启用）
 - `strategy.regime_filter=slots`：等权指数>MA60 且站上MA60占比≥45%（当日收盘算、次日生效）→ 最多 5 仓，否则 2 仓；占用 = 持仓 + 待买池（含待成交回撤单）；只限制新开仓，不强制离场；数据缺失按 2 仓。状态写入 Phase B 日志和钉钉日报“市场观点”。
 - `strategy.intraday_hard_stop_pct=8`：按实际成交价 -8% 生成盘中自动止损待卖（原确认机制不变），原因“盘中-8%保险止损”；收盘 -6% / 破MA20 / 利空 / 5日到期不变。

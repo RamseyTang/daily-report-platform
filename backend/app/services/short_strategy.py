@@ -50,6 +50,7 @@ STRATEGY_DEFAULTS = {
     "near_high_pct": 0.0,            # 收盘距 20 日最高不足该百分比视为追高；0 = 不检查
     "negative_news_veto_days": 0,    # 近 N 个交易日个股利空一票否决；0 = 只看本次 run
     "exit_on_ma20_break": False,     # 收盘跌破 MA20 或 MA20 拐头 -> 离场
+    # p7 注：system_config 中 strategy.trail_enabled=off（2026-10-30 起移动止盈关闭，见 STATUS.md）；此处代码默认值不改，仅作兜底
     "trail_enabled": True,           # 移动止盈开关
     "regime_filter": "off",          # 大盘环境过滤：off / slots（环境差时减少新开仓槽位）
     "regime_index_ma": 60,
@@ -57,6 +58,7 @@ STRATEGY_DEFAULTS = {
     "regime_slots_favorable": 5,
     "regime_slots_unfavorable": 2,
     "intraday_hard_stop_pct": 0.0,   # 盘中保险止损（%，0=关闭，沿用 stop_loss 价作盘中硬止损）
+    # p7 注：供应链层保留但关闭——backtest_multihorizon.py --supply-chain 的 OOS 劣于直连基线（STATUS p4）
     "supply_chain": False,           # 供应链传导（Serenity 卡点）：额外候选 + 卡点加权 + 传导利空否决
     "supply_chain_boost": True,      # 卡点节点排序加权（仅 supply_chain 开启时生效）
     "supply_chain_min_weight": 0.5,  # 传导权重下限

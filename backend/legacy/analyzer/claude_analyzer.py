@@ -1,4 +1,5 @@
 """
+[p7] 付费 LLM 路径：永久停用（2026-10-30）。创建客户端前由 app.services.llm_guard.require_paid_llm 阻断；保留文件仅供历史参考。
 claude_analyzer.py
 调用 OpenAI 兼容中转接口完成资讯分析。
 

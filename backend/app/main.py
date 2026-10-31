@@ -137,7 +137,19 @@ app.include_router(api_router)
 # 健康检查
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "service": "daily-report-platform"}
+    return {
+        "status": "ok",
+        "service": "daily-report-platform",
+        # 只读运行开关（非密钥），便于核对 start.ps1 注入值与 Settings 默认值
+        "runtime_flags": {
+            "trigger_monitor": bool(settings.TRIGGER_MONITOR_ENABLED),
+            "daily_kline_sync": bool(settings.DAILY_KLINE_SYNC_ENABLED),
+            "factor_warmup": bool(settings.DAILY_KLINE_FACTOR_WARMUP_ENABLED),
+            "research_observer": bool(settings.RESEARCH_OBSERVER_ENABLED),
+            "notifications": os.getenv("DRP_NOTIFICATIONS_ENABLED", "") == "1",
+            "paid_llm": os.getenv("DRP_PAID_LLM_ENABLED", "") == "1",
+        },
+    }
 
 
 # 交易日历

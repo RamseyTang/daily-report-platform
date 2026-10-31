@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     ADMIN_TOKEN: str = ""
 
     # 盘中待触发监控：start.sh 默认打开；测试/手动运行不显式设置则关闭。
+    # 注意：windows/start.ps1 会把 TRIGGER_MONITOR/DAILY_KLINE_SYNC/RESEARCH_OBSERVER 默认设为 1；这里的 False 只对直接 uvicorn/测试生效。
     TRIGGER_MONITOR_ENABLED: bool = False
     TRIGGER_MONITOR_INTERVAL_SEC: int = 60
 

@@ -48,6 +48,10 @@ foreach ($port in @(8000, 5173)) {
     }
 }
 
+# p7 A4：以下是 Windows 启动时的“生效默认值”，与 app/config.py Settings 默认值（均为关闭）不同是有意的：
+#   TRIGGER_MONITOR_ENABLED=1(Settings False) / DAILY_KLINE_SYNC_ENABLED=1(False) / DAILY_KLINE_FACTOR_WARMUP_ENABLED=1(True)
+#   RESEARCH_OBSERVER_ENABLED=1(False，holdout 期保持开启，仅观察不交易)。已设环境变量时以环境变量为准。
+#   当前生效值可查 GET /api/health 的 runtime_flags。
 $env:TRIGGER_MONITOR_ENABLED = if ($env:TRIGGER_MONITOR_ENABLED) { $env:TRIGGER_MONITOR_ENABLED } else { "1" }
 $env:TRIGGER_MONITOR_INTERVAL_SEC = if ($env:TRIGGER_MONITOR_INTERVAL_SEC) { $env:TRIGGER_MONITOR_INTERVAL_SEC } else { "60" }
 $env:DAILY_KLINE_SYNC_ENABLED = if ($env:DAILY_KLINE_SYNC_ENABLED) { $env:DAILY_KLINE_SYNC_ENABLED } else { "1" }

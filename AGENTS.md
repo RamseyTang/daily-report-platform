@@ -21,6 +21,12 @@
 - 密钥只放 `backend/.env`，不进数据库和 git
 - `process.legacy_manual_gates=off`，`data_gaps.mode=downweight`
 
+## 数据真源（2026-10-31 p7）
+- 持仓/待买池/待卖：`backend/legacy/data/positions.json` 是唯一真源；DB `positions` 仅为镜像；DB `watchlist` 表已退役（0 行，不删表）。一致性检查：`backend\\.venv\\Scripts\\python.exe backend\\scripts\\audit_positions_consistency.py`（只读）
+- 新闻源开关：以 `system_config` 的 `news.*` 为准；`legacy/config.py` 与 `config_service` 默认值只是兜底
+- 归因：新写入的手动 outcome 记为 `manual/grok`；历史 `manual/codex` 行保持原样
+- CLI（`scripts/manual_ai.py`）运行的 pipeline 现在也写 `task_logs`
+
 ## 规则
 - 新增过滤/门禁前先用回测证明有效
 - 小步提交；`pytest` 通过才合并

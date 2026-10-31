@@ -63,7 +63,7 @@
             <span>系统配置</span>
           </template>
           <el-menu-item index="/config/data-sources">数据源配置</el-menu-item>
-          <el-menu-item index="/config/ai">AI配置</el-menu-item>
+          <el-menu-item index="/config/ai">AI配置（API已停用）</el-menu-item>
         </el-sub-menu>
         <el-menu-item index="/logs">
           <el-icon><Monitor /></el-icon>

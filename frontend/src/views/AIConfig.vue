@@ -2,8 +2,10 @@
   <div>
     <!-- AI API 配置 -->
     <div class="stat-card" style="margin-bottom:16px">
-      <h3 style="margin:0 0 16px">AI API 配置</h3>
-      <el-form label-width="120px" size="default">
+      <h3 style="margin:0 0 16px">AI API 配置（已停用）</h3>
+      <el-alert type="warning" :closable="false" style="margin-bottom:12px"
+        title="付费 LLM API 已永久停用（项目决定 2026-10-30），本区只读；所有分析走手动 AI 通道。" />
+      <el-form label-width="120px" size="default" disabled>
         <el-form-item label="API 地址">
           <el-input v-model="aiConfig.base_url" placeholder="当前使用 legacy/config.py 中的值" />
         </el-form-item>

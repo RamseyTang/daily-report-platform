@@ -1141,8 +1141,13 @@ class ManualScoringQualityError(ValueError):
     """p6：打分结果未通过严格校验（覆盖/理由/情绪/模板/扎堆）。"""
 
 
+def _db_for_focus():
+    from app.database import SessionLocal
+    return SessionLocal()
+
+
 def _enforce_strict_scoring(task, parsed) -> None:
-    """lean 打分任务：必须逐条显式打分（含理由与情绪），否则拒绝；_force_reason 非空时放行并记日志。"""
+    """lean 打分任务：must-score 条目（重要/利空关键词、关注股）必须显式打分（含理由与情绪），理由不得为空/模板化、分数不得扎堆，否则拒绝；_force_reason 非空时放行并记日志。"""
     if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
         return
     input_data = _json_loads(task.input_json, {}) or {}
@@ -1152,7 +1157,13 @@ def _enforce_strict_scoring(task, parsed) -> None:
     sources = StageCache(_stage_cache_path(task.run_id)).get("raw_news", []) or []
     if not sources:
         sources = [{"title": n.get("t")} for n in (input_data.get("news") or [])]
-    report = audit_scoring(parsed, sources)
+    from app.services.manual_ai_lean import load_focus_stocks
+    fdb = _db_for_focus()
+    try:
+        focus = load_focus_stocks(fdb)
+    finally:
+        fdb.close()
+    report = audit_scoring(parsed, sources, focus)
     if report["ok"]:
         return
     force = str(parsed.get("_force_reason") or "").strip()

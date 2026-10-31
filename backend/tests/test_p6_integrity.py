@@ -40,13 +40,28 @@ def test_default_score_cap_and_unknown_sentiment_rejected():
 def test_audit_reports_true_coverage_and_laziness():
     lazy = {"default_score": 3, "items": [{"i": 0, "s": 8, "snt": "利好", "b": "订单大增"}, {"i": 1, "s": 5}]}
     rep = audit_scoring(lazy, _src(4))
-    assert not rep["ok"] and rep["explicit"] == 2 and rep["coverage"] == 0.5
+    assert not rep["ok"] and rep["explicit"] == 2 and rep["coverage"] == 0.5 and rep["defaulted"] == 2
     assert rep["empty_reason"] == 1 and rep["missing_sentiment"] == 1
     boiler = {"items": [{"i": i, "s": 4.6, "snt": "中性", "b": "已筛读本条标题，不足以验证"} for i in range(40)]}
     rep2 = audit_scoring(boiler, _src(40))
     assert not rep2["ok"] and rep2["boilerplate"] == 40 and any("扎堆" in p for p in rep2["problems"])
     good = {"items": [{"i": i, "s": 3 + (i % 6), "snt": "中性", "b": "公司" + chr(0x4e00 + i * 7) + chr(0x4e10 + i * 3) + "订单变化"} for i in range(40)]}
     assert audit_scoring(good, _src(40))["ok"]
+
+
+def test_must_score_keywords_and_focus_stocks_only():
+    src = [{"title": "甲公司：控股股东拟减持2%"}, {"title": "乙股份签署日常经营合同"}, {"title": "例行：某基金分红公告"},
+           {"title": "国务院常务会议召开"}]
+    focus = [("600001", "乙股份")]
+    ok = {"default_score": 3, "items": [{"i": 0, "s": 6.8, "snt": "利空", "b": "大股东减持压制股价"},
+                                        {"i": 1, "s": 5.5, "snt": "中性", "b": "持仓股日常合同，金额小"}]}
+    rep = audit_scoring(ok, src, focus)
+    assert rep["ok"] and rep["must"] == 2 and rep["defaulted"] == 2 and rep["coverage"] == 0.5
+    miss = {"default_score": 3, "items": [{"i": 0, "s": 6.8, "snt": "利空", "b": "大股东减持压制股价"}]}
+    rep2 = audit_scoring(miss, src, focus)
+    assert not rep2["ok"] and rep2["must_missing"] == [1]
+    out = expand_lean_output(ok, src)
+    assert out["items"][3]["sentiment"] == "中性" and out["items"][3]["score"] == 3
 
 
 def test_adjust_factors_removes_split_gap():

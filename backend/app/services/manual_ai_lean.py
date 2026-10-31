@@ -21,7 +21,9 @@ COMPACT_KEYS = {
 }
 CONTENT_CHARS = 200
 MAX_DEFAULT_SCORE = 4.0          # p6：未列出条目的兜底分上限（只允许压低，不允许抬高）
-REQUIRED_COVERAGE = 1.0          # p6：预筛保留条目必须 100% 显式打分（含理由与情绪），否则拒绝提交（--force 除外）
+REQUIRED_COVERAGE = 0.0          # 用户 10-31 调整：不要求全部逐条；只有 must-score 条目必须显式打分
+MUST_SCORE_EXTRA_RE = re.compile(r"重大资产重组|并购重组|停牌|暴雷|\*ST|制裁|召回|爆炸|安全事故")
+_OLD_REQUIRED_COVERAGE_NOTE = 1.0          # p6：预筛保留条目必须 100% 显式打分（含理由与情绪），否则拒绝提交（--force 除外）
 CLUMP_SHARE = 0.5                # p6：同一分值占显式条目 >50%（且 >=30 条）视为扎堆
 BOILERPLATE_MIN = 3              # p6：同一理由文本出现 >=3 次视为模板化
 
@@ -40,12 +42,13 @@ RUBRIC = {
 
 LEAN_SCHEMA = {
     "rubric": RUBRIC,
-    "format": {"default_score": f"0-{MAX_DEFAULT_SCORE:g}，仅在 --force 时用于未列出的新闻；正常流程必须逐条列出全部新闻",
+    "format": {"default_score": f"0-{MAX_DEFAULT_SCORE:g}，未列出的例行新闻统一按此分、情绪=中性；must_score 列出的序号必须逐条打分",
                "items": [{"i": "新闻序号(int)", "s": "分数 0-10", "sec": "板块(可选)", "snt": "利好/利空/中性(可选)",
                           "b": "一句话摘要(可选)", "op": "操作建议(可选)", "r": "风险(可选)",
                           "ch": "供应链节点 chain/node，如 ai_compute/hbm (可选)", "up": "受益卡点股票代码列表，如 [\"688347\"] (可选)"}]},
     "rules": [
-        "必须逐条列出全部 count 条新闻（i 从 0 到 count-1），每条都要有 s、snt、b；缺任何一条提交会被拒绝",
+        "must_score 中的序号（命中重要/利空关键词，或涉及持仓/自选/待买池股票）必须逐条列出，且 s、snt、b 必填；缺一条提交即被拒绝",
+        "其余例行新闻可不列，由 default_score（≤4、中性）统一兜底；凡列出的条目同样须有 snt 和具体 b",
         "snt 只能是 利好/利空/中性/风险；b 写具体理由，不得用同一句套话批量填写",
         "每个 i 最多出现一次，范围 0..count-1",
         "分数含义：≥8 高价值（直接影响个股/板块且可交易），6.5-8 中价值，<6.5 低价值",
@@ -170,7 +173,8 @@ def expand_lean_output(output: Any, sources: List[Dict]) -> Any:
         for idx, src in enumerate(sources):
             if idx not in seen:
                 expanded.append({"index": idx, "score": float(default),
-                                 "brief": str(src.get("title") or "")[:40], "rule": "manual_default_score"})
+                                 "brief": str(src.get("title") or "")[:40], "sentiment": "中性",
+                                 "rule": "manual_default_score"})
     elif len(seen) != len(sources):
         raise ValueError(f"未提供 default_score 时必须覆盖全部 {len(sources)} 条，目前 {len(seen)} 条")
     out = {k: v for k, v in output.items() if k not in ("items", "default_score")}
@@ -198,7 +202,48 @@ def _norm_reason(text) -> str:
     return re.sub(r"[\s\W_0-9]+", "", str(text or ""))
 
 
-def audit_scoring(output: Any, sources: List[Dict]) -> Dict:
+def load_focus_stocks(db) -> List[Tuple[str, str]]:
+    """持仓（未平仓）、自选（未归档）、待买池（未归档）股票 [(code, name)]。读取失败返回空表。"""
+    from sqlalchemy import text
+    out = set()
+    sqls = [
+        "select code, name from positions where coalesce(status,'') not in ('closed','archived','deleted')",
+        "select code, name from watchlist where coalesce(status,'') not in ('closed','archived','removed','deleted','expired')",
+        "select code, name from live_trigger_candidates where coalesce(status,'') not in ('archived','cancelled','expired','invalid','deleted')",
+    ]
+    for q in sqls:
+        try:
+            for code, name in db.execute(text(q)).fetchall():
+                out.add((str(code or "").strip(), str(name or "").strip()))
+        except Exception:
+            continue
+    return sorted(out)
+
+
+def must_score_indices(sources: List[Dict], focus: Optional[List[Tuple[str, str]]] = None) -> Dict[int, str]:
+    """必须显式打分的条目 {index: 原因}：命中重要/利空关键词，或涉及持仓/自选/待买池股票。"""
+    from app.services.news_prefilter import RESCUE_RE
+    keys = []
+    for code, name in focus or []:
+        if code and re.fullmatch(r"\d{6}", code):
+            keys.append(code)
+        n = re.sub(r"^\*?ST", "", name or "")
+        if len(n) >= 2:
+            keys.append(n)
+    out = {}
+    for i, src in enumerate(sources or []):
+        t = str(src.get("title") or "")   # 只看标题，避免正文常见词把大部分新闻都划成必打
+        m = RESCUE_RE.search(t) or MUST_SCORE_EXTRA_RE.search(t)
+        if m:
+            out[i] = "关键词:" + m.group(0)
+            continue
+        hit = next((k for k in keys if k in t), None)
+        if hit:
+            out[i] = "关注股:" + hit
+    return out
+
+
+def audit_scoring(output: Any, sources: List[Dict], focus: Optional[List[Tuple[str, str]]] = None) -> Dict:
     """p6 严格校验：真实覆盖率（显式打分条目/总数）、空理由、缺情绪、模板化理由、分数扎堆。
     返回 {"ok": bool, "problems": [...], "warnings": [...], 统计...}。不修改 output。"""
     import collections
@@ -232,9 +277,20 @@ def audit_scoring(output: Any, sources: List[Dict]) -> Dict:
     top_score, top_n = (sc.most_common(1)[0] if sc else (None, 0))
     clump = bool(len(scores) >= 30 and top_n / len(scores) > CLUMP_SHARE)
     coverage = (len(idxs & set(range(total))) / total) if total else 1.0
+    must = must_score_indices(sources, focus)
+    must_missing = [i for i in sorted(must) if i not in idxs]
     problems, warnings = [], []
-    if coverage + 1e-9 < REQUIRED_COVERAGE:
-        problems.append(f"显式覆盖 {len(idxs)}/{total}（{coverage:.1%}），未逐条打分：{missing[:20]}{'…' if len(missing) > 20 else ''}")
+    if must_missing:
+        problems.append(f"必须逐条打分的 {len(must_missing)}/{len(must)} 条未列出（重要/利空关键词或关注股）："
+                        + "，".join(f"{i}({must[i]})" for i in must_missing[:15]) + ("…" if len(must_missing) > 15 else ""))
+    if output.get("default_score") is not None if isinstance(output, dict) else False:
+        try:
+            if float(output["default_score"]) > MAX_DEFAULT_SCORE:
+                problems.append(f"default_score {output['default_score']} 高于上限 {MAX_DEFAULT_SCORE:g}")
+        except (TypeError, ValueError):
+            problems.append("default_score 不是数字")
+    elif missing:
+        problems.append(f"未提供 default_score，且有 {len(missing)} 条未列出")
     if empty_reason:
         problems.append(f"{len(empty_reason)} 条缺理由 b：{empty_reason[:20]}")
     if no_sent:
@@ -250,6 +306,7 @@ def audit_scoring(output: Any, sources: List[Dict]) -> Dict:
     sent = collections.Counter(str(r.get("sentiment") or "") for r in rows)
     return {"ok": not problems, "problems": problems, "warnings": warnings, "total": total,
             "explicit": len(idxs), "coverage": round(coverage, 4), "missing": missing,
+            "must": len(must), "must_missing": must_missing, "defaulted": len(missing),
             "empty_reason": len(empty_reason), "missing_sentiment": len(no_sent),
             "boilerplate": sum(boiler.values()), "title_copy": title_copy,
             "score_hist": dict(sorted((str(k), v) for k, v in sc.items())), "sentiment_hist": dict(sent),

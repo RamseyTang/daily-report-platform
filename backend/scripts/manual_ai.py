@@ -81,10 +81,13 @@ def cmd_dump(db, task_id, out=None):
         from app.services.manual_ai_lean import RUBRIC, LEAN_SCHEMA
         data["rubric"] = RUBRIC                # 旧任务也带上当前规则
         data["output_schema"] = LEAN_SCHEMA
+        from app.services.manual_ai_lean import must_score_indices, load_focus_stocks
+        must = must_score_indices(_sources_for(db, t), load_focus_stocks(db))
+        data["must_score"] = [{"i": i, "why": w} for i, w in sorted(must.items())]
     with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     print(f"已导出 {out}（{os.path.getsize(out)/1024:.0f}KB，news={len(data.get('news') or [])} 条，lean={bool(data.get('lean'))}）")
-    print("要求：逐条列出全部新闻，每条 s/snt/b 必填；snt 只能是 利好/利空/中性/风险；评分按 rubric 五维加权。")
+    print(f"要求：must_score 中 {len(data.get('must_score') or [])} 条必须逐条打分（s/snt/b 必填）；其余例行新闻可用 default_score（≤4，中性）；snt 只能是 利好/利空/中性/风险；评分按 rubric 五维加权。")
 
 
 def _load_result(path):
@@ -105,8 +108,9 @@ def cmd_check(db, task_id, path, quiet=False):
     from app.services.manual_ai_lean import expand_lean_output, audit_scoring
     sources = _sources_for(db, t)
     expand_lean_output(json.loads(json.dumps(output)), sources)     # 格式/序号/分数/情绪标签/兜底分上限
-    rep = audit_scoring(output, sources)
-    print(f"显式覆盖 {rep['explicit']}/{rep['total']}（{rep['coverage']:.1%}）；缺理由 {rep['empty_reason']}；缺情绪 {rep['missing_sentiment']}；"
+    from app.services.manual_ai_lean import load_focus_stocks
+    rep = audit_scoring(output, sources, load_focus_stocks(db))
+    print(f"真实显式覆盖 {rep['explicit']}/{rep['total']}（{rep['coverage']:.1%}），兜底 {rep['defaulted']} 条；必须打分 {rep['must']} 条，缺 {len(rep['must_missing'])} 条；缺理由 {rep['empty_reason']}；缺情绪 {rep['missing_sentiment']}；"
           f"模板化 {rep['boilerplate']}；复制标题 {rep['title_copy']}；>=8 分 {rep['high']}；6.5-8 分 {rep['mid']}")
     print(f"分数分布 {rep['score_hist']}")
     print(f"情绪分布 {rep['sentiment_hist']}")

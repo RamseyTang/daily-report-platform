@@ -139,8 +139,9 @@ def news_links(news: Iterable[Dict], m: Optional[Dict] = None, min_score: float 
             continue
         if score < min_score:
             continue
-        snt = str(n.get("sentiment") or "")
-        side = "pos" if snt in ("利好", "positive", "bullish") else "neg" if snt in ("利空", "negative", "bearish") else ""
+        from app.services.sentiment import is_positive, is_veto
+        snt = n.get("sentiment")
+        side = "pos" if is_positive(snt) else "neg" if is_veto(snt) else ""
         if not side:
             continue
         links = propagate(f"{n.get('title') or ''} {n.get('brief') or ''}", m,

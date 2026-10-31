@@ -36,7 +36,7 @@ def regime_series(arrays, cal, bench):
 
 def earnings_events(con, names):
     rows = con.execute("select title, coalesce(pub_time, created_at), score from analyzed_news "
-                       "where score>=6.5 and sentiment='利好'").fetchall()
+                       "where score>=6.5 and coalesce(sentiment_norm, sentiment)='利好'").fetchall()
     ev = collections.defaultdict(dict)
     for t, ts, s in rows:
         if not t or not EARN.search(t):

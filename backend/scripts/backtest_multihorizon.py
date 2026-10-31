@@ -21,6 +21,11 @@ import argparse, collections, json, math, os, re, sqlite3, statistics
 import numpy as np
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import sys as _sys  # noqa: E402
+if HERE not in _sys.path:
+    _sys.path.insert(0, HERE)
+from app.services.sentiment import is_positive, is_veto  # noqa: E402  共享情绪规范（p6）
+from app.services.price_adjust import adjust_factors  # noqa: E402  共享复权（p6）
 OUT = os.path.join(HERE, "reports", "backtest")
 DB = os.path.join(HERE, "data", "daily_report.db")
 FEE = 0.0015
@@ -48,14 +53,7 @@ def rolling_max(x, n):
 
 def adjust_series(close, chg):
     """用 change_pct 修正除权/拆分跳空，返回后复权系数（最后一日=1）。"""
-    f = np.ones(len(close))
-    for i in range(1, len(close)):
-        raw = close[i] / close[i - 1] - 1 if close[i - 1] else 0.0
-        r = raw
-        if chg[i] is not None and not math.isnan(chg[i]) and abs(raw - chg[i] / 100) > 0.02:
-            r = chg[i] / 100
-        f[i] = f[i - 1] * (1 + r) / (1 + raw) if (1 + raw) else f[i - 1]
-    return f / f[-1]
+    return np.array(adjust_factors(list(close), list(chg)))
 
 
 def limit_pct(code, name=""):
@@ -110,16 +108,21 @@ def pullback_level(kind, ind, j, sig_high):
 
 
 # ───────────── 新闻 → 个股 ─────────────
-def build_news(con, names):
+def build_news(con, names, exclude=None):
+    """exclude(run_id, date) -> True 时丢弃该条（稳健性检验：剔除不可靠打分批次）。情绪走共享规范化。"""
     rows = con.execute(
-        "select title, coalesce(brief,''), substr(coalesce(content,''),1,300), coalesce(pub_time, created_at), score, sentiment "
-        "from analyzed_news where score>=6.5 and sentiment in ('利好','利空') and coalesce(pub_time,created_at)>='2026-03-01'").fetchall()
+        "select title, coalesce(brief,''), substr(coalesce(content,''),1,300), coalesce(pub_time, created_at), score, sentiment, run_id "
+        "from analyzed_news where score>=6.5 and coalesce(sentiment,'')<>'' and coalesce(pub_time,created_at)>='2026-03-01' "
+        "order by score desc").fetchall()
+    rows = [r for r in rows if is_positive(r[5]) or is_veto(r[5])]
+    if exclude is not None:
+        rows = [r for r in rows if not exclude(r[6], str(r[3])[:10])]
     seen, events = set(), []
     name_items = [(n, c) for n, c in names.items()]
     code_re = re.compile(r"(?<!\d)([036]\d{5})(?!\d)")
-    for title, brief, content, ts, score, sent in rows:
+    for title, brief, content, ts, score, sent, _rid in rows:
         d = str(ts)[:10]
-        key = (title, d)
+        key = (title, d, is_positive(sent))
         if key in seen:
             continue
         seen.add(key)
@@ -131,7 +134,7 @@ def build_news(con, names):
         if len(codes) > 5:      # 列表型/行业综述新闻，不视为个股新闻
             continue
         for c in codes:
-            events.append((c, d, float(score), "pos" if sent in POS else "neg"))
+            events.append((c, d, float(score), "pos" if is_positive(sent) else "neg"))
     return events, len(rows), len(seen)
 
 
@@ -346,7 +349,7 @@ def build_sc_events(con, start="2026-03-01"):
     m = load_map()
     rows = con.execute(
         "select title, coalesce(brief,''), coalesce(pub_time, created_at), score, sentiment, scoring_metadata_json "
-        "from analyzed_news where score>=6.5 and sentiment in ('利好','利空') and coalesce(pub_time,created_at)>=?",
+        "from analyzed_news where score>=6.5 and coalesce(sentiment_norm, sentiment) in ('利好','利空','风险') and coalesce(pub_time,created_at)>=?",
         [start]).fetchall()
     seen, out = set(), []
     for title, brief, ts, score, sent, meta in rows:
@@ -363,7 +366,7 @@ def build_sc_events(con, start="2026-03-01"):
         for c, l in links.items():
             if l["relation"] == "direct":
                 continue
-            out.append((c, d, float(score), "pos" if sent == "利好" else "neg", l["weight"], l["relation"], l["choke"]))
+            out.append((c, d, float(score), "pos" if is_positive(sent) else "neg", l["weight"], l["relation"], l["choke"]))
     return out, m
 
 

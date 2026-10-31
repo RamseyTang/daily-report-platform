@@ -1188,6 +1188,17 @@ def run_full_pipeline(
                             _xneg = set(_xneg or ()) | (_scn & {p.get("code") for p in _open})
                         except Exception as e:
                             logger.warning(f"  [供应链] 利空传导失败（忽略）: {e}")
+                    # p7 B5（D6 影子日志，仅记录不改离场）：若利空离场窗口与入场否决同为 negative_news_veto_days，
+                    # 会额外触发离场的持仓。holdout 结束后据此评估是否统一窗口。
+                    try:
+                        _wd = int(_scfg.get("negative_news_veto_days") or 0)
+                        if _open and _wd > 1:
+                            _shadow = recent_negative_codes(db, [(p.get("code"), p.get("name")) for p in _open], _asof, _wd,
+                                                            _scfg["negative_news_min_score"]) - set(_xneg or ())
+                            if _shadow:
+                                logger.warning(f"  [影子离场] 利空窗口={_wd}日时将额外离场（仅记录，未执行）: {sorted(_shadow)}")
+                    except Exception as e:
+                        logger.warning(f"  [影子离场] 计算失败（忽略）: {e}")
                     _exits = apply_exit_rules(tracker, snapshot, analyzed_news, _scfg, features=_feat,
                                               extra_negative_codes=_xneg)
                     for _x in _exits:

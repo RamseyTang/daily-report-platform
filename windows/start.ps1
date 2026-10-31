@@ -48,10 +48,10 @@ foreach ($port in @(8000, 5173)) {
     }
 }
 
-# p7 A4：以下是 Windows 启动时的“生效默认值”，与 app/config.py Settings 默认值（均为关闭）不同是有意的：
-#   TRIGGER_MONITOR_ENABLED=1(Settings False) / DAILY_KLINE_SYNC_ENABLED=1(False) / DAILY_KLINE_FACTOR_WARMUP_ENABLED=1(True)
-#   RESEARCH_OBSERVER_ENABLED=1(False，holdout 期保持开启，仅观察不交易)。已设环境变量时以环境变量为准。
-#   当前生效值可查 GET /api/health 的 runtime_flags。
+# p7 A4 (ASCII only: Windows PowerShell 5 reads BOM-less files as ANSI): effective Windows defaults below
+# intentionally differ from app/config.py Settings defaults (all off): TRIGGER_MONITOR=1, DAILY_KLINE_SYNC=1,
+# FACTOR_WARMUP=1, RESEARCH_OBSERVER=1 (kept on during holdout; observe only). An existing env var wins.
+# Check effective values via GET /api/health -> runtime_flags.
 $env:TRIGGER_MONITOR_ENABLED = if ($env:TRIGGER_MONITOR_ENABLED) { $env:TRIGGER_MONITOR_ENABLED } else { "1" }
 $env:TRIGGER_MONITOR_INTERVAL_SEC = if ($env:TRIGGER_MONITOR_INTERVAL_SEC) { $env:TRIGGER_MONITOR_INTERVAL_SEC } else { "60" }
 $env:DAILY_KLINE_SYNC_ENABLED = if ($env:DAILY_KLINE_SYNC_ENABLED) { $env:DAILY_KLINE_SYNC_ENABLED } else { "1" }

@@ -20,14 +20,33 @@ COMPACT_KEYS = {
     "ch": "supply_chain", "up": "supply_chain_codes",
 }
 CONTENT_CHARS = 200
+MAX_DEFAULT_SCORE = 4.0          # p6：未列出条目的兜底分上限（只允许压低，不允许抬高）
+REQUIRED_COVERAGE = 1.0          # p6：预筛保留条目必须 100% 显式打分（含理由与情绪），否则拒绝提交（--force 除外）
+CLUMP_SHARE = 0.5                # p6：同一分值占显式条目 >50%（且 >=30 条）视为扎堆
+BOILERPLATE_MIN = 3              # p6：同一理由文本出现 >=3 次视为模板化
+
+RUBRIC = {
+    "dimensions": [
+        {"key": "impact", "name": "市场影响面", "weight": 0.30, "desc": "对个股/板块盈利或估值的影响幅度与范围"},
+        {"key": "certainty", "name": "信号确定性", "weight": 0.25, "desc": "事实是否已发生/官方确认；传闻、预期、评论降分"},
+        {"key": "timeliness", "name": "时效性", "weight": 0.20, "desc": "是否首次披露、距发布时间、是否已被价格反映"},
+        {"key": "actionability", "name": "可操作性", "weight": 0.15, "desc": "能否落到具体 A 股标的并在短线内交易"},
+        {"key": "scarcity", "name": "信息稀缺性", "weight": 0.10, "desc": "是否独家/少见；重复转载、例行公告降分"},
+    ],
+    "formula": "s = 10 × Σ(维度得分0-1 × 权重)；≥8 高价值，6.5-8 中价值，<6.5 低价值",
+    "sentiment": "snt 必填：利好/利空/中性/风险。利空与风险会触发一票否决/离场；亏损、由盈转亏、减持、冻结、问询、立案、重整、退市风险等须标 利空 或 风险",
+    "reason": "b 必填：一句具体理由（写出受影响公司/板块与原因），禁止套话或复制标题",
+}
 
 LEAN_SCHEMA = {
-    "format": {"default_score": "0-10，未列出的新闻统一使用该分（建议 2-4）",
+    "rubric": RUBRIC,
+    "format": {"default_score": f"0-{MAX_DEFAULT_SCORE:g}，仅在 --force 时用于未列出的新闻；正常流程必须逐条列出全部新闻",
                "items": [{"i": "新闻序号(int)", "s": "分数 0-10", "sec": "板块(可选)", "snt": "利好/利空/中性(可选)",
                           "b": "一句话摘要(可选)", "op": "操作建议(可选)", "r": "风险(可选)",
                           "ch": "供应链节点 chain/node，如 ai_compute/hbm (可选)", "up": "受益卡点股票代码列表，如 [\"688347\"] (可选)"}]},
     "rules": [
-        "只需列出值得关注（建议 ≥6 分）或明显利空的新闻；其余由 default_score 覆盖",
+        "必须逐条列出全部 count 条新闻（i 从 0 到 count-1），每条都要有 s、snt、b；缺任何一条提交会被拒绝",
+        "snt 只能是 利好/利空/中性/风险；b 写具体理由，不得用同一句套话批量填写",
         "每个 i 最多出现一次，范围 0..count-1",
         "分数含义：≥8 高价值（直接影响个股/板块且可交易），6.5-8 中价值，<6.5 低价值",
         "最好在 b/sec 中写出受益公司名或板块，便于候选股匹配",
@@ -69,6 +88,7 @@ def build_lean_scoring_input(run_id: int, news: List[Dict], *, scoring_config: O
         "prefilter": prefilter_stats or {},
         "scoring_config": scoring_config or {},
         "output_schema": LEAN_SCHEMA,
+        "rubric": RUBRIC,
         "news": rows,
     }
 
@@ -90,6 +110,8 @@ def prepare_manual_scoring(db, run_id: int, raw_news: List[Dict], stage_cache) -
         import logging
         logging.getLogger(__name__).warning(f"[prefilter] {pstats.get('reason')}")
     stage_cache.set("raw_news_before_prefilter_count", len(raw_news))
+    if not stage_cache.get("raw_news_full"):
+        stage_cache.set("raw_news_full", list(raw_news))      # p6：保留预筛前全集，new-run 可完整重放
     stage_cache.set("raw_news", kept)
     stage_cache.set("prefilter_dropped", dropped_as_scored(dropped))
     stage_cache.set("prefilter_stats", stats)
@@ -113,7 +135,8 @@ def expand_lean_output(output: Any, sources: List[Dict]) -> Any:
     if not isinstance(items, list):
         raise ValueError("输出必须包含 items 数组")
     if default is None and not any(isinstance(r, dict) and "i" in r for r in items):
-        return output  # 旧完整格式：交给原有校验
+        _normalize_sentiments(items, key="sentiment")
+        return output  # 旧完整格式：交给原有校验（情绪已规范化）
     expanded, seen = [], set()
     for row in items:
         if not isinstance(row, dict):
@@ -138,9 +161,12 @@ def expand_lean_output(output: Any, sources: List[Dict]) -> Any:
             full["supply_chain_codes"] = up
         seen.add(idx)
         expanded.append(full)
+    _normalize_sentiments(expanded, key="sentiment")
     if default is not None:
         if type(default) not in (int, float) or not 0 <= default <= 10:
             raise ValueError("default_score 必须是 0..10 的数字")
+        if default > MAX_DEFAULT_SCORE:
+            raise ValueError(f"default_score 不得高于 {MAX_DEFAULT_SCORE:g}（兜底分只能压低，不能把未逐条审阅的新闻抬为中/高价值）")
         for idx, src in enumerate(sources):
             if idx not in seen:
                 expanded.append({"index": idx, "score": float(default),
@@ -150,3 +176,81 @@ def expand_lean_output(output: Any, sources: List[Dict]) -> Any:
     out = {k: v for k, v in output.items() if k not in ("items", "default_score")}
     out["items"] = sorted(expanded, key=lambda r: r["index"])
     return out
+
+
+def _normalize_sentiments(rows, key: str = "sentiment") -> None:
+    """情绪规范化（共享 app.services.sentiment）：已知别名转规范值并保留原值，未知值直接拒绝。"""
+    from app.services.sentiment import normalize
+    for r in rows or []:
+        if not isinstance(r, dict) or r.get(key) in (None, ""):
+            continue
+        raw = r[key]
+        try:
+            canon = normalize(raw, strict=True)
+        except ValueError as e:
+            raise ValueError(f"i={r.get('index', r.get('i'))} {e}") from None
+        if canon != raw:
+            r["sentiment_raw"] = raw
+        r[key] = canon
+
+
+def _norm_reason(text) -> str:
+    return re.sub(r"[\s\W_0-9]+", "", str(text or ""))
+
+
+def audit_scoring(output: Any, sources: List[Dict]) -> Dict:
+    """p6 严格校验：真实覆盖率（显式打分条目/总数）、空理由、缺情绪、模板化理由、分数扎堆。
+    返回 {"ok": bool, "problems": [...], "warnings": [...], 统计...}。不修改 output。"""
+    import collections
+    if isinstance(output, str):
+        output = json.loads(output)
+    total = len(sources or [])
+    items = output.get("items") if isinstance(output, dict) else output
+    items = [r for r in (items or []) if isinstance(r, dict)]
+    rows = []
+    for r in items:
+        full = {COMPACT_KEYS.get(k, k): v for k, v in r.items()}
+        if full.get("rule") == "manual_default_score":
+            continue
+        rows.append(full)
+    idxs = {r.get("index") for r in rows if type(r.get("index")) is int}
+    missing = [i for i in range(total) if i not in idxs]
+    empty_reason = [r.get("index") for r in rows if not str(r.get("brief") or r.get("core_logic") or "").strip()]
+    no_sent = [r.get("index") for r in rows if not str(r.get("sentiment") or "").strip()]
+    reasons = collections.Counter(_norm_reason(r.get("brief") or r.get("core_logic")) for r in rows)
+    boiler = {k: v for k, v in reasons.items() if k and v >= BOILERPLATE_MIN}
+    title_copy = 0
+    for r in rows:
+        i = r.get("index")
+        if type(i) is int and 0 <= i < total:
+            t = _norm_reason(sources[i].get("title"))
+            b = _norm_reason(r.get("brief"))
+            if b and t and (b == t or (len(b) >= 10 and b in t)):
+                title_copy += 1
+    scores = [r.get("score") for r in rows if isinstance(r.get("score"), (int, float))]
+    sc = collections.Counter(round(float(x), 1) for x in scores)
+    top_score, top_n = (sc.most_common(1)[0] if sc else (None, 0))
+    clump = bool(len(scores) >= 30 and top_n / len(scores) > CLUMP_SHARE)
+    coverage = (len(idxs & set(range(total))) / total) if total else 1.0
+    problems, warnings = [], []
+    if coverage + 1e-9 < REQUIRED_COVERAGE:
+        problems.append(f"显式覆盖 {len(idxs)}/{total}（{coverage:.1%}），未逐条打分：{missing[:20]}{'…' if len(missing) > 20 else ''}")
+    if empty_reason:
+        problems.append(f"{len(empty_reason)} 条缺理由 b：{empty_reason[:20]}")
+    if no_sent:
+        problems.append(f"{len(no_sent)} 条缺情绪 snt：{no_sent[:20]}")
+    if boiler:
+        top = sorted(boiler.items(), key=lambda kv: -kv[1])[:3]
+        problems.append(f"模板化理由 {sum(boiler.values())} 条（同一理由重复≥{BOILERPLATE_MIN} 次）：" +
+                        "；".join(f"{k[:20]}×{v}" for k, v in top))
+    if clump:
+        problems.append(f"分数扎堆：{top_score} 分占显式条目 {top_n}/{len(scores)}")
+    if title_copy and rows and title_copy / len(rows) > 0.3:
+        warnings.append(f"{title_copy}/{len(rows)} 条理由只是复制标题")
+    sent = collections.Counter(str(r.get("sentiment") or "") for r in rows)
+    return {"ok": not problems, "problems": problems, "warnings": warnings, "total": total,
+            "explicit": len(idxs), "coverage": round(coverage, 4), "missing": missing,
+            "empty_reason": len(empty_reason), "missing_sentiment": len(no_sent),
+            "boilerplate": sum(boiler.values()), "title_copy": title_copy,
+            "score_hist": dict(sorted((str(k), v) for k, v in sc.items())), "sentiment_hist": dict(sent),
+            "high": sum(1 for x in scores if x >= 8), "mid": sum(1 for x in scores if 6.5 <= x < 8)}

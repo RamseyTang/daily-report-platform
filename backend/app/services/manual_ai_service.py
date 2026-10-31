@@ -1137,6 +1137,31 @@ def list_tasks(
     return [task_to_dict(t, include_payload=False, compact=compact) for t in rows]
 
 
+class ManualScoringQualityError(ValueError):
+    """p6：打分结果未通过严格校验（覆盖/理由/情绪/模板/扎堆）。"""
+
+
+def _enforce_strict_scoring(task, parsed) -> None:
+    """lean 打分任务：必须逐条显式打分（含理由与情绪），否则拒绝；_force_reason 非空时放行并记日志。"""
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+        return
+    input_data = _json_loads(task.input_json, {}) or {}
+    if not (isinstance(input_data, dict) and input_data.get("lean")):
+        return
+    from app.services.manual_ai_lean import audit_scoring
+    sources = StageCache(_stage_cache_path(task.run_id)).get("raw_news", []) or []
+    if not sources:
+        sources = [{"title": n.get("t")} for n in (input_data.get("news") or [])]
+    report = audit_scoring(parsed, sources)
+    if report["ok"]:
+        return
+    force = str(parsed.get("_force_reason") or "").strip()
+    if force:
+        logger.warning(f"[manual-scoring] task {task.id} 强制提交（--force）：{force}；问题：{report['problems']}")
+        return
+    raise ManualScoringQualityError("打分未通过严格校验：" + "；".join(report["problems"]))
+
+
 def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     task = db.get(ManualAITask, task_id)
     if not task:
@@ -1148,6 +1173,8 @@ def submit_task(db: Session, task_id: int, output: Any) -> ManualAITask:
     _validate_task_run_for_write(db, task)
 
     parsed = _parse_output(output)
+    if task.task_type == TASK_PIPELINE_SCORING:
+        _enforce_strict_scoring(task, parsed)
     if task.status == "failed" and _has_active_replacement(db, task):
         raise ManualTaskStateConflictError("该失败任务已有替代任务，请使用最新任务")
     try:

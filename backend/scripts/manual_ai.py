@@ -1,24 +1,38 @@
 """手动 AI 通道命令行（backend 目录运行，零付费 API 调用）。
 
-  python scripts/manual_ai.py list                         列出待处理任务
-  python scripts/manual_ai.py dump TASK_ID [OUT.json]      导出任务输入（默认 manual_io/task_<id>_input.json）
-  python scripts/manual_ai.py check TASK_ID RESULT.json    只校验结果文件，不写库
-  python scripts/manual_ai.py submit TASK_ID RESULT.json   校验 + 提交 + 应用（推送钉钉；--no-push 关闭）
-  python scripts/manual_ai.py new-run [--from-run N]       用已有新闻缓存新建 run，生成打分任务（不联网采集）
-  python scripts/manual_ai.py continue RUN_ID              打分应用后继续 Phase B（行情+量化TopN，模拟盘；完成后推送日报）
+  python scripts/manual_ai.py list                          列出待处理任务
+  python scripts/manual_ai.py dump TASK_ID [OUT.json]       导出任务输入（含五维评分规则 rubric；默认 manual_io/task_<id>_input.json）
+  python scripts/manual_ai.py check TASK_ID RESULT.json     严格校验（不写库）：真实覆盖率、缺理由、缺情绪、模板化理由、分数扎堆；
+                                                            不通过时退出码 2
+  python scripts/manual_ai.py submit TASK_ID RESULT.json [--force "原因"]
+                                                            严格校验 + 提交 + 应用（推送钉钉；--no-push 关闭）。
+                                                            校验不通过或同日重复提交同一结果时拒绝，--force 必须写原因（记入 manual_io/force_log.jsonl）
+  python scripts/manual_ai.py new-run [--from-run N]        用已有新闻缓存新建 run（优先用预筛前全集 raw_news_full），生成打分任务
+  python scripts/manual_ai.py continue RUN_ID [--force "原因"]
+                                                            打分应用后继续 Phase B。若同日已用同一打分结果跑过 Phase B、或打分后配置变更，
+                                                            需要 --force "原因"
+规则见 docs/MANUAL_AI.md（p6 严格打分流程）。
 """
 import json
 import os
 import sys
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
-# 钉钉推送由 backend/.env 的 DRP_NOTIFICATIONS_ENABLED=1 控制（2026-10-31 用户批准开启）；
+# 钉钉推送由 backend/.env 的 DRP_NOTIFICATIONS_ENABLED=1 控制（2026-10-31 用户批准开启）
 # 临时不推送：命令后加 --no-push，或运行前设置环境变量 DRP_NOTIFICATIONS_ENABLED=0
 NO_PUSH = "--no-push" in sys.argv
 if NO_PUSH:
     sys.argv.remove("--no-push")
     os.environ["DRP_NOTIFICATIONS_ENABLED"] = "0"
+FORCE = None
+if "--force" in sys.argv:
+    _k = sys.argv.index("--force")
+    FORCE = (sys.argv[_k + 1] if _k + 1 < len(sys.argv) else "").strip()
+    del sys.argv[_k:_k + 2]
+    if not FORCE or FORCE.startswith("--"):
+        sys.exit("--force 必须写明原因，例如 --force \"新闻源故障，仅部分条目可审阅\"")
 os.environ.pop("DRP_PAID_LLM_ENABLED", None)        # 本工具永不调用付费 LLM
 
 from app.utils.legacy_bridge import init_legacy_path  # noqa: E402
@@ -33,7 +47,18 @@ IO_DIR = os.path.join(HERE, "manual_io")
 
 def _sources_for(db, task):
     from app.services.pipeline.cache import StageCache, _stage_cache_path
-    return StageCache(_stage_cache_path(task.run_id)).get("raw_news", []) or []
+    src = StageCache(_stage_cache_path(task.run_id)).get("raw_news", []) or []
+    if not src:   # 阶段缓存已清理时退回任务输入里的标题
+        data = json.loads(task.input_json or "{}")
+        src = [{"title": n.get("t")} for n in (data.get("news") or [])]
+    return src
+
+
+def _log_force(action, ident, problems):
+    os.makedirs(IO_DIR, exist_ok=True)
+    with open(os.path.join(IO_DIR, "force_log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "action": action, "id": ident,
+                            "reason": FORCE, "problems": problems}, ensure_ascii=False) + "\n")
 
 
 def cmd_list(db):
@@ -52,9 +77,14 @@ def cmd_dump(db, task_id, out=None):
     os.makedirs(IO_DIR, exist_ok=True)
     out = out or os.path.join(IO_DIR, f"task_{t.id}_input.json")
     data = json.loads(t.input_json or "{}")
+    if t.task_type == "pipeline_scoring" and data.get("lean"):
+        from app.services.manual_ai_lean import RUBRIC, LEAN_SCHEMA
+        data["rubric"] = RUBRIC                # 旧任务也带上当前规则
+        data["output_schema"] = LEAN_SCHEMA
     with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     print(f"已导出 {out}（{os.path.getsize(out)/1024:.0f}KB，news={len(data.get('news') or [])} 条，lean={bool(data.get('lean'))}）")
+    print("要求：逐条列出全部新闻，每条 s/snt/b 必填；snt 只能是 利好/利空/中性/风险；评分按 rubric 五维加权。")
 
 
 def _load_result(path):
@@ -63,28 +93,56 @@ def _load_result(path):
 
 
 def cmd_check(db, task_id, path, quiet=False):
+    """返回 (output, report)。report 为 None 表示非打分任务。"""
     t = db.get(ManualAITask, int(task_id))
     if not t:
         sys.exit("任务不存在")
     output = _load_result(path)
-    if t.task_type == "pipeline_scoring":
-        from app.services.manual_ai_lean import expand_lean_output
-        sources = _sources_for(db, t)
-        full = expand_lean_output(output, sources)
-        items = full.get("items") if isinstance(full, dict) else full
-        hi = sum(1 for r in items if isinstance(r.get("score"), (int, float)) and r["score"] >= 8)
+    if t.task_type != "pipeline_scoring":
         if not quiet:
-            print(f"校验通过：覆盖 {len(items)}/{len(sources)} 条，>=8 分 {hi} 条")
-    elif not quiet:
-        print("非打分任务：仅做 JSON 解析校验，提交时由系统完整校验")
-    return output
+            print("非打分任务：仅做 JSON 解析校验，提交时由系统完整校验")
+        return output, None
+    from app.services.manual_ai_lean import expand_lean_output, audit_scoring
+    sources = _sources_for(db, t)
+    expand_lean_output(json.loads(json.dumps(output)), sources)     # 格式/序号/分数/情绪标签/兜底分上限
+    rep = audit_scoring(output, sources)
+    print(f"显式覆盖 {rep['explicit']}/{rep['total']}（{rep['coverage']:.1%}）；缺理由 {rep['empty_reason']}；缺情绪 {rep['missing_sentiment']}；"
+          f"模板化 {rep['boilerplate']}；复制标题 {rep['title_copy']}；>=8 分 {rep['high']}；6.5-8 分 {rep['mid']}")
+    print(f"分数分布 {rep['score_hist']}")
+    print(f"情绪分布 {rep['sentiment_hist']}")
+    for w in rep["warnings"]:
+        print("提醒：" + w)
+    if rep["ok"]:
+        print("校验通过")
+    else:
+        for p in rep["problems"]:
+            print("不通过：" + p)
+    return output, rep
 
 
 def cmd_submit(db, task_id, path):
     from app.services.manual_ai_service import submit_task, apply_task
-    output = cmd_check(db, task_id, path)
+    from app.services import run_guard as rg
+    output, rep = cmd_check(db, task_id, path)
+    t = db.get(ManualAITask, int(task_id))
+    problems = list(rep["problems"]) if rep else []
+    run = db.get(AnalysisRun, t.run_id) if t and t.run_id else None
+    sc = rg.output_hash(output)
+    if rep is not None and run is not None:
+        dup = rg.duplicate_scoring(db, run.id, str(run.run_date), sc, "scored")
+        if dup:
+            problems.append(f"同一交易日 {run.run_date} 已提交过完全相同的打分结果：run {dup}")
+    if problems:
+        if not FORCE:
+            print("拒绝提交。如确需提交，请加 --force \"原因\"（会记录在 manual_io/force_log.jsonl 与日志）")
+            sys.exit(2)
+        _log_force("submit", int(task_id), problems)
+        if isinstance(output, dict):
+            output["_force_reason"] = FORCE
     submit_task(db, int(task_id), output)
     result = apply_task(db, int(task_id), push_dingtalk=not NO_PUSH)
+    if rep is not None and run is not None:
+        rg.record(db, run.id, str(run.run_date), "scored", rg.config_hash(db), sc, bool(FORCE and problems), FORCE or "")
     brief = {k: result.get(k) for k in ("run_id", "status", "phase", "total_news", "high_value", "mid_value")} if isinstance(result, dict) else result
     print("已应用：", json.dumps(brief, ensure_ascii=False, default=str))
 
@@ -106,9 +164,11 @@ def cmd_new_run(db, from_run=None):
     if from_run is None:
         from_run = db.query(func.max(AnalysisRun.id)).scalar()
     src = StageCache(_stage_cache_path(int(from_run)))
-    raw = src.get("raw_news")
+    raw = src.get("raw_news_full") or src.get("raw_news")     # p6：优先预筛前全集，避免二次预筛丢新闻
     if not raw:
         sys.exit(f"run {from_run} 的阶段缓存没有 raw_news，无法离线新建")
+    if not src.get("raw_news_full"):
+        print(f"注意：run {from_run} 缓存只有预筛后的 raw_news（{len(raw)} 条），预筛前被丢弃的新闻无法恢复")
     scoring = get_scoring_config_dict(db)
     run = AnalysisRun(id=int(db.query(func.max(AnalysisRun.id)).scalar() or 0) + 1, run_date=local_today(),
                       status="pending", trigger="manual_cli", strategy_version=settings.STRATEGY_VERSION,
@@ -117,7 +177,8 @@ def cmd_new_run(db, from_run=None):
     db.add(run)
     db.commit()
     dst = StageCache(_stage_cache_path(run.id))
-    for key in ("raw_news", "raw_news_collected_at", "raw_news_window_start", "raw_news_window_end", "news_source_health"):
+    dst.set("raw_news", raw)
+    for key in ("raw_news_collected_at", "raw_news_window_start", "raw_news_window_end", "news_source_health"):
         if src.get(key) is not None:
             dst.set(key, src.get(key))
     print(f"新建 run {run.id}（新闻取自 run {from_run} 缓存 {len(raw)} 条），执行 Phase A ...")
@@ -127,9 +188,20 @@ def cmd_new_run(db, from_run=None):
 
 def cmd_continue(db, run_id):
     from app.services.pipeline_service import run_full_pipeline
+    from app.services import run_guard as rg
     run = db.get(AnalysisRun, int(run_id))
     if not run or run.status != "paused":
         sys.exit(f"run {run_id} 不是 paused 状态（当前 {run.status if run else '不存在'}），请先提交打分结果")
+    problems = rg.continue_problems(db, run)
+    if problems:
+        for p in problems:
+            print("阻止：" + p)
+        if not FORCE:
+            print("如确需继续，请加 --force \"原因\"")
+            sys.exit(2)
+        _log_force("continue", int(run_id), problems)
+    rg.record(db, run.id, str(run.run_date), "phase_b", rg.config_hash(db), rg.scoring_hash(db, run.id),
+              bool(FORCE and problems), FORCE or "")
     run.status = "running"
     run.error_msg = None
     run.trigger = (run.trigger or "manual") + "+phase_b"
@@ -150,7 +222,9 @@ def main(argv):
         elif cmd == "dump":
             cmd_dump(db, *args)
         elif cmd == "check":
-            cmd_check(db, *args)
+            _, rep = cmd_check(db, *args)
+            if rep is not None and not rep["ok"]:
+                sys.exit(2)
         elif cmd == "submit":
             cmd_submit(db, *args)
         elif cmd == "new-run":

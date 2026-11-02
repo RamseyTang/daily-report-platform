@@ -132,3 +132,37 @@ API 等价：
 - 2026-04 至 10 月的新闻打分标准不一致（4/28–5/31 几乎全部 ≥6.5、run 151/152 模板化、158–162 情绪标签混乱），
   且 5/2 槽位、宽度 45%、盘中 -8% 是在看过 2026-07–10 结果后选定的，**这段不能再当样本外**。
 - **从 2026-11-02（含）起**，只用本节严格流程打分的数据作为干净留出期；在留出期累计 ≥30 笔模拟交易之前，不再调整策略参数。
+
+﻿## p8 补强（2026-11-03，新闻采集/打分流程；不改策略参数）
+
+### 1) must_score / 政策 must_keep 禁止静默兜底
+- `must_score` = 重要/利空关键词 ∪ **政策类 must_keep（prefilter hits 含 policy）** ∪ 持仓/自选/待买命中
+- `check` 若缺任一 must 条目 → 退出码 2，并写 `task_logs` WARNING；`submit` 拒绝，除非 `--force "原因"`（记入 force_log）
+- 不可用 `default_score`（≤4/中性）静默代替 must 条目
+
+### 2) 采集窗口连续（根因修复）
+- 根因：窗口曾锚定「上一 completed run 的 started_at」。166–170 为 `new-run` 复用早盘缓存（新闻止于 10-30 07:54）却在晚间 started_at，导致 171 从约 19:41 起采，漏掉 10-30 08:00–20:12
+- 现：`news_collection_cursor` 持久化上次成功采集的 `window_end`；下次从该时刻减 30 分钟起采（重叠+去重）。无 cursor 时回退旧逻辑
+- 仅真实 `collect` 推进 cursor；`new-run --from-run` 不推进
+
+### 3) 政策 → 受益板块（默认仅报告）
+- 透明关键词表：`app/services/policy_beneficiary.py`（互换便利/回购增持再贷款/座谈会+资本市场/平准/汇金/稳市/印花税/两融等 → 券商/证券/非银金融/保险/金融科技）
+- `dump` 对命中条目加 `bsec` 提示；输出可带 `bsec`；写入 `scoring_metadata_json.beneficiary_sectors`
+- 配置 `news.policy_beneficiary_affects_selection` 默认 off：不改 `AnalyzedNews.sector` 主值，不影响 Phase B 选股；on 时才把受益板块拼进 sector 供聚合/观察
+
+### 4) 周一 08:30 盘前政策打分
+
+命令序列（供定时助手照做；排练务必加 `--no-push`）：
+
+1. `cd backend`
+2. `.venv\Scripts\python.exe scripts\manual_ai.py preopen --no-push`
+3. `.venv\Scripts\python.exe scripts\manual_ai.py dump TASK_ID`
+4. 人工打分得到 RESULT.json
+5. `.venv\Scripts\python.exe scripts\manual_ai.py check TASK_ID RESULT.json`
+6. `.venv\Scripts\python.exe scripts\manual_ai.py submit TASK_ID RESULT.json --no-push`（正式推送时去掉 `--no-push`，且需 `DRP_NOTIFICATIONS_ENABLED=1`）
+
+说明：
+- 不跑 Phase B、不建订单、不占收盘 `run_guard` 的 `scored`/`phase_b`；使用 `preopen_scored`
+- 钉钉标题示例：盘前政策打分（周一 08:30）（关键政策+受益板块、持仓/待买利空≥6.5、一句盘面）
+- 收盘流程对同日 preopen 已打分标题去重并保留原分；利空照常进入既有否决/离场窗口
+- 非交易日拒绝

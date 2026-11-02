@@ -102,24 +102,34 @@ _NEWS_STAGE_DEPENDENT_KEYS = (
 
 
 def _news_collection_window(db: Session, run: AnalysisRun, now: datetime = None) -> tuple[datetime, datetime]:
-    """Anchor the incremental news window to a completed prior run."""
+    """Incremental news window: continuous from last successful collection end.
+
+    Prefer the durable news_collection_cursor (last collect window_end - overlap).
+    Fall back to previous completed run started_at - 30m (legacy) when no cursor.
+    Cap lookback at 7 days; default 72h when nothing prior exists.
+    """
     window_end = now or local_now()
-    previous_started_at = (
-        db.query(AnalysisRun.started_at)
-          .filter(
-              AnalysisRun.id < run.id,
-              AnalysisRun.status == "completed",
-              AnalysisRun.started_at.isnot(None),
-              AnalysisRun.started_at <= window_end,
-          )
-          .order_by(desc(AnalysisRun.started_at))
-          .limit(1)
-          .scalar()
-    )
-    if previous_started_at:
-        window_start = previous_started_at - timedelta(minutes=30)
+    from app.services.news_collection_cursor import get_last_window_end, OVERLAP_MINUTES
+    cursor_end = get_last_window_end(db)
+    if cursor_end is not None and cursor_end <= window_end:
+        window_start = cursor_end - timedelta(minutes=OVERLAP_MINUTES)
     else:
-        window_start = window_end - timedelta(hours=72)
+        previous_started_at = (
+            db.query(AnalysisRun.started_at)
+              .filter(
+                  AnalysisRun.id < run.id,
+                  AnalysisRun.status == "completed",
+                  AnalysisRun.started_at.isnot(None),
+                  AnalysisRun.started_at <= window_end,
+              )
+              .order_by(desc(AnalysisRun.started_at))
+              .limit(1)
+              .scalar()
+        )
+        if previous_started_at:
+            window_start = previous_started_at - timedelta(minutes=30)
+        else:
+            window_start = window_end - timedelta(hours=72)
     return max(window_start, window_end - timedelta(days=7)), window_end
 
 
@@ -904,6 +914,11 @@ def run_full_pipeline(
             stage_cache.set("raw_news_collected_at", time.time())
             stage_cache.set("raw_news_window_start", news_window_start.isoformat(timespec="seconds"))
             stage_cache.set("raw_news_window_end", news_window_end.isoformat(timespec="seconds"))
+            try:
+                from app.services.news_collection_cursor import set_last_window
+                set_last_window(db, news_window_start, news_window_end, run_id=run.id, note="pipeline_collect")
+            except Exception as _cursor_exc:
+                logger.warning("[A1/8] news_collection_cursor update failed: %s", _cursor_exc)
 
         # ── Step 4a: AI 评分（不依赖行情数据，只依赖新闻文本） ──
         if stage_cache.has("analyzed_news"):

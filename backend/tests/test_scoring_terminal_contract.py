@@ -381,10 +381,11 @@ def test_schema50_migration_additive_idempotent(app_module, tmp_path, monkeypatc
     database._migrate_runtime_columns()
     database._migrate_runtime_columns()
     assert "scoring_review_blocks" in inspect(engine).get_table_names()
+    assert "news_collection_cursor" in inspect(engine).get_table_names()
     with engine.connect() as conn:
         assert conn.execute(text("SELECT score,scoring_metadata_json FROM analyzed_news ORDER BY id")).all() == [(0, None), (None, None)]
         assert conn.execute(text("SELECT count(*) FROM scoring_review_blocks")).scalar() == 0
-        assert conn.execute(text("SELECT value FROM _schema_version WHERE key='current'")).scalar() == 50
+        assert conn.execute(text("SELECT value FROM _schema_version WHERE key='current'")).scalar() == 51
     engine.dispose()
 
 

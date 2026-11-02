@@ -2784,6 +2784,23 @@ def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dic
             merged["company_name"] = str(hints[0].get("name") or "")
             merged["company_industry"] = str(hints[0].get("industry") or "")
             merged["ai_theme_sector"] = str(merged.get("sector") or "")
+        # Policy → beneficiary sectors (reporting by default; selection only if flag on)
+        try:
+            from app.services.policy_beneficiary import (
+                suggest_beneficiary_sectors, extract_beneficiaries_from_item,
+                beneficiary_affects_selection, merge_sector_for_persist,
+            )
+            bens = extract_beneficiaries_from_item(merged) or suggest_beneficiary_sectors(
+                str(merged.get("title") or ""), str(merged.get("brief") or "")
+            )
+            if bens:
+                merged["beneficiary_sectors"] = bens
+                merged["sector"] = merge_sector_for_persist(
+                    str(merged.get("sector") or ""), bens,
+                    affects_selection=beneficiary_affects_selection(db),
+                )
+        except Exception:
+            pass
     if not analyzed:
         raise ValueError("手动评分结果为空")
 

@@ -11,9 +11,13 @@
   python scripts/manual_ai.py continue RUN_ID [--force "原因"]
                                                             打分应用后继续 Phase B。若同日已用同一打分结果跑过 Phase B、或打分后配置变更，
                                                             需要 --force "原因"
+  python scripts/manual_ai.py preopen [--no-push] [--force "原因"]
+                                                            交易日盘前政策打分：采集自上次窗口末，生成 must_score 任务（政策+持仓/自选/待买）。
+                                                            不跑 Phase B、不占用收盘 run_guard；submit 后写库并可推送钉钉。排练务必 --no-push。
 规则见 docs/MANUAL_AI.md（p6 严格打分流程）。
 """
 import json
+from pathlib import Path
 import os
 import sys
 from datetime import datetime
@@ -87,10 +91,15 @@ def cmd_dump(db, task_id, out=None):
         from app.services.manual_ai_lean import must_score_indices, load_focus_stocks
         must = must_score_indices(_sources_for(db, t), load_focus_stocks(db))
         data["must_score"] = [{"i": i, "why": w} for i, w in sorted(must.items())]
+        try:
+            from app.services.policy_beneficiary import enrich_dump_news_row
+            data["news"] = [enrich_dump_news_row(r) for r in (data.get("news") or [])]
+        except Exception:
+            pass
     with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     print(f"已导出 {out}（{os.path.getsize(out)/1024:.0f}KB，news={len(data.get('news') or [])} 条，lean={bool(data.get('lean'))}）")
-    print(f"要求：must_score 中 {len(data.get('must_score') or [])} 条必须逐条打分（s/snt/b 必填）；其余例行新闻可用 default_score（≤4，中性）；snt 只能是 利好/利空/中性/风险；评分按 rubric 五维加权。")
+    print(f"要求：must_score 中 {len(data.get('must_score') or [])} 条必须逐条打分（含政策must_keep；禁止 default 静默兜底；s/snt/b 必填）；其余例行可用 default_score（≤4，中性）；政策类可填 bsec；snt 只能是 利好/利空/中性/风险。")
 
 
 def _load_result(path):
@@ -124,7 +133,36 @@ def cmd_check(db, task_id, path, quiet=False):
     else:
         for p in rep["problems"]:
             print("不通过：" + p)
+        # Persist alert so the run's task_logs surface silent-default / missing must_score
+        if rep.get("must_missing"):
+            try:
+                from app.models.task_log import TaskLog
+                from app.utils.time_utils import local_now
+                msg = ("must_score/must_keep 缺显式打分（禁止 default 静默兜底）："
+                       + ",".join(str(i) for i in rep["must_missing"][:30]))
+                db.add(TaskLog(run_id=t.run_id, timestamp=local_now(), level="WARNING",
+                               module="manual_ai.check", message=msg))
+                db.commit()
+                print("已写入 task_logs WARNING")
+            except Exception as e:
+                print(f"写入 task_logs 失败: {e}")
     return output, rep
+
+
+def _is_preopen_task(db, t) -> bool:
+    if not t:
+        return False
+    try:
+        data = json.loads(t.input_json or "{}")
+        if data.get("mode") == "preopen":
+            return True
+        ref = json.loads(t.input_ref or "{}") if isinstance(t.input_ref, str) else (t.input_ref or {})
+        if isinstance(ref, dict) and ref.get("mode") == "preopen":
+            return True
+    except Exception:
+        pass
+    run = db.get(AnalysisRun, t.run_id) if t.run_id else None
+    return bool(run and "preopen" in str(run.trigger or ""))
 
 
 def cmd_submit(db, task_id, path):
@@ -135,7 +173,8 @@ def cmd_submit(db, task_id, path):
     problems = list(rep["problems"]) if rep else []
     run = db.get(AnalysisRun, t.run_id) if t and t.run_id else None
     sc = rg.output_hash(output)
-    if rep is not None and run is not None:
+    preopen = _is_preopen_task(db, t)
+    if rep is not None and run is not None and not preopen:
         dup = rg.duplicate_scoring(db, run.id, str(run.run_date), sc, "scored")
         if dup:
             problems.append(f"同一交易日 {run.run_date} 已提交过完全相同的打分结果：run {dup}")
@@ -147,9 +186,35 @@ def cmd_submit(db, task_id, path):
         if isinstance(output, dict):
             output["_force_reason"] = FORCE
     submit_task(db, int(task_id), output)
-    result = apply_task(db, int(task_id), push_dingtalk=not NO_PUSH)
+    # Preopen scoring never triggers Phase-B DingTalk; push is handled below.
+    result = apply_task(db, int(task_id), push_dingtalk=False if preopen else (not NO_PUSH))
     if rep is not None and run is not None:
-        rg.record(db, run.id, str(run.run_date), "scored", rg.config_hash(db), sc, bool(FORCE and problems), FORCE or "")
+        if preopen:
+            from app.services.manual_ai_preopen import record_preopen_guard, build_preopen_dingtalk, push_preopen_dingtalk
+            record_preopen_guard(db, run, sc, bool(FORCE and problems), FORCE or "preopen")
+            # Build push from stage cache analyzed_news
+            try:
+                from app.services.pipeline.cache import StageCache, _stage_cache_path
+                analyzed = StageCache(_stage_cache_path(run.id)).get("analyzed_news", []) or []
+                market_view = ""
+                if isinstance(output, dict):
+                    market_view = str(output.get("market_view") or output.get("md") or "")
+                title, body = build_preopen_dingtalk(analyzed, market_view=market_view)
+                push_res = push_preopen_dingtalk(title, body, enabled=not NO_PUSH)
+                print("盘前推送：", json.dumps({k: push_res.get(k) for k in ("pushed", "reason", "title")}, ensure_ascii=False))
+                if NO_PUSH:
+                    preview = Path(IO_DIR) / f"preopen_push_preview_{run.id}.md"
+                    os.makedirs(IO_DIR, exist_ok=True)
+                    preview.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
+                    print(f"已写预览 {preview}")
+            except Exception as e:
+                print(f"盘前推送构建失败: {e}")
+            # Keep run paused / after preopen — do not invite Phase B by accident
+            run.status = "completed"
+            run.completed_at = run.completed_at or __import__("app.utils.time_utils", fromlist=["local_now"]).local_now()
+            db.commit()
+        else:
+            rg.record(db, run.id, str(run.run_date), "scored", rg.config_hash(db), sc, bool(FORCE and problems), FORCE or "")
     brief = {k: result.get(k) for k in ("run_id", "status", "phase", "total_news", "high_value", "mid_value")} if isinstance(result, dict) else result
     print("已应用：", json.dumps(brief, ensure_ascii=False, default=str))
 
@@ -217,6 +282,20 @@ def cmd_continue(db, run_id):
     print("结果：", json.dumps(res, ensure_ascii=False, default=str)[:600])
 
 
+def cmd_preopen(db):
+    from app.services.manual_ai_preopen import create_preopen_run
+    try:
+        res = create_preopen_run(db, force=bool(FORCE), force_reason=FORCE or "")
+    except Exception as e:
+        print("preopen 失败：", e)
+        sys.exit(2)
+    print(json.dumps(res, ensure_ascii=False, default=str))
+    print(f"下一步：python scripts/manual_ai.py dump {res['task_id']}")
+    print(f"打分后：python scripts/manual_ai.py check {res['task_id']} RESULT.json")
+    print(f"提交：python scripts/manual_ai.py submit {res['task_id']} RESULT.json" + (" --no-push" if NO_PUSH else ""))
+    print("注意：preopen 不跑 Phase B；收盘流程用 new-run/正常采集，会自动去重已盘前打分条目。")
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -238,6 +317,8 @@ def main(argv):
             cmd_new_run(db, int(args[1]) if len(args) > 1 and args[0] == "--from-run" else None)
         elif cmd == "continue":
             cmd_continue(db, *args)
+        elif cmd == "preopen":
+            cmd_preopen(db)
         else:
             print(__doc__)
     finally:

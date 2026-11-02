@@ -16,7 +16,8 @@ UNKNOWN = "reviewed_unscorable"
 PROTECTED = {"title", "content", "source", "source_type", "trust_level", "merged_sources",
              "source_count", "pub_time", "url", "company_code", "company_name", "company_industry"}
 AUDIT_FIELDS = ("index", "scoring_status", "reason", "decision_block", "evidence_attempt_ref",
-                "source_hash", "review_binding", "reading_evidence", "rule", "reopen_condition", "supply_chain", "supply_chain_codes")
+                "source_hash", "review_binding", "reading_evidence", "rule", "reopen_condition", "supply_chain", "supply_chain_codes",
+                "beneficiary_sectors")
 
 
 def digest(value):

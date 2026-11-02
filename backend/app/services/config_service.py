@@ -175,6 +175,7 @@ DEFAULT_CONFIGS = {
     # ── 国际财经新闻源开关 ──
     "news.alpha_vantage_news": {"value": False, "category": "news_sources", "description": "Alpha Vantage全球财经新闻+情感分析（需填入API Key）"},
     "news.finnhub_news":       {"value": True, "category": "news_sources", "description": "Finnhub全球市场新闻（需填入API Key）"},
+    "news.policy_beneficiary_affects_selection": {"value": "off", "category": "news", "description": "政策受益板块是否写入 sector（默认 off=仅 metadata 报告，不改 Phase B）"},
     # ── 外部新闻 API 密钥 ──
     "api_keys.alpha_vantage": {"value": "", "category": "api_keys", "description": "Alpha Vantage API Key（https://www.alphavantage.co）"},
     "api_keys.finnhub":       {"value": "", "category": "api_keys", "description": "Finnhub API Key（https://finnhub.io）"},

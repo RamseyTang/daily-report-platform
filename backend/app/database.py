@@ -86,7 +86,7 @@ def get_db():
 # 这是穷人版 alembic：在 DB 里单行单列存"当前 schema 版本号"，
 # 每个迁移块用 `if v < N:` 守护，跑完 set_schema_version(N)。
 # 关键不变量：迁移块**必须幂等**（重跑无副作用），版本号只递增。
-SCHEMA_HEAD = 50   # 当前最新版本——加新迁移时 +1
+SCHEMA_HEAD = 51   # 当前最新版本——加新迁移时 +1
 
 
 def _ensure_schema_version_table():
@@ -1648,6 +1648,23 @@ def _migrate_runtime_columns():
         ScoringReviewBlock.__table__.create(bind=engine, checkfirst=True)
         _set_schema_version(50)
         log.info("[schema] upgraded to v50 (explicit news review terminals and resolution audit)")
+
+    if v < 51:
+        # Durable news collection cursor so incremental windows cover from last
+        # successful collect end (overlap+dedupe), not prior run started_at alone.
+        with engine.begin() as conn:
+            conn.execute(text(
+                "create table if not exists news_collection_cursor ("
+                "id integer primary key check (id = 1), "
+                "last_window_start varchar(32), "
+                "last_window_end varchar(32) not null, "
+                "last_run_id integer, "
+                "updated_at timestamp default (datetime('now','localtime')), "
+                "note text)"
+            ))
+        _set_schema_version(51)
+        log.info("[schema] upgraded to v51 (news_collection_cursor continuous window)")
+
 
 
 # ─── 迁移到 alembic 的步骤 ────────────────────────────────────

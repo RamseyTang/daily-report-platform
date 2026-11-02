@@ -18,6 +18,7 @@ COMPACT_KEYS = {
     "i": "index", "s": "score", "sec": "sector", "snt": "sentiment", "b": "brief",
     "op": "operation", "r": "risk", "md": "market_direction", "cl": "core_logic",
     "ch": "supply_chain", "up": "supply_chain_codes",
+    "bsec": "beneficiary_sectors", "secs": "beneficiary_sectors",
 }
 CONTENT_CHARS = 200
 MAX_DEFAULT_SCORE = 4.0          # p6：未列出条目的兜底分上限（只允许压低，不允许抬高）
@@ -45,9 +46,10 @@ LEAN_SCHEMA = {
     "format": {"default_score": f"0-{MAX_DEFAULT_SCORE:g}，未列出的例行新闻统一按此分、情绪=中性；must_score 列出的序号必须逐条打分",
                "items": [{"i": "新闻序号(int)", "s": "分数 0-10", "sec": "板块(可选)", "snt": "利好/利空/中性(可选)",
                           "b": "一句话摘要(可选)", "op": "操作建议(可选)", "r": "风险(可选)",
+                          "bsec": "受益板块列表，如 [\"券商\",\"非银金融\"] (可选，政策类建议填写)",
                           "ch": "供应链节点 chain/node，如 ai_compute/hbm (可选)", "up": "受益卡点股票代码列表，如 [\"688347\"] (可选)"}]},
     "rules": [
-        "must_score 中的序号（命中重要/利空关键词，或涉及持仓/自选/待买池股票）必须逐条列出，且 s、snt、b 必填；缺一条提交即被拒绝",
+        "must_score 中的序号（命中重要/利空关键词、政策类 must_keep，或涉及持仓/自选/待买池股票）必须逐条列出，且 s、snt、b 必填；缺一条提交即被拒绝；不可用 default_score 静默兜底",
         "其余例行新闻可不列，由 default_score（≤4、中性）统一兜底；凡列出的条目同样须有 snt 和具体 b",
         "snt 只能是 利好/利空/中性/风险；b 写具体理由，不得用同一句套话批量填写",
         "每个 i 最多出现一次，范围 0..count-1",
@@ -115,8 +117,36 @@ def prepare_manual_scoring(db, run_id: int, raw_news: List[Dict], stage_cache) -
     stage_cache.set("raw_news_before_prefilter_count", len(raw_news))
     if not stage_cache.get("raw_news_full"):
         stage_cache.set("raw_news_full", list(raw_news))      # p6：保留预筛前全集，new-run 可完整重放
+    # Post-close dedupe: keep preopen-scored items' scores; do not re-ask the model.
+    prescored_reused = []
+    try:
+        from app.models.analysis import AnalysisRun
+        from app.services.manual_ai_preopen import prescored_title_keys, split_prescored
+        run = db.get(AnalysisRun, int(run_id)) if run_id else None
+        on_date = str(run.run_date) if run and run.run_date else ""
+        # Skip when this run itself is preopen
+        is_preopen = bool(run and "preopen" in str(run.trigger or ""))
+        if on_date and not is_preopen:
+            need, reused = split_prescored(kept, prescored_title_keys(db, on_date=on_date))
+            if reused:
+                prescored_reused = reused
+                kept = need
+                stats["prescored_reused"] = len(reused)
+                import logging
+                logging.getLogger(__name__).info(
+                    "[prefilter] reused %s preopen-scored items; %s remain for scoring",
+                    len(reused), len(kept),
+                )
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning("[prefilter] prescored dedupe skipped: %s", e)
     stage_cache.set("raw_news", kept)
     stage_cache.set("prefilter_dropped", dropped_as_scored(dropped))
+    if prescored_reused:
+        # Merge into dropped-as-scored style cache so apply includes them with real scores
+        stage_cache.set("prescored_reused", prescored_reused)
+        prev = list(stage_cache.get("prefilter_dropped") or [])
+        stage_cache.set("prefilter_dropped", prev + prescored_reused)
     stage_cache.set("prefilter_stats", stats)
     try:
         from app.services.config_service import get_scoring_config_dict
@@ -220,8 +250,27 @@ def load_focus_stocks(db) -> List[Tuple[str, str]]:
     return sorted(out)
 
 
+def _policy_class_reason(src: Dict) -> Optional[str]:
+    """Policy-class must_keep: prefilter hits contain 'policy', or lean k field does."""
+    pref = src.get("_prefilter") if isinstance(src.get("_prefilter"), dict) else {}
+    hits = pref.get("hits") or []
+    if isinstance(hits, str):
+        hits = [hits]
+    k = str(src.get("k") or "")
+    joined = ",".join(str(h) for h in hits) + "," + k
+    if "policy" in joined.split(",") or any(str(h) == "policy" or str(h).startswith("policy") for h in hits) or re.search(r"(^|,)policy(,|$)", k):
+        return "政策must_keep"
+    # lean dump rows use k like "policy" or "policy,macro_shock"
+    if "policy" in k:
+        return "政策must_keep"
+    return None
+
+
 def must_score_indices(sources: List[Dict], focus: Optional[List[Tuple[str, str]]] = None) -> Dict[int, str]:
-    """必须显式打分的条目 {index: 原因}：命中重要/利空关键词，或涉及持仓/自选/待买池股票。"""
+    """必须显式打分的条目 {index: 原因}：重要/利空关键词、政策类 must_keep、持仓/自选/待买池。
+
+    这些条目绝不能静默落到 default_score（≤4/中性）；缺一条则 check 失败、submit 拒绝。
+    """
     from app.services.news_prefilter import RESCUE_RE
     keys = []
     for code, name in focus or []:
@@ -232,7 +281,8 @@ def must_score_indices(sources: List[Dict], focus: Optional[List[Tuple[str, str]
             keys.append(n)
     out = {}
     for i, src in enumerate(sources or []):
-        t = str(src.get("title") or "")   # 只看标题，避免正文常见词把大部分新闻都划成必打
+        # lean rows use t; full raw_news uses title
+        t = str(src.get("title") or src.get("t") or "")
         m = RESCUE_RE.search(t) or MUST_SCORE_EXTRA_RE.search(t)
         if m:
             out[i] = "关键词:" + m.group(0)
@@ -240,6 +290,10 @@ def must_score_indices(sources: List[Dict], focus: Optional[List[Tuple[str, str]
         hit = next((k for k in keys if k in t), None)
         if hit:
             out[i] = "关注股:" + hit
+            continue
+        pol = _policy_class_reason(src)
+        if pol:
+            out[i] = pol
     return out
 
 
@@ -281,8 +335,16 @@ def audit_scoring(output: Any, sources: List[Dict], focus: Optional[List[Tuple[s
     must_missing = [i for i in sorted(must) if i not in idxs]
     problems, warnings = [], []
     if must_missing:
-        problems.append(f"必须逐条打分的 {len(must_missing)}/{len(must)} 条未列出（重要/利空关键词或关注股）："
+        problems.append(f"必须逐条打分的 {len(must_missing)}/{len(must)} 条未列出（重要/利空关键词、政策must_keep或关注股；禁止 default_score 静默兜底）："
                         + "，".join(f"{i}({must[i]})" for i in must_missing[:15]) + ("…" if len(must_missing) > 15 else ""))
+    # If expand already stamped manual_default_score onto a must index, fail closed.
+    defaulted_must = []
+    for r in items:
+        full = {COMPACT_KEYS.get(k, k): v for k, v in r.items()} if isinstance(r, dict) else {}
+        if full.get("rule") == "manual_default_score" and type(full.get("index")) is int and full["index"] in must:
+            defaulted_must.append(full["index"])
+    if defaulted_must:
+        problems.append(f"must_score 条目被 default_score 静默兜底：{defaulted_must[:20]}")
     if output.get("default_score") is not None if isinstance(output, dict) else False:
         try:
             if float(output["default_score"]) > MAX_DEFAULT_SCORE:

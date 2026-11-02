@@ -325,7 +325,8 @@ def test_runtime_migration_only_adds_research_and_scoring_audit_tables(app_modul
     assert set(inspect(engine).get_table_names()) == {
         "_schema_version", "historical_research_projections",
         "historical_research_assessments", "scoring_review_blocks",
+        "news_collection_cursor",
     }
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT value FROM _schema_version WHERE key='current'")).scalar_one() == 50
+        assert conn.execute(text("SELECT value FROM _schema_version WHERE key='current'")).scalar_one() == 51
     engine.dispose()

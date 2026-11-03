@@ -198,7 +198,7 @@ def cmd_submit(db, task_id, path):
             pool = {}
             try:
                 pool = run_preopen_pool_update(
-                    db, run, force=bool(FORCE and problems), force_reason=FORCE or "preopen_recs",
+                    db, run, force=bool(FORCE), force_reason=FORCE or "preopen_recs",
                 )
                 brief_recs = [
                     {"code": r.get("code"), "name": r.get("name"), "buy_price": r.get("buy_price"),

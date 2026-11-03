@@ -62,3 +62,30 @@ class ShadowPortfolioDaily(Base):
     slots = Column(Integer)
     pool_source = Column(String(32), default="")
     created_at = Column(DateTime, default=local_now)
+
+
+class ShadowSignalOutcome(Base):
+    """信号级：每日通过技术入场规则的候选（不论槽位/环境）及其 5/10 日前向净收益（派生，可重算）。"""
+    __tablename__ = "shadow_signal_outcomes"
+    __table_args__ = (UniqueConstraint("engine_version", "market_date", "code", name="uq_shadow_signal"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    engine_version = Column(String(40), nullable=False, index=True)
+    market_date = Column(String(10), nullable=False, index=True)
+    code = Column(String(10), nullable=False)
+    name = Column(String(40), default="")
+    news_score = Column(Float)
+    regime_favorable = Column(Integer)
+    quant_score = Column(Float)
+    buy_price = Column(Float)
+    valid_until = Column(String(10))
+    fill_date = Column(String(10))
+    fill_price = Column(Float)
+    limit_status = Column(String(16))  # pending|filled|unfilled
+    ret5_limit = Column(Float)
+    ret10_limit = Column(Float)
+    open_date = Column(String(10))
+    open_price = Column(Float)
+    ret5_open = Column(Float)
+    ret10_open = Column(Float)
+    created_at = Column(DateTime, default=local_now)

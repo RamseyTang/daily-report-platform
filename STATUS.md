@@ -49,3 +49,4 @@
 - 变体：baseline（复刻 live）/ S1 高确信（关联新闻≥8 且环境有利）/ S2 环境不利 0 槽 / S3 去 5 日到期改持仓高点 -8% 移动止损；S4 基本面过滤不可实现（库内无业绩预告/分析师评级数据）。每变体 20 万、费用同 paper_mirror，自 2026-11-02 起正向重放。
 - 输入冻结在 `shadow_candidate_pools`（live pipeline 钩子落 `legacy/data/shadow_pools/*.json`；缺失时离线重建，口径同盘前推荐）；派生 `shadow_portfolio_events` / `shadow_portfolio_daily`。日K同步完成后自动重放（每个 目标日+最新收盘run 一次）；不下单、不推送钉钉。
 - 查看：策略实验页顶部卡片；`backend\.venv\Scripts\python.exe backend\scripts\shadow_portfolios.py report|line|run`。备份 `D:\A\backups\20261103_shadow_pre\`
+- 2026-11-04：S1 拆为 S1a（关联新闻≥7）/S1b（≥8，原S1，旧行改名保留）；新增信号级表 `shadow_signal_outcomes`（通过技术入场的全部候选，限价MA10×1.01/次日开盘两种入场的5/10日净收益，按新闻分档与环境分组），同一重放钩子更新；备份 `D:\A\backups\20261104_shadow2_pre\`

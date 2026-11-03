@@ -23,7 +23,7 @@ def main():
     from app.models import shadow_portfolio as m
     from app.services import shadow_portfolios as sp
     Base.metadata.create_all(bind=engine, tables=[m.ShadowCandidatePool.__table__, m.ShadowPortfolioEvent.__table__,
-                                                  m.ShadowPortfolioDaily.__table__])
+                                                  m.ShadowPortfolioDaily.__table__, m.ShadowSignalOutcome.__table__])
     db = SessionLocal()
     try:
         if args.cmd == "run":
@@ -41,6 +41,17 @@ def main():
             print("候选池:", ", ".join(f"{p['market_date']}({p['source']},run{p['run_id']})" for p in rep["pools"]))
             for e in rep["events"][-30:]:
                 print(f"  {e['trade_date']} {e['variant']:<20} {e['action']:<6} {e['code']} {e['name']} {e['price']} {e['reason']}")
+            sl = rep["signal_level"]
+            print("信号级（" + sl["note"] + "）")
+            def fmt(b):
+                f = lambda s: "-" if s["mean"] is None else f"均{s['mean']:+.2f}/中{s['median']:+.2f}/胜{s['win_rate']}%(n{s['n']})"
+                return (f"{b['count']}条 成交{b['filled']}/未成{b['unfilled']}/待{b['pending']} | 限价5日 {f(b['ret5_limit'])} 10日 {f(b['ret10_limit'])}"
+                        f" | 开盘5日 {f(b['ret5_open'])} 10日 {f(b['ret10_open'])}")
+            print(f"  全部        {fmt(sl['total'])}")
+            for k, b in sl["by_news"].items():
+                print(f"  新闻{k:<6} {fmt(b)}")
+            for k, b in sl["by_regime"].items():
+                print(f"  环境{k:<11} {fmt(b)}")
             for k, why in rep["not_implemented"].items():
                 print(f"{k}: 不可实现 — {why}")
         else:

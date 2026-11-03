@@ -31,6 +31,15 @@
         <el-table-column label="均笔" width="90"><template #default="{ row }">{{ formatPnl(row.avg_pnl_pct) }}</template></el-table-column>
         <el-table-column prop="readiness" label="样本" min-width="150" />
       </el-table>
+      <h4 v-if="shadowPf?.signal_level" style="margin:8px 0 4px">信号级前向收益（{{ shadowPf.signal_level.note }}）</h4>
+      <el-table v-if="shadowPf?.signal_level" :data="signalBuckets" size="small" stripe>
+        <el-table-column prop="name" label="分组" width="130" />
+        <el-table-column label="条数 成交/未成/待" width="150"><template #default="{ row }">{{ row.count }}　{{ row.filled }}/{{ row.unfilled }}/{{ row.pending }}</template></el-table-column>
+        <el-table-column label="限价5日 均/中/胜" min-width="170"><template #default="{ row }">{{ statText(row.ret5_limit) }}</template></el-table-column>
+        <el-table-column label="限价10日 均/中/胜" min-width="170"><template #default="{ row }">{{ statText(row.ret10_limit) }}</template></el-table-column>
+        <el-table-column label="开盘5日" min-width="150"><template #default="{ row }">{{ statText(row.ret5_open) }}</template></el-table-column>
+        <el-table-column label="开盘10日" min-width="150"><template #default="{ row }">{{ statText(row.ret10_open) }}</template></el-table-column>
+      </el-table>
       <p v-for="(why, key) in (shadowPf?.not_implemented || {})" :key="key" class="timing-note">{{ key }}：不可实现 — {{ why }}</p>
     </section>
     <ResearchWatchQueue />
@@ -681,6 +690,16 @@ const resizeCharts = () => {
 }
 
 const shadowPf = ref<any>(null)
+const signalBuckets = computed(() => {
+  const sl = shadowPf.value?.signal_level
+  if (!sl) return []
+  return [{ name: '全部', ...sl.total },
+    ...Object.entries(sl.by_news || {}).map(([k, v]: any) => ({ name: `新闻 ${k}`, ...v })),
+    ...Object.entries(sl.by_regime || {}).map(([k, v]: any) => ({ name: k === 'favorable' ? '环境有利' : '环境不利', ...v }))]
+})
+function statText(s: any) {
+  return !s || s.mean === null ? '—' : `${s.mean.toFixed(2)}% / ${s.median.toFixed(2)}% / ${s.win_rate}% (n${s.n})`
+}
 async function loadShadowPf() {
   try { shadowPf.value = await api.get('/strategy-metrics/shadow-portfolios') } catch { shadowPf.value = null }
 }

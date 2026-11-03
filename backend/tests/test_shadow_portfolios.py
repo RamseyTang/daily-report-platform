@@ -87,11 +87,15 @@ def test_s2_flat_and_s1_requires_favorable_high_news():
     unf = {DAYS[0]: _pool(DAYS[0], favorable=False)}
     assert any(e["action"] == "fill" for e in simulate_variant("baseline", VARIANTS["baseline"], DAYS, unf, m, st)["events"])
     assert simulate_variant("S2_regime_off", VARIANTS["S2_regime_off"], DAYS, unf, m, st)["events"] == []
-    assert simulate_variant("S1_high_conviction", VARIANTS["S1_high_conviction"], DAYS, unf, m, st)["events"] == []
-    low_news = {DAYS[0]: _pool(DAYS[0], favorable=True, news=7.0)}
-    assert simulate_variant("S1_high_conviction", VARIANTS["S1_high_conviction"], DAYS, low_news, m, st)["events"] == []
+    assert simulate_variant("S1b_news8", VARIANTS["S1b_news8"], DAYS, unf, m, st)["events"] == []
+    assert simulate_variant("S1a_news7", VARIANTS["S1a_news7"], DAYS, unf, m, st)["events"] == []
+    mid = {DAYS[0]: _pool(DAYS[0], favorable=True, news=7.5)}
+    assert simulate_variant("S1b_news8", VARIANTS["S1b_news8"], DAYS, mid, m, st)["events"] == []
+    assert any(e["action"] == "fill" for e in simulate_variant("S1a_news7", VARIANTS["S1a_news7"], DAYS, mid, m, st)["events"])
+    low = {DAYS[0]: _pool(DAYS[0], favorable=True, news=6.9)}
+    assert simulate_variant("S1a_news7", VARIANTS["S1a_news7"], DAYS, low, m, st)["events"] == []
     hi = {DAYS[0]: _pool(DAYS[0], favorable=True, news=8.5)}
-    assert any(e["action"] == "fill" for e in simulate_variant("S1_high_conviction", VARIANTS["S1_high_conviction"], DAYS, hi, m, st)["events"])
+    assert any(e["action"] == "fill" for e in simulate_variant("S1b_news8", VARIANTS["S1b_news8"], DAYS, hi, m, st)["events"])
 
 
 def test_intraday_hard_stop_and_t_plus_1():
@@ -125,7 +129,8 @@ def test_run_shadow_writes_only_shadow_tables(app_module, monkeypatch, tmp_path)
         assert db.query(ShadowPortfolioDaily).filter_by(variant="baseline").count() == 4
         rep = sp.report(db)
         assert [v["variant"] for v in rep["variants"]] == list(sp.VARIANTS)
-        assert "S4" in sp.summary_line(db)
+        assert "S4" in sp.summary_line(db) and "信号级" in sp.summary_line(db)
+        assert rep["signal_level"]["total"]["count"] >= 1
         assert (db.query(LiveTrade).count(), db.query(LiveNotificationOutbox).count()) == before
     finally:
         for m in (ShadowPortfolioEvent, ShadowPortfolioDaily, ShadowCandidatePool):
@@ -139,3 +144,32 @@ def test_api_endpoint(client, auth_headers):
     assert r.status_code == 200
     body = r.json()
     assert body["engine_version"] == "portfolio-shadow-v1" and "summary_line" in body
+
+
+def test_signal_outcomes_limit_and_open_returns():
+    from app.services.shadow_portfolios import signal_outcomes, _net_ret, news_bucket
+    pools = {DAYS[0]: _pool(DAYS[0], favorable=False, news=None), DAYS[1]: _pool(DAYS[1], favorable=False, news=7.2)}
+    rows = signal_outcomes(DAYS, pools, FakeMarket(UP), _st())
+    r0 = next(r for r in rows if r["market_date"] == DAYS[0])
+    assert r0["limit_status"] == "filled" and r0["fill_date"] == DAYS[1] and r0["fill_price"] == 9.9
+    assert r0["ret5_limit"] == _net_ret(9.9, UP[DAYS[6]][3])
+    assert r0["open_price"] == 10.0 and r0["ret5_open"] == _net_ret(10.0, UP[DAYS[6]][3])
+    assert r0["ret10_limit"] is None  # 未到期
+    assert r0["regime_favorable"] == 0 and r0["news_score"] is None
+    assert [news_bucket(x) for x in (None, 6.9, 7.0, 8.0)] == ["none", "<7", "7-8", ">=8"]
+    assert _net_ret(10, 10) < 0  # 含费用
+
+
+def test_rename_legacy_s1_rows(app_module):
+    from app.database import SessionLocal
+    from app.models.shadow_portfolio import ShadowPortfolioDaily
+    from app.services.shadow_portfolios import rename_legacy_variants
+    db = SessionLocal()
+    try:
+        db.add(ShadowPortfolioDaily(engine_version="x", variant="S1_high_conviction", trade_date="2026-11-02"))
+        db.flush()
+        assert rename_legacy_variants(db) == 1
+        assert db.query(ShadowPortfolioDaily).filter_by(engine_version="x").one().variant == "S1b_news8"
+    finally:
+        db.rollback()
+        db.close()

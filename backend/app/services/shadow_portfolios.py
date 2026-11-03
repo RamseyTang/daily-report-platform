@@ -29,7 +29,8 @@ HIGH_NEWS_SCORE = 8.0  # analysis_runs.high_value_threshold（高价值档）
 
 VARIANTS: Dict[str, Dict] = {
     "baseline": {"label": "基线（复刻live规则）"},
-    "S1_high_conviction": {"label": "S1 高确信：新闻高分档(>=8)+技术入场+环境有利", "high_conviction": True},
+    "S1a_news7": {"label": "S1a 高确信：关联新闻>=7+技术入场+环境有利", "high_conviction": 7.0},
+    "S1b_news8": {"label": "S1b 高确信：关联新闻>=8（原S1）+技术入场+环境有利", "high_conviction": 8.0},
     "S2_regime_off": {"label": "S2 环境不利空仓（不利时0槽）", "slots_unfavorable": 0},
     "S3_trailing": {"label": "S3 移动止损：去掉5日到期，收盘较持仓后最高价-8%离场", "trailing_pct": 8.0},
 }
@@ -233,7 +234,8 @@ def _signals(pool: Dict, variant: Dict, st: Dict, top_n_cfg: int, existing: set)
         if not favorable:
             return [], slots, favorable
         ns = pool.get("news_scores") or {}
-        details = [d for d in details if (ns.get(d.get("code")) or 0) >= HIGH_NEWS_SCORE]
+        thr = float(variant["high_conviction"]) if variant["high_conviction"] is not True else HIGH_NEWS_SCORE
+        details = [d for d in details if (ns.get(d.get("code")) or 0) >= thr]
     if avail <= 0 or not details:
         return [], slots, favorable
     cfg = {**st, "top_n": min(int(top_n_cfg), avail), "signal_date": pool.get("market_date")}
@@ -387,6 +389,7 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
     from app.services.config_service import get_config
     from app.utils.time_utils import local_today
     as_of = str(as_of or local_today())[:10]
+    rename_legacy_variants(db)
     market = market or DbMarket(db)
     days = market.trading_days(HOLDOUT_START, as_of)
     pools = {}
@@ -400,8 +403,13 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
     except (TypeError, ValueError):
         top_n = 5
     results = {k: simulate_variant(k, v, days, pools, market, st, top_n) for k, v in VARIANTS.items()}
+    signals = signal_outcomes(days, pools, market, st)
     db.query(ShadowPortfolioEvent).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
     db.query(ShadowPortfolioDaily).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
+    from app.models.shadow_portfolio import ShadowSignalOutcome
+    db.query(ShadowSignalOutcome).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
+    for row in signals:
+        db.add(ShadowSignalOutcome(engine_version=ENGINE_VERSION, **row))
     for r in results.values():
         for e in r["events"]:
             db.add(ShadowPortfolioEvent(engine_version=ENGINE_VERSION, **e))
@@ -409,7 +417,7 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
             db.add(ShadowPortfolioDaily(engine_version=ENGINE_VERSION, **d))
     db.commit()
     return {"as_of": as_of, "days": days, "pool_days": sorted(pools),
-            "missing_pool_days": [d for d in days if d not in pools], "results": results}
+            "missing_pool_days": [d for d in days if d not in pools], "results": results, "signals": signals}
 
 
 # ───────────────────────── 报告 ─────────────────────────
@@ -435,6 +443,7 @@ def report(db) -> Dict:
         })
     pools = db.query(ShadowCandidatePool).order_by(ShadowCandidatePool.market_date.asc()).all()
     return {
+        "signal_level": signal_report(db),
         "engine_version": ENGINE_VERSION, "holdout_start": HOLDOUT_START, "notional": NOTIONAL,
         "mode": "record_only（不下单、不推送、不影响 live）", "variants": variants,
         "not_implemented": NOT_IMPLEMENTED,
@@ -454,7 +463,13 @@ def summary_line(db) -> str:
         parts.append(f"{v['variant'].split('_')[0]} {last.get('return_pct', 0):+.2f}% 持{last.get('open_count', 0)}"
                      f"/待{last.get('pending_count', 0)}/平{v['trades']}")
     n = len(rep["variants"][0]["series"]) if rep["variants"] else 0
-    return f"影子对照（{ENGINE_VERSION}，自{HOLDOUT_START}第{n}日，截至{day or '-'}，仅记录）：" + "；".join(parts) + "；S4 不可实现"
+    sl = rep["signal_level"]
+    t = sl["total"]
+    sig = (f"｜信号级：{t['count']}条(成交{t['filled']}/未成{t['unfilled']}/待{t['pending']})"
+           f" 5日均{_fmt(t['ret5_limit']['mean'])}/10日均{_fmt(t['ret10_limit']['mean'])}"
+           f" 高分≥8:{sl['by_news']['>=8']['count']}条5日{_fmt(sl['by_news']['>=8']['ret5_limit']['mean'])}")
+    return (f"影子对照（{ENGINE_VERSION}，自{HOLDOUT_START}第{n}日，截至{day or '-'}，仅记录）：" + "；".join(parts)
+            + "；S4 不可实现" + sig)
 
 
 # ───────────────────────── 自动触发（K线同步完成后） ─────────────────────────
@@ -496,3 +511,123 @@ def maybe_run_after_kline_sync(target) -> Optional[Dict]:
         return None
     finally:
         db.close()
+
+
+# ───────────────────────── 信号级前向收益 ─────────────────────────
+
+SIGNAL_NOTIONAL = 20000.0  # 单信号名义金额（10% × 20万），用于按 paper_mirror 费率扣费
+NEWS_BUCKETS = ("none", "<7", "7-8", ">=8")
+
+
+def news_bucket(score) -> str:
+    if score is None:
+        return "none"
+    return ">=8" if score >= 8 else "7-8" if score >= 7 else "<7"
+
+
+def _net_ret(entry: float, exit_: float) -> Optional[float]:
+    if not entry or not exit_:
+        return None
+    qty = max(LOT, int(floor(SIGNAL_NOTIONAL / entry / LOT) * LOT))
+    buy, sell = entry * qty, exit_ * qty
+    cost = buy + fees(buy, "buy")
+    return round((sell - fees(sell, "sell") - cost) / cost * 100, 4)
+
+
+def _fwd(market, code, start_idx, cal, n):
+    """start_idx 为入场日在 cal 中的位置；返回第 n 个交易日后的收盘价（未到期返回 None）。"""
+    j = start_idx + n
+    if j >= len(cal):
+        return None
+    b = market.bar(code, cal[j])
+    return b[3] if b else None
+
+
+def signal_outcomes(days: List[str], pools: Dict[str, Dict], market, st: Dict) -> List[Dict]:
+    """每个池日所有通过技术入场规则（同 quant_topn 资格；不看槽位/环境/已持有/行业上限）的候选。"""
+    from app.services.quant_topn import quant_topn
+    cal = list(days)
+    out = []
+    for d in cal:
+        pool = pools.get(d)
+        if not pool:
+            continue
+        cfg = {**st, "top_n": 10 ** 6, "sector_cap": 0, "signal_date": d}
+        res = quant_topn(pool.get("details") or [], existing_codes=[], config=cfg, factor_map=pool.get("factor_map"),
+                         price_features=pool.get("price_features") or {}, negative_codes=pool.get("negative_codes") or [])
+        ns = pool.get("news_scores") or {}
+        fav = (pool.get("regime") or {}).get("favorable")
+        i = cal.index(d)
+        for r in res.get("buy_recommendations") or []:
+            code, buy, vu = r["code"], float(r["buy_price"]), r.get("valid_until") or d
+            row = {"market_date": d, "code": code, "name": r.get("name", ""), "news_score": ns.get(code),
+                   "regime_favorable": None if fav is None else int(bool(fav)), "quant_score": r.get("quant_score"),
+                   "buy_price": buy, "valid_until": vu, "fill_date": None, "fill_price": None, "limit_status": "pending",
+                   "ret5_limit": None, "ret10_limit": None, "open_date": None, "open_price": None,
+                   "ret5_open": None, "ret10_open": None}
+            for k in range(i + 1, len(cal)):
+                if cal[k] > vu:
+                    break
+                b = market.bar(code, cal[k])
+                if b and b[2] <= buy:
+                    row.update(fill_date=cal[k], fill_price=round(min(b[0], buy), 3), limit_status="filled")
+                    row["ret5_limit"] = _net_ret(row["fill_price"], _fwd(market, code, k, cal, 5))
+                    row["ret10_limit"] = _net_ret(row["fill_price"], _fwd(market, code, k, cal, 10))
+                    break
+            if row["limit_status"] == "pending" and cal and cal[-1] >= vu:
+                row["limit_status"] = "unfilled"
+            if i + 1 < len(cal):
+                b = market.bar(code, cal[i + 1])
+                if b:
+                    row.update(open_date=cal[i + 1], open_price=b[0])
+                    row["ret5_open"] = _net_ret(b[0], _fwd(market, code, i + 1, cal, 5))
+                    row["ret10_open"] = _net_ret(b[0], _fwd(market, code, i + 1, cal, 10))
+            out.append(row)
+    return out
+
+
+def _stats(vals) -> Dict:
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return {"n": 0, "mean": None, "median": None, "win_rate": None}
+    m = len(v) // 2
+    med = v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+    return {"n": len(v), "mean": round(sum(v) / len(v), 3), "median": round(med, 3),
+            "win_rate": round(sum(x > 0 for x in v) / len(v) * 100, 1)}
+
+
+def _bucket(rows) -> Dict:
+    return {"count": len(rows), "filled": sum(r.limit_status == "filled" for r in rows),
+            "unfilled": sum(r.limit_status == "unfilled" for r in rows),
+            "pending": sum(r.limit_status == "pending" for r in rows),
+            **{k: _stats(getattr(r, k) for r in rows) for k in ("ret5_limit", "ret10_limit", "ret5_open", "ret10_open")}}
+
+
+def signal_report(db) -> Dict:
+    from app.models.shadow_portfolio import ShadowSignalOutcome
+    rows = db.query(ShadowSignalOutcome).filter_by(engine_version=ENGINE_VERSION).order_by(
+        ShadowSignalOutcome.market_date.asc(), ShadowSignalOutcome.code.asc()).all()
+    reg = {"favorable": [r for r in rows if r.regime_favorable == 1],
+           "unfavorable": [r for r in rows if r.regime_favorable != 1]}
+    return {
+        "note": "通过技术入场规则的全部候选（不看槽位/环境）；限价=MA10×1.01 有效期内触及即成交，另附次日开盘入场对照；净收益含 paper_mirror 费率，名义2万/条",
+        "total": _bucket(rows),
+        "by_news": {b: _bucket([r for r in rows if news_bucket(r.news_score) == b]) for b in NEWS_BUCKETS},
+        "by_regime": {k: _bucket(v) for k, v in reg.items()},
+        "rows": [{c: getattr(r, c) for c in ("market_date", "code", "name", "news_score", "regime_favorable", "buy_price",
+                                             "valid_until", "limit_status", "fill_date", "fill_price", "ret5_limit",
+                                             "ret10_limit", "open_price", "ret5_open", "ret10_open")} for r in rows[-300:]],
+    }
+
+
+def _fmt(v) -> str:
+    return "-" if v is None else f"{v:+.2f}%"
+
+
+def rename_legacy_variants(db) -> int:
+    """S1_high_conviction -> S1b_news8（保留已有行，不删除）。"""
+    from app.models.shadow_portfolio import ShadowPortfolioDaily, ShadowPortfolioEvent
+    n = 0
+    for m in (ShadowPortfolioDaily, ShadowPortfolioEvent):
+        n += db.query(m).filter_by(variant="S1_high_conviction").update({"variant": "S1b_news8"}, synchronize_session=False)
+    return n

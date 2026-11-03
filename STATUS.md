@@ -31,3 +31,4 @@
 - `submit` 盘前打分后：用上一交易日收盘 DB 快照跑 Phase-B 同规则更新观望/待买（regime / MA / MA10×1.01 / 利空否决），`run_guard.phase=preopen_recs`，不占 `scored`/`phase_b`
 - 钉钉与 `manual_io/preopen_recs_*.json` 列出新推荐（代码、限价、有效至、止损）；不追今日开盘缺口
 - 收盘去重待买池；备份 `D:\A\backups\20261103_preopen_rec_pre\`；提交 `a10669c` / `c1838a1`
+- 2026-11-03：Phase B/`continue` 完成后自动幂等创建 `phase_c` 手动复盘任务（`ensure_post_close_phase_c_task`）；补 CLI `phase-c`；空池/缺数不阻断。根因：paper+quant 后不再经 live_advice，人工忘记点「推荐复盘」。

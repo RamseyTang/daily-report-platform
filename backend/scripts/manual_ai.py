@@ -9,6 +9,7 @@
                                                             校验不通过或同日重复提交同一结果时拒绝，--force 必须写原因（记入 manual_io/force_log.jsonl）
   python scripts/manual_ai.py new-run [--from-run N]        用已有新闻缓存新建 run（优先用预筛前全集 raw_news_full），生成打分任务
   python scripts/manual_ai.py continue RUN_ID [--force "原因"]
+  python scripts/manual_ai.py phase-c [YYYY-MM-DD]   # idempotent create phase_c manual task (also auto after Phase B)
                                                             打分应用后继续 Phase B。若同日已用同一打分结果跑过 Phase B、或打分后配置变更，
                                                             需要 --force "原因"
   python scripts/manual_ai.py preopen [--no-push] [--force "原因"]
@@ -242,10 +243,7 @@ def cmd_submit(db, task_id, path):
                 if NO_PUSH:
                     preview = Path(IO_DIR) / f"preopen_push_preview_{run.id}.md"
                     os.makedirs(IO_DIR, exist_ok=True)
-                    preview.write_text(f"# {title}
-
-{body}
-", encoding="utf-8")
+                    preview.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
                     print(f"已写预览 {preview}")
             except Exception as e:
                 print(f"盘前推送构建失败: {e}")
@@ -321,6 +319,24 @@ def cmd_continue(db, run_id):
     res = run_full_pipeline(db, run.id, _config_overrides(db), pause_after_phase_a=False)
     print("结果：", json.dumps(res, ensure_ascii=False, default=str)[:600])
 
+    # Afternoon post-close: queue Phase C retrospect when Phase B finished.
+    try:
+        from app.services.manual_ai_service import ensure_post_close_phase_c_task
+        from app.utils.trading_dates import market_snapshot_date_for_run
+        db.refresh(run)
+        if run.status == "completed":
+            review = market_snapshot_date_for_run(run) or run.run_date
+            pc = ensure_post_close_phase_c_task(
+                db,
+                review_date=review,
+                run_id=run.id,
+                run_date=run.run_date,
+                reason="cli_continue",
+            )
+            print("phase-c ensure:", json.dumps(pc, ensure_ascii=False, default=str))
+    except Exception as e:
+        print(f"phase-c ensure 跳过: {e}")
+
 
 def cmd_preopen(db):
     from app.services.manual_ai_preopen import create_preopen_run
@@ -334,6 +350,31 @@ def cmd_preopen(db):
     print(f"打分后：python scripts/manual_ai.py check {res['task_id']} RESULT.json")
     print(f"提交：python scripts/manual_ai.py submit {res['task_id']} RESULT.json" + (" --no-push" if NO_PUSH else ""))
     print("注意：submit 后会按上一交易日收盘做同规则推荐入库（preopen_recs，不占收盘 phase_b）；收盘流程去重待买池，不重复买入。")
+
+
+
+def cmd_phase_c(db, date_str=None):
+    """Create (or reuse) a manual phase_c task for a trading day. Idempotent."""
+    from datetime import date as _date
+    from app.services.manual_ai_service import ensure_post_close_phase_c_task
+    from app.utils.time_utils import local_today
+    if date_str:
+        review = _date.fromisoformat(date_str)
+    else:
+        review = local_today()
+    res = ensure_post_close_phase_c_task(
+        db,
+        review_date=review,
+        run_date=local_today(),
+        reason="cli_phase_c",
+    )
+    print(json.dumps(res, ensure_ascii=False, default=str))
+    if res.get("task_id"):
+        print(f"下一步：python scripts/manual_ai.py dump {res['task_id']}")
+        print(
+            f"提交：python scripts/manual_ai.py submit {res['task_id']} RESULT.json"
+            + (" --no-push" if NO_PUSH else "")
+        )
 
 
 def main(argv):
@@ -357,6 +398,8 @@ def main(argv):
             cmd_new_run(db, int(args[1]) if len(args) > 1 and args[0] == "--from-run" else None)
         elif cmd == "continue":
             cmd_continue(db, *args)
+        elif cmd == "phase-c":
+            cmd_phase_c(db, *args)
         elif cmd == "preopen":
             cmd_preopen(db)
         else:

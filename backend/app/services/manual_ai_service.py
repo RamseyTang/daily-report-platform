@@ -2751,6 +2751,140 @@ def build_phase_c_input(db: Session, review_date: date, *, run_date: date | None
     }
 
 
+
+def ensure_post_close_phase_c_task(
+    db: Session,
+    *,
+    review_date: date | None = None,
+    run_id: int | None = None,
+    run_date: date | None = None,
+    reason: str = "post_close",
+) -> dict:
+    """Idempotently queue a manual Phase C retrospect after afternoon Phase B.
+
+    Intended call sites: pipeline Phase B completion (paper/quant path) and
+    finalize_manual_pipeline_after_live_advice. Soft-skips on empty/incomplete
+    days so callers never fail the main post-close run.
+
+    Returns:
+      {status: created|reused|skipped|already_done, review_date, run_id?, task_id?, detail}
+    """
+    from app.models.daily_retrospect import DailyRetrospect
+    from app.utils.trading_dates import is_trading_day_safe
+
+    run_date = run_date or local_today()
+    review = review_date
+    run = None
+    if run_id is not None:
+        run = db.get(AnalysisRun, run_id)
+    if review is None and run is not None:
+        review = run.market_snapshot_date or run.run_date
+    if review is None:
+        review = run_date
+
+    result = {
+        "status": "skipped",
+        "review_date": str(review),
+        "run_id": run_id,
+        "reason": reason,
+        "detail": "",
+    }
+
+    try:
+        if not is_trading_day_safe(review):
+            result["detail"] = "non_trading_day"
+            return result
+
+        existing_retro = (
+            db.query(DailyRetrospect)
+            .filter(DailyRetrospect.date == review)
+            .first()
+        )
+        if existing_retro is not None:
+            result["status"] = "already_done"
+            result["detail"] = f"daily_retrospect#{existing_retro.id}"
+            return result
+
+        # Reuse any still-active phase_c for this review_date (any run).
+        active_statuses = ("pending", "submitted", "applying", "finalizing")
+        active_tasks = (
+            db.query(ManualAITask)
+            .filter(
+                ManualAITask.task_type == TASK_PHASE_C,
+                ManualAITask.status.in_(active_statuses),
+            )
+            .order_by(desc(ManualAITask.id))
+            .limit(30)
+            .all()
+        )
+        for task in active_tasks:
+            ref = _json_loads(task.input_ref, {}) or {}
+            payload = _json_loads(task.input_json, {}) or {}
+            task_review = str(ref.get("review_date") or payload.get("review_date") or "")
+            if task_review == str(review):
+                result["status"] = "reused"
+                result["task_id"] = task.id
+                result["run_id"] = task.run_id
+                result["detail"] = f"active_task#{task.id}"
+                return result
+
+        # Prefer explicit run_id; otherwise resolve via Phase C finder.
+        try:
+            input_data = build_phase_c_input(db, review, run_date=run_date)
+        except ValueError as e:
+            result["detail"] = f"data_incomplete:{e}"
+            logger.info(f"[phase-c] post-close ensure skipped for {review}: {e}")
+            return result
+
+        resolved_run_id = input_data.get("run_id") or run_id
+        result["run_id"] = resolved_run_id
+
+        # If an applied phase_c already exists for this run+date, treat as done
+        # even when DailyRetrospect row was manually deleted (defensive).
+        if resolved_run_id is not None:
+            applied = (
+                db.query(ManualAITask)
+                .filter(
+                    ManualAITask.task_type == TASK_PHASE_C,
+                    ManualAITask.run_id == resolved_run_id,
+                    ManualAITask.status == "applied",
+                )
+                .order_by(desc(ManualAITask.id))
+                .first()
+            )
+            if applied is not None:
+                payload = _json_loads(applied.input_json, {}) or {}
+                if str(payload.get("review_date") or "") == str(review):
+                    result["status"] = "already_done"
+                    result["task_id"] = applied.id
+                    result["detail"] = f"applied_task#{applied.id}"
+                    return result
+
+        task = create_task(
+            db,
+            TASK_PHASE_C,
+            run_id=resolved_run_id,
+            input_ref={"review_date": str(review), "source": reason},
+            input_json=input_data,
+            dedupe_pending=True,
+            dedupe_active=True,
+        )
+        result["status"] = "created" if task.status == "pending" else "reused"
+        result["task_id"] = task.id
+        result["detail"] = f"task#{task.id}"
+        logger.info(
+            f"[phase-c] post-close ensure {result['status']} "
+            f"review={review} run={resolved_run_id} task={task.id} via {reason}"
+        )
+        return result
+    except Exception as e:
+        # Never break Phase B / finalize on retrospect queue failure.
+        logger.warning(f"[phase-c] post-close ensure failed (ignored): {e}", exc_info=True)
+        result["status"] = "skipped"
+        result["detail"] = f"error:{type(e).__name__}:{e}"
+        return result
+
+
 def _apply_pipeline_scoring(db: Session, task: ManualAITask, output: Any) -> dict:
     run = db.get(AnalysisRun, task.run_id)
     if not run:

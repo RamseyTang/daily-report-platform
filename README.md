@@ -12,7 +12,7 @@
 1. **Phase A**：新闻采集（开关以 `system_config` 的 `news.*` 为准）→ 规则预筛/去重（≤300 条，`app/services/news_prefilter.py`）→ 生成精简手动打分任务 → 人工/助手打分后提交（`backend/scripts/manual_ai.py`）
 2. **Phase B**：行情快照与因子 → `admission.mode=quant_topn` 每日 Top5（同行业≤2）→ 顺势回撤入场 `strategy.entry_mode=pullback_ma`（MA10×1.01 限价，5 个交易日有效）→ 大盘环境 `strategy.regime_filter=slots`（有利 5 仓 / 不利 2 仓）
 3. **盘中**：`trigger_monitor` 按待买池模拟成交；离场为收盘 -6% 止损、盘中 -8% 保险止损、破 MA20/MA20 拐头、新利空、持有 5 日到期
-4. **Phase C**：收盘复盘（手动），写 `daily_retrospects`
+4. **Phase C**：收盘复盘（Phase B/`continue` 后自动创建手动任务，也可 UI/CLI），写 `daily_retrospects`
 
 ## 目录
 - `backend/app`：FastAPI（api / services / models）；`backend/legacy`：采集器、持仓 tracker（`legacy/data/positions.json` 为持仓唯一真源）、钉钉

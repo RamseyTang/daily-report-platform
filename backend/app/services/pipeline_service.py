@@ -1876,6 +1876,21 @@ def run_full_pipeline(
         except Exception as e:
             logger.warning(f"  [卖后复盘] 失败（不影响流程）: {e}")
 
+        # ── Phase C：收盘后自动创建手动复盘任务（幂等；空池/缺数不阻断）──
+        try:
+            from app.services.manual_ai_service import ensure_post_close_phase_c_task
+            _review_date = market_snapshot_date_for_run(run) or run.run_date or local_today()
+            phase_c_ensure = ensure_post_close_phase_c_task(
+                db,
+                review_date=_review_date,
+                run_id=run.id,
+                run_date=run.run_date or local_today(),
+                reason="post_close_phase_b",
+            )
+            logger.info(f"  [phase-c] ensure {phase_c_ensure}")
+        except Exception as e:
+            logger.warning(f"  [phase-c] ensure 失败（不影响流程）: {e}")
+
         # 成功完成 → 清除本次 run 的所有缓存（阶段缓存 + AI 批次缓存）。
         # 注意：manual live advice 分支会在上面提前 return，缓存需留给最终收尾推送。
         try:
@@ -2572,6 +2587,20 @@ def finalize_manual_pipeline_after_live_advice(
     run.error_msg = None
     db.commit()
     _record_completed_trigger_execution_audit(db, run)
+
+    try:
+        from app.services.manual_ai_service import ensure_post_close_phase_c_task
+        _review_date = market_snapshot_date_for_run(run) or run.run_date or local_today()
+        phase_c_ensure = ensure_post_close_phase_c_task(
+            db,
+            review_date=_review_date,
+            run_id=run.id,
+            run_date=run.run_date or local_today(),
+            reason="post_close_after_live_advice",
+        )
+        logger.info(f"[manual-ai] phase-c ensure {phase_c_ensure}")
+    except Exception as e:
+        logger.warning(f"[manual-ai] phase-c ensure 失败（不影响收尾）: {e}")
 
     if push_dingtalk:
         patch_legacy_config(notification_config=get_notification_config_dict(db))

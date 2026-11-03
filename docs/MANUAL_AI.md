@@ -13,7 +13,9 @@
 |---|---|---|
 | pipeline_scoring | Phase A 新闻打分 | 主要人工任务 |
 | pipeline_decision | B3 综合报告 | 不再产生（规则生成） |
-| live_advice / phase_c / stock_analysis / round_report / scoring_resolution | 对应模式为 manual 时 | 按需 |
+| live_advice | 对应模式为 manual 且非 paper | paper 模式跳过 |
+| phase_c | Phase B/`continue` 完成后自动；也可 UI/CLI 手动 | 每交易日下午应有 |
+| stock_analysis / round_report / scoring_resolution | 对应模式为 manual 时 | 按需 |
 
 ## 流程（一次 run）
 1. `python scripts/manual_ai.py new-run`（离线复用最新 run 的新闻缓存）或正常采集/`POST /api/pipeline/run`
@@ -29,6 +31,18 @@
    - 不推送钉钉
 6. `continue RUN_ID`：执行 Phase B（行情、因子、quant_topn Top5、模拟盘待触发池）。2026-10-30 起为顺势回撤：先复核旧待买单（按最新 MA10 重算限价，趋势破坏/利空归档），再按 趋势+MACD+防追高+利空否决 选候选，买入价=MA10×1.01、有效 5 个交易日；行情不在上升趋势时可能 0 只入池，属正常。命令不变
    - 不调用 LLM，不发钉钉
+
+
+
+## 收盘复盘 Phase C（下午分析后自动）
+
+- 触发时机：每个交易日 **Phase B / `continue` 完成后**自动调用 `ensure_post_close_phase_c_task`（幂等）。
+  - paper + quant_topn 路径：Phase B 直接 `completed` 后创建 `phase_c` 手动任务。
+  - 若仍走手动 `live_advice`：在 `finalize_manual_pipeline_after_live_advice` 收尾时创建。
+- 幂等规则：同日已有 `daily_retrospects`、或已有 pending/active `phase_c`、或数据质量不达标 → 跳过，**不阻断**空池日 Phase B。
+- 手动补建：`python scripts/manual_ai.py phase-c [YYYY-MM-DD]`（等价 UI「推荐复盘」生成 / `POST /api/pipeline/phase-c`）。
+- 模式：`ai_mode.phase_c=manual`；禁止付费 LLM。Javis 对任务 dump → 写结果 → submit/apply 后写入 `daily_retrospects`。
+- 钉钉：复盘任务应用时按通知配置推送；演练请 `--no-push`。不要发测试推送。
 
 API 等价：
 - `GET /api/manual-ai/tasks`

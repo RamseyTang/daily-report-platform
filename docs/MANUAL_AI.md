@@ -150,9 +150,9 @@ API 等价：
 - `dump` 对命中条目加 `bsec` 提示；输出可带 `bsec`；写入 `scoring_metadata_json.beneficiary_sectors`
 - 配置 `news.policy_beneficiary_affects_selection` 默认 off：不改 `AnalyzedNews.sector` 主值，不影响 Phase B 选股；on 时才把受益板块拼进 sector 供聚合/观察
 
-### 4) 周一 08:30 盘前政策打分
+### 4) 交易日 08:30 盘前政策打分 + 同规则推荐入库
 
-命令序列（供定时助手照做；排练务必加 `--no-push`）：
+命令序列（供定时助手/routine 照做；排练务必加 `--no-push`）：
 
 1. `cd backend`
 2. `.venv\Scripts\python.exe scripts\manual_ai.py preopen --no-push`
@@ -162,7 +162,10 @@ API 等价：
 6. `.venv\Scripts\python.exe scripts\manual_ai.py submit TASK_ID RESULT.json --no-push`（正式推送时去掉 `--no-push`，且需 `DRP_NOTIFICATIONS_ENABLED=1`）
 
 说明：
-- 不跑 Phase B、不建订单、不占收盘 `run_guard` 的 `scored`/`phase_b`；使用 `preopen_scored`
-- 钉钉标题示例：盘前政策打分（周一 08:30）（关键政策+受益板块、持仓/待买利空≥6.5、一句盘面）
-- 收盘流程对同日 preopen 已打分标题去重并保留原分；利空照常进入既有否决/离场窗口
-- 非交易日拒绝
+- `submit` 后：先记 `run_guard.phase=preopen_scored`，再跑 **Phase-B 同规则** 的观望/待买池更新（`preopen_recs`）
+- 行情只用 **上一交易日收盘**（`pipeline_market_date`，盘前 <09:15 → 前一交易日 DB 快照）；**不追今日开盘缺口**，不调实时行情补历史
+- 入场规则与收盘 Phase B 相同（holdout 期间不改参数）：regime slots、MA 过滤、MA10×1.01 限价、利空否决（含刚提交的分）；不发明更松规则
+- 钉钉 + `manual_io/preopen_recs_RUN.json` + `preopen_push_preview_RUN.md` 列出新推荐：代码、买入限价、有效至、止损，并注明「基于上一交易日收盘」
+- **不占**收盘 `run_guard` 的 `scored`/`phase_b`；盘前守卫是 `preopen_scored` / `preopen_recs`
+- 收盘流程：同日 preopen 已打分标题去重保留原分；待买池按 code 去重，不会因盘前已入库而双重买入；收盘会 `refresh_pullback_watchlist` 按最新收盘重算限价
+- 非交易日拒绝；策略参数仍处 2026-11-02 起 holdout，禁止 retune

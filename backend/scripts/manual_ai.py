@@ -13,7 +13,7 @@
                                                             需要 --force "原因"
   python scripts/manual_ai.py preopen [--no-push] [--force "原因"]
                                                             交易日盘前政策打分：采集自上次窗口末，生成 must_score 任务（政策+持仓/自选/待买）。
-                                                            不跑 Phase B、不占用收盘 run_guard；submit 后写库并可推送钉钉。排练务必 --no-push。
+                                                            submit 后按上一交易日收盘做同规则推荐入库（preopen_recs），不占收盘 scored/phase_b；钉钉列出新推荐。排练务必 --no-push。
 规则见 docs/MANUAL_AI.md（p6 严格打分流程）。
 """
 import json
@@ -190,26 +190,66 @@ def cmd_submit(db, task_id, path):
     result = apply_task(db, int(task_id), push_dingtalk=False if preopen else (not NO_PUSH))
     if rep is not None and run is not None:
         if preopen:
-            from app.services.manual_ai_preopen import record_preopen_guard, build_preopen_dingtalk, push_preopen_dingtalk
+            from app.services.manual_ai_preopen import (
+                record_preopen_guard, build_preopen_dingtalk, push_preopen_dingtalk,
+                run_preopen_pool_update,
+            )
             record_preopen_guard(db, run, sc, bool(FORCE and problems), FORCE or "preopen")
-            # Build push from stage cache analyzed_news
+            pool = {}
+            try:
+                pool = run_preopen_pool_update(
+                    db, run, force=bool(FORCE and problems), force_reason=FORCE or "preopen_recs",
+                )
+                brief_recs = [
+                    {"code": r.get("code"), "name": r.get("name"), "buy_price": r.get("buy_price"),
+                     "valid_until": r.get("valid_until"),
+                     "stop_loss": r.get("stop_loss") or r.get("hard_stop_loss")}
+                    for r in (pool.get("accepted") or [])
+                ]
+                print("盘前推荐入库：", json.dumps({
+                    "market_data_date": pool.get("market_data_date"),
+                    "accepted_count": pool.get("accepted_count"),
+                    "accepted": brief_recs,
+                    "admission_stats": pool.get("admission_stats"),
+                    "refresh": pool.get("refresh"),
+                    "prior_close_only": True,
+                    "guard_phase": pool.get("guard_phase"),
+                }, ensure_ascii=False, default=str))
+                dump_recs = Path(IO_DIR) / f"preopen_recs_{run.id}.json"
+                os.makedirs(IO_DIR, exist_ok=True)
+                dump_recs.write_text(json.dumps(pool, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+                print(f"已写推荐 dump {dump_recs}")
+            except Exception as e:
+                print(f"盘前推荐入库失败（打分已保存，不阻断）: {e}")
+                pool = {}
+            # Build push from stage cache analyzed_news + new recommendations
             try:
                 from app.services.pipeline.cache import StageCache, _stage_cache_path
                 analyzed = StageCache(_stage_cache_path(run.id)).get("analyzed_news", []) or []
                 market_view = ""
                 if isinstance(output, dict):
                     market_view = str(output.get("market_view") or output.get("md") or "")
-                title, body = build_preopen_dingtalk(analyzed, market_view=market_view)
+                if pool.get("market_view"):
+                    market_view = (market_view + "；" if market_view else "") + str(pool.get("market_view"))
+                title, body = build_preopen_dingtalk(
+                    analyzed,
+                    market_view=market_view,
+                    recommendations=pool.get("accepted") or [],
+                    market_data_date=str(pool.get("market_data_date") or ""),
+                )
                 push_res = push_preopen_dingtalk(title, body, enabled=not NO_PUSH)
                 print("盘前推送：", json.dumps({k: push_res.get(k) for k in ("pushed", "reason", "title")}, ensure_ascii=False))
                 if NO_PUSH:
                     preview = Path(IO_DIR) / f"preopen_push_preview_{run.id}.md"
                     os.makedirs(IO_DIR, exist_ok=True)
-                    preview.write_text(f"# {title}\n\n{body}\n", encoding="utf-8")
+                    preview.write_text(f"# {title}
+
+{body}
+", encoding="utf-8")
                     print(f"已写预览 {preview}")
             except Exception as e:
                 print(f"盘前推送构建失败: {e}")
-            # Keep run paused / after preopen — do not invite Phase B by accident
+            # Preopen done — do not record post-close scored/phase_b; continue stays separate
             run.status = "completed"
             run.completed_at = run.completed_at or __import__("app.utils.time_utils", fromlist=["local_now"]).local_now()
             db.commit()
@@ -293,7 +333,7 @@ def cmd_preopen(db):
     print(f"下一步：python scripts/manual_ai.py dump {res['task_id']}")
     print(f"打分后：python scripts/manual_ai.py check {res['task_id']} RESULT.json")
     print(f"提交：python scripts/manual_ai.py submit {res['task_id']} RESULT.json" + (" --no-push" if NO_PUSH else ""))
-    print("注意：preopen 不跑 Phase B；收盘流程用 new-run/正常采集，会自动去重已盘前打分条目。")
+    print("注意：submit 后会按上一交易日收盘做同规则推荐入库（preopen_recs，不占收盘 phase_b）；收盘流程去重待买池，不重复买入。")
 
 
 def main(argv):

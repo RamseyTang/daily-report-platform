@@ -32,3 +32,12 @@
 - 钉钉与 `manual_io/preopen_recs_*.json` 列出新推荐（代码、限价、有效至、止损）；不追今日开盘缺口
 - 收盘去重待买池；备份 `D:\A\backups\20261103_preopen_rec_pre\`；提交 `a10669c` / `c1838a1`
 - 2026-11-03：Phase B/`continue` 完成后自动幂等创建 `phase_c` 手动复盘任务（`ensure_post_close_phase_c_task`）；补 CLI `phase-c`；空池/缺数不阻断。根因：paper+quant 后不再经 live_advice，人工忘记点「推荐复盘」。
+
+## 2026-11-03 开启模拟实盘纪元（paper，本金 20 万）
+- `trading.mode=paper` 保持不变；`live_accounts.auto_execution_paused=1` 保持暂停；**不开真钱实盘**
+- 实盘模拟账户本金重置为 **200,000 CNY**（原 480,540 空仓闲置资金）；持仓/成交仍为 0
+- 名义本金与目标写入 system_config：`paper.notional_capital` / `paper.goals` / `paper.sim_epoch`（**不是** strategy.*，holdout 不调参）
+- 权益日记：`backend/legacy/data/paper_equity_journal.json`（gitignore）；持仓真源仍是 `positions.json`
+- 日常：盘中 trigger_monitor 模拟成交 → 收盘 Phase B → 自动排队 Phase C 复盘；归因新单 `manual/grok`
+- 目标（志向，非策略改参）：起码赚回订阅费；最好年化约 20%
+- 备份：`D:\A\backups\20261103_paper_sim_pre\`

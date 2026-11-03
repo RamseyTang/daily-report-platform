@@ -15,6 +15,24 @@
       </div>
     </div>
 
+    <section class="lab-section timing-section" aria-labelledby="shadow-pf-title">
+      <div class="section-head">
+        <h3 id="shadow-pf-title">组合级影子对照（holdout 起 {{ shadowPf?.holdout_start || '—' }}，只记录不下单）</h3>
+        <el-button :icon="Refresh" circle size="small" aria-label="刷新影子对照" @click="loadShadowPf" />
+      </div>
+      <p class="timing-note">{{ shadowPf?.summary_line || '暂无数据（日K同步完成后自动重放，或运行 scripts/shadow_portfolios.py run）' }}</p>
+      <el-table v-if="shadowPf" :data="shadowPf.variants" size="small" stripe>
+        <el-table-column prop="label" label="变体" min-width="260" />
+        <el-table-column label="权益" width="120"><template #default="{ row }">{{ number(row.latest?.equity) }}</template></el-table-column>
+        <el-table-column label="收益" width="90"><template #default="{ row }"><span :class="pnlClass(row.latest?.return_pct)">{{ formatPnl(row.latest?.return_pct) }}</span></template></el-table-column>
+        <el-table-column label="持仓/待买" width="90"><template #default="{ row }">{{ row.latest?.open_count ?? 0 }} / {{ row.latest?.pending_count ?? 0 }}</template></el-table-column>
+        <el-table-column prop="trades" label="平仓笔数" width="90" />
+        <el-table-column label="胜率" width="80"><template #default="{ row }">{{ row.win_rate ?? '—' }}</template></el-table-column>
+        <el-table-column label="均笔" width="90"><template #default="{ row }">{{ formatPnl(row.avg_pnl_pct) }}</template></el-table-column>
+        <el-table-column prop="readiness" label="样本" min-width="150" />
+      </el-table>
+      <p v-for="(why, key) in (shadowPf?.not_implemented || {})" :key="key" class="timing-note">{{ key }}：不可实现 — {{ why }}</p>
+    </section>
     <ResearchWatchQueue />
     <ResearchAdmissionProgress />
     <p class="timing-note">仅研究观察，不自动晋升策略，不触发交易。{{ reportScope }}</p>
@@ -662,7 +680,12 @@ const resizeCharts = () => {
   navChart?.resize()
 }
 
+const shadowPf = ref<any>(null)
+async function loadShadowPf() {
+  try { shadowPf.value = await api.get('/strategy-metrics/shadow-portfolios') } catch { shadowPf.value = null }
+}
 onMounted(() => {
+  loadShadowPf()
   loadReport()
   loadTiming()
   loadObserver()

@@ -78,3 +78,4 @@ docs/archive/**/manual-analysis/inputs/
 docs/archive/**/manual-analysis/outputs/
 
 backend/reports/
+backend/legacy/data/shadow_pools/

@@ -1497,6 +1497,13 @@ def run_full_pipeline(
                 rec_result = quant_topn(_details, existing_codes=_existing, config=_qcfg, factor_map=factor_map,
                                         price_features=_pf, negative_codes=_neg)
                 logger.info(f"  [量化TopN] {rec_result.get('admission_stats')}")
+                try:  # 影子组合对照：只落盘 quant_topn 输入，不影响 live
+                    from app.services.shadow_portfolios import capture_live_pool
+                    capture_live_pool(market_date=_market_data_date or run.run_date, run_id=run.id, details=_details,
+                                      factor_map=factor_map, price_feats=_pf, negative_codes=_neg, regime=_regime,
+                                      analyzed_news=analyzed_news)
+                except Exception as e:
+                    logger.warning(f"  [影子组合] 候选池落盘跳过: {e}")
                 if _regime is not None and isinstance(rec_result, dict):
                     from app.services.market_regime import regime_text as _rt
                     rec_result["market_regime"] = _regime

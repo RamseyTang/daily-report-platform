@@ -551,6 +551,15 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
     return {"received": len(records), "stored": stored}
 
 
+def _shadow_after_sync(target) -> None:
+    """影子组合对照（只记录，不下单/不推送）；任何异常都吞掉，不影响K线同步。"""
+    try:
+        from app.services.shadow_portfolios import maybe_run_after_kline_sync
+        maybe_run_after_kline_sync(target)
+    except Exception as exc:  # pragma: no cover - 防御
+        logger.warning("[影子组合] 跳过: %s", exc)
+
+
 def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, force: bool = False) -> dict:
     db = SessionLocal()
     try:
@@ -589,6 +598,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
                 factor_warmup=factor_warmup,
                 **base,
             )
+            _shadow_after_sync(target)
             return get_daily_kline_sync_status()
 
         _set_state(
@@ -674,6 +684,8 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             result=result,
             factor_warmup=factor_warmup,
         )
+        if status == "completed":
+            _shadow_after_sync(target)
         return get_daily_kline_sync_status()
     finally:
         db.close()

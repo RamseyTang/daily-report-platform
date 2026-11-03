@@ -43,3 +43,9 @@
 - 备份：`D:\A\backups\20261103_paper_sim_pre\`
 
 - 2026-11-03 p9：paper 自动镜像成交到模拟实盘 20 万（paper_mirror / paper_exit_notify），钉钉区分【持仓追踪】【模拟实盘】；T+1 延迟卖出；备份 D:\A\backups\20261103_paper_autoexec_pre\
+
+## 2026-11-03 组合级影子对照（portfolio-shadow-v1，只记录，holdout 不改参）
+- 现有「策略实验」里的 candidate_shadow（候选排序反事实）/ timing_shadow（时点反事实）自 2026-10-28（run 162）起无新数据：quant_topn 通道不再写 candidate_feature_snapshots；代码与历史数据保留不动。它们是候选级、不模拟组合/离场，故新增组合级引擎并挂在同一「策略实验」页 + `/api/strategy-metrics/shadow-portfolios`（扩展，不替换）。
+- 变体：baseline（复刻 live）/ S1 高确信（关联新闻≥8 且环境有利）/ S2 环境不利 0 槽 / S3 去 5 日到期改持仓高点 -8% 移动止损；S4 基本面过滤不可实现（库内无业绩预告/分析师评级数据）。每变体 20 万、费用同 paper_mirror，自 2026-11-02 起正向重放。
+- 输入冻结在 `shadow_candidate_pools`（live pipeline 钩子落 `legacy/data/shadow_pools/*.json`；缺失时离线重建，口径同盘前推荐）；派生 `shadow_portfolio_events` / `shadow_portfolio_daily`。日K同步完成后自动重放（每个 目标日+最新收盘run 一次）；不下单、不推送钉钉。
+- 查看：策略实验页顶部卡片；`backend\.venv\Scripts\python.exe backend\scripts\shadow_portfolios.py report|line|run`。备份 `D:\A\backups\20261103_shadow_pre\`

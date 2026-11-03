@@ -133,6 +133,7 @@ def init_db():
         daily_retrospect, factor, manual_ai, kline, post_exit_outcome,
         strategy_metrics,
         historical_research,
+        shadow_portfolio,
     )
     _ensure_sqlite_wal()
     Base.metadata.create_all(bind=engine)

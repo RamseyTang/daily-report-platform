@@ -345,3 +345,10 @@ def strategy_report(
     if window not in (1, 3, 5, 10):
         raise HTTPException(status_code=422, detail="window must be one of 1, 3, 5, 10")
     return strategy_period_report(db, period=period, top_k=top_k, window=window)
+
+@router.get("/shadow-portfolios")
+def shadow_portfolios(db: Session = Depends(get_db)):
+    """组合级影子对照（portfolio-shadow-v1，只读；重放由日K同步后自动触发或 CLI 执行）。"""
+    from app.services.shadow_portfolios import report, summary_line
+
+    return {**report(db), "summary_line": summary_line(db)}

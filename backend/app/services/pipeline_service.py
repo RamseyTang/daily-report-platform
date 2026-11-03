@@ -1218,6 +1218,12 @@ def run_full_pipeline(
                                               extra_negative_codes=_xneg)
                     for _x in _exits:
                         logger.info(f"  [策略离场] {_x['name']}({_x['code']}) @{_x['price']}: {_x['reason']}")
+                    if _exits:
+                        try:
+                            from app.services.paper_exit_notify import notify_post_close_exits
+                            notify_post_close_exits(db, _exits)
+                        except Exception as e:
+                            logger.warning(f"  [模拟实盘] 收盘离场同步/推送失败（忽略）: {e}")
             except Exception as e:
                 logger.warning(f"  统一离场规则执行失败（忽略）: {e}")
 

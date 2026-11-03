@@ -28,3 +28,15 @@
 3. **收盘后**：Phase B/`continue` 完成后应自动有 Phase C；用 `manual_ai.py dump <task_id>` 做复盘并提交
 4. **日报**：报告 tracker 持仓/待买/待卖，并用名义 20 万换算大致权益；标注 account_scope=tracker vs live
 5. **禁止**：未获明确同意不要把 `trading.mode` 改为 live；不要发测试钉钉；不要读/打印 .env
+
+## 自动模拟成交（2026-11-03 起，无需手动点）
+
+- `trading.mode=paper` 且 `paper.auto_mirror=on`（默认 on）时，**持仓追踪**每笔成交自动镜像到**模拟实盘** 20 万账本（`app/services/paper_mirror.py`）
+  - 买入：trigger_monitor 待买池到价成交 → 预算 = min(现金, 总权益 × 单票仓位%)，100 股整数倍
+  - 卖出：盘中待卖/-8% 保险止损（trigger_monitor）与收盘离场 -6%/破MA20/利空/5日到期（`apply_exit_rules` → `paper_exit_notify.py`）
+  - 费用：佣金 0.025%（最低 5 元）+ 卖出印花税 0.05% + 过户费 0.001%
+  - T+1：当日买入部分不卖，写入 `paper.deferred_sells`，下一交易日盘中按现价补卖
+- 不碰 `auto_execution_paused`，不调用任何券商；live advice/LLM 路径不变
+- 关闭：把 `paper.auto_mirror` 设为 `"off"`
+- 两本账可能偏差：tracker 按仓位%记收益，模拟实盘按整手/现金/费用；现金不足 1 手时模拟实盘跳过
+- 钉钉：标题前缀 `【持仓追踪】` 与 `【模拟实盘】`；模拟实盘消息附成交金额、费用、成交后现金/总权益、已实现盈亏

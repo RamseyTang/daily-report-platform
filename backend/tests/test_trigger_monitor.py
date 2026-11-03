@@ -1781,7 +1781,7 @@ def test_signal_title_contains_stock_prices_action_and_urgency(app_module):
     from app.services.trigger_monitor import _signal_title
 
     buy_title = _signal_title(
-        scope="追踪",
+        scope="持仓追踪",
         action="买入",
         name="平安银行",
         code="000001",
@@ -1790,7 +1790,7 @@ def test_signal_title_contains_stock_prices_action_and_urgency(app_module):
         urgency="medium",
     )
     sell_title = _signal_title(
-        scope="追踪",
+        scope="持仓追踪",
         action="止损卖出",
         name="万科A",
         code="000002",
@@ -1799,8 +1799,8 @@ def test_signal_title_contains_stock_prices_action_and_urgency(app_module):
         urgency="high",
     )
 
-    assert buy_title == "【较急·追踪买入】平安银行(000001) 买入价10.60 目标价14.00"
-    assert sell_title == "【紧急·追踪止损卖出】万科A(000002) 卖出价9.40 目标卖出价9.50"
+    assert buy_title == "【持仓追踪】【较急·买入】平安银行(000001) 买入价10.60 目标价14.00"
+    assert sell_title == "【持仓追踪】【紧急·止损卖出】万科A(000002) 卖出价9.40 目标卖出价9.50"
 
 
 def test_signal_lines_include_reference_position_target_and_quantity(app_module, monkeypatch):
@@ -1808,7 +1808,7 @@ def test_signal_lines_include_reference_position_target_and_quantity(app_module,
 
     monkeypatch.setattr(trigger_monitor, "local_now", lambda: datetime(2026, 6, 25, 10, 30, 0))
     lines = trigger_monitor._signal_lines(
-        scope="实盘模拟",
+        scope="模拟实盘",
         action="买入",
         name="平安银行",
         code="000001",
@@ -1928,8 +1928,8 @@ def test_run_once_triggers_tracker_and_live_candidate(app_module, db, tmp_path, 
     assert outcome.live_execution_status == "executed"
     assert outcome.live_execution_price == 10.6
     assert {notice["title"] for notice in notices} == {
-        "【较急·追踪买入】平安银行(000001) 买入价10.60 目标价14.00",
-        "【较急·实盘模拟买入】平安银行(000001) 买入价10.60 目标价14.00",
+        "【持仓追踪】【较急·买入】平安银行(000001) 买入价10.60 目标价14.00",
+        "【模拟实盘】【较急·买入】平安银行(000001) 买入价10.60 目标价14.00",
     }
     assert all("紧迫度：**较急**" in notice["content"] for notice in notices)
 

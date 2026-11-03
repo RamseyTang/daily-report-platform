@@ -3205,7 +3205,7 @@ def _signal_title(
     """钉钉通知栏可直接读懂的单标的标题。"""
     signal_label, target_label = _signal_price_labels(action)
     return (
-        f"【{_urgency_label(urgency)}·{scope}{action}】"
+        f"【{scope}】【{_urgency_label(urgency)}·{action}】"
         f"{name or code}({code}) "
         f"{signal_label}{_price_text(signal_price)} "
         f"{target_label}{_price_text(target_price)}"
@@ -3229,7 +3229,7 @@ def _signal_lines(
     urgency_text = _urgency_label(urgency)
     signal_label, target_label = _signal_price_labels(action)
     lines = [
-        f"### {urgency_text} · {scope}{action}",
+        f"### 【{scope}】{urgency_text} · {action}",
         f"> 股票：**{name or code}（{code}）**",
         f"> {signal_label}：**{_price_text(signal_price)}**",
         f"> {target_label}：**{_price_text(target_price)}**",
@@ -3371,7 +3371,7 @@ def _tracker_execution_notification(event: dict) -> dict:
         "减仓" if result.get("type") == "reduce" else "卖出"
     )
     return {
-        "scope": "追踪",
+        "scope": "持仓追踪",
         "action": action,
         "name": details.get("name") or event.get("code"),
         "code": event.get("code"),
@@ -3663,6 +3663,11 @@ def _run_trigger_monitor_once_unlocked(
     codes = {w.get("code") for w in tracker_items}
     codes.update(s.get("code") for s in pending_sells)
     codes.update(c.code for c in live_candidates)
+    try:
+        from app.services.paper_mirror import deferred_codes
+        codes.update(deferred_codes(db))
+    except Exception as _e:
+        logger.debug("[paper-mirror] 读取延迟卖出失败: %s", _e)
     codes = {str(c or "").strip() for c in codes if str(c or "").strip()}
     if not codes:
         db.commit()
@@ -3826,7 +3831,7 @@ def _run_trigger_monitor_once_unlocked(
                     price=decision["price"],
                 )
                 notify_events.append({
-                    "scope": "追踪",
+                    "scope": "持仓追踪",
                     "action": "买入",
                     "name": item.get("name") or code,
                     "code": code,
@@ -3837,6 +3842,18 @@ def _run_trigger_monitor_once_unlocked(
                     "reason": decision["reason"],
                     "_execution_event_id": result.get("_execution_event_id"),
                 })
+                try:
+                    from app.services.paper_mirror import mirror_buy
+                    _sim = mirror_buy(
+                        db, code=code, name=str(item.get("name") or code), price=_f(decision["price"]),
+                        position_size=item.get("position_size") or "", reason=decision["reason"],
+                    )
+                    if _sim:
+                        _sim["target_price"] = item.get("target_price")
+                        notify_events.append(_sim)
+                        live_triggered += 1
+                except Exception as _e:
+                    logger.warning("[paper-mirror] 模拟实盘买入失败（tracker 已成交，不回滚）: %s", _e)
 
     for item in pending_sells:
         code = str(item.get("code") or "").strip()
@@ -3866,7 +3883,7 @@ def _run_trigger_monitor_once_unlocked(
         if decision.get("notify_warning"):
             linked_position = tracker_open_by_id.get(item.get("position_id")) or {}
             warning_events.append({
-                "scope": "追踪",
+                "scope": "持仓追踪",
                 "action": "卖出确认",
                 "name": item.get("name") or code,
                 "code": code,
@@ -3898,7 +3915,7 @@ def _run_trigger_monitor_once_unlocked(
             action_label = "减仓" if item.get("is_reduce") else "卖出"
         linked_position = tracker_open_by_id.get(item.get("position_id")) or {}
         notify_events.append({
-            "scope": "追踪",
+            "scope": "持仓追踪",
             "action": action_label,
             "name": item.get("name") or code,
             "code": code,
@@ -3910,6 +3927,28 @@ def _run_trigger_monitor_once_unlocked(
             "reason": decision["reason"],
             "_execution_event_id": result.get("_execution_event_id"),
         })
+        try:
+            from app.services.paper_mirror import mirror_sell
+            _frac = 1.0
+            if item.get("is_reduce"):
+                _cur = _parse_position_pct(str(linked_position.get("position_size") or ""))
+                _to = _parse_position_pct(str(item.get("reduce_to") or ""))
+                _frac = (1 - _to / _cur) if _cur > 0 and 0 <= _to < _cur else 0.5
+            _sim = mirror_sell(
+                db, code=code, name=str(item.get("name") or code), price=_f(decision["price"]),
+                reason=decision["reason"], fraction=_frac, action=action_label,
+                urgency=item.get("urgency") or ("high" if _is_auto_stop_loss_item(item) else "medium"),
+            )
+            if _sim:
+                notify_events.append(_sim)
+        except Exception as _e:
+            logger.warning("[paper-mirror] 模拟实盘卖出失败（tracker 已成交，不回滚）: %s", _e)
+
+    try:
+        from app.services.paper_mirror import process_deferred_sells
+        notify_events.extend(process_deferred_sells(db, quote_map))
+    except Exception as _e:
+        logger.warning("[paper-mirror] T+1 延迟卖出处理失败: %s", _e)
 
     tracker_item_by_id = {str(w.get("id") or ""): w for w in tracker_items}
     for candidate in live_candidates:
@@ -4004,7 +4043,7 @@ def _run_trigger_monitor_once_unlocked(
                 _link_outcome_to_live_trade(db, candidate=candidate, trade=trade)
                 live_triggered += 1
                 notify_events.append({
-                    "scope": "实盘模拟",
+                    "scope": "模拟实盘",
                     "action": "买入",
                     "name": candidate.name or candidate.code,
                     "code": candidate.code,
@@ -4050,6 +4089,9 @@ def _run_trigger_monitor_once_unlocked(
                     "urgency", "reason", "reference_price", "position_target_price", "quantity",
                 )
             })
+            if event.get("scope") == "模拟实盘" and "equity_after" in event:
+                from app.services.paper_mirror import sim_lines
+                lines = [*lines, *sim_lines(event)]
             event_key = (
                 _notification_event_key(str(event.get("_execution_event_id")))
                 if event.get("_execution_event_id") else uuid.uuid4().hex

@@ -41,3 +41,5 @@
 - 日常：盘中 trigger_monitor 模拟成交 → 收盘 Phase B → 自动排队 Phase C 复盘；归因新单 `manual/grok`
 - 目标（志向，非策略改参）：起码赚回订阅费；最好年化约 20%
 - 备份：`D:\A\backups\20261103_paper_sim_pre\`
+
+- 2026-11-03 p9：paper 自动镜像成交到模拟实盘 20 万（paper_mirror / paper_exit_notify），钉钉区分【持仓追踪】【模拟实盘】；T+1 延迟卖出；备份 D:\A\backups\20261103_paper_autoexec_pre\

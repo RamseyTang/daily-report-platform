@@ -576,6 +576,18 @@ def create_preopen_run(db: Session, *, force: bool = False, force_reason: str = 
     db.refresh(run)
 
     stage_cache = StageCache(_stage_cache_path(run.id))
+    if stage_cache.data:
+        # SQLite may reuse a run id after a rehearsal row was removed; never let a
+        # stale cache (old preopen_recs / rec_result / analyzed_news) leak in.
+        import shutil, os
+        stale = f"{stage_cache.path}.stale_{local_now().strftime('%Y%m%d%H%M%S')}"
+        try:
+            shutil.copy2(stage_cache.path, stale)
+        except Exception as e:
+            logger.warning("[preopen] stale cache backup failed: %s", e)
+        logger.warning("[preopen] stale stage cache for run %s (keys=%s) backed up to %s and cleared",
+                       run.id, list(stage_cache.data.keys()), stale)
+        stage_cache.clear()
     news_window_start, news_window_end = _news_collection_window(db, run)
     logger.info("[preopen] collect window %s -> %s", news_window_start, news_window_end)
     collector = NewsCollector()
@@ -619,11 +631,17 @@ def create_preopen_run(db: Session, *, force: bool = False, force_reason: str = 
         input_json=lean_input if lean_input is not None else build_pipeline_scoring_input(run.id, raw_news, db=db),
         dedupe_active=True,
     )
-    try:
-        bind_manual_news(stage_cache, db=db, run_id=run.id, task_id=task.id)
-    except Exception as e:
-        logger.warning("[preopen] bind_manual_news: %s", e)
-    mark_run_manual_waiting(db, run.id, task.id, TASK_PIPELINE_SCORING)
+    if lean_input is None:  # same as pipeline_service: lean channel writes no freeze receipt
+        try:
+            bind_manual_news(stage_cache, task, run.id)
+        except Exception as e:
+            logger.warning("[preopen] bind_manual_news: %s", e)
+    mark_run_manual_waiting(
+        db, run, task,
+        phase="preopen_scoring",
+        message=f"盘前新闻采集完成，等待手动打分（task#{task.id}）",
+        progress=25,
+    )
     run.status = "paused"
     run.error_msg = json.dumps({
         "__paused__": True,

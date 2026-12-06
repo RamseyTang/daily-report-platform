@@ -553,7 +553,7 @@ def _store_stock_klines(db: Session, stock: dict, history: list[dict]) -> tuple[
         else:
             updated += 1
         item.name = name
-        item.open = _f(row.get("open"), _f(row.get("close")))
+        item.open = _f(row.get("open")) if row.get("open") is not None else None
         item.high = _f(row.get("high"), _f(row.get("close")))
         item.low = _f(row.get("low"), _f(row.get("close")))
         item.close = _f(row.get("close"))

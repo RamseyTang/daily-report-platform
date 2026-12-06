@@ -207,7 +207,7 @@ def rolling_any_max(arr, lb):
 
 def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, horizon, stop, news_th, news_lb,
                    start, end, macd=False, near_high=False, close_stop=False, cancel_ma20_down=False,
-                   trend_exit_close=False, allowed=None, mask_only=False):
+                   trend_exit_close=False, allowed=None, mask_only=False, expiry_review=False, max_hold_days_hard=15):
     ix, o, h, l, c, _ = S
     n = len(ix)
     use_news = variant in ("a", "c", "d")
@@ -286,6 +286,18 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
                     exit_j, exit_p, why = j, c[j], "trend_break"     # 模拟盘口径：收盘判定、收盘价离场
                     break
                 if j - fill_j + 1 >= horizon:
+                    if expiry_review:
+                        from app.services.expiry_review import expiry_review_decision
+                        decision = expiry_review_decision({'entry_price': buy}, close=c[j],
+                            days_held=j-fill_j+1, features={'ma20': ind['ma20'][j], 'ma20_prev5': ind['ma20_5'][j]},
+                            cfg={'max_hold_days': horizon, 'stop_loss_pct': stop*100,
+                                 'exit_on_negative_news': True, 'exit_on_ma20_break': True},
+                            negative_news=variant == 'd' and ind['neg'][j] >= 6.5,
+                            max_hold_days_hard=max_hold_days_hard)
+                        if decision:
+                            exit_j, exit_p, why = j, c[j], decision['category']
+                            break
+                        continue
                     exit_j, exit_p, why = j, c[j], "time"
                     break
             elif c[j] <= stop_p and not close_stop:
@@ -308,7 +320,8 @@ def simulate_stock(S, ind, cal_pos, bench, *, variant, entry, pb_kind, window, h
             if jj < n:
                 fwd[k] = c[jj] / buy - 1 - FEE - (bench[cal_pos[ix[jj]]] / base - 1)
         trades.append(dict(sig=ix[i], entry=ix[fill_j], exit=ix[exit_j], ret=ret, excess=ret - (bench[ge] / base - 1),
-                           days=exit_j - fill_j + 1, why=why, fwd=fwd, done=True))
+                           days=exit_j - fill_j + 1, why=why, fwd=fwd, done=True,
+                           post_exit={k: float(c[exit_j+k]/exit_p-1) for k in (5, 10) if exit_j+k < n}))
     return trades, signals, unfilled
 
 def metrics(trades, signals, unfilled):

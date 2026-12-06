@@ -81,7 +81,7 @@ def test_mixed_dates_warn_and_keep_valid_report(monkeypatch, invalid_date):
 def test_all_failure_evidence_bounds_and_redacts_dynamic_keys(monkeypatch, has_valid_report):
     sensitive_keys = [f"credential-{index}-" + "SENSITIVE" * 500 for index in range(200)]
     nested = {key: {key: "secret response value"} for key in sensitive_keys}
-    payload = {"cn": [{"date": "2026-09-08 12:00"}] if has_valid_report else [],
+    payload = {"cn": [{"date": "2026-09-08 12:00", "filename": "known.html"}] if has_valid_report else [],
                "us": {"password=private-user": nested},
                **{key: nested for key in sensitive_keys}}
     items, health = _collect_payload(monkeypatch, payload)
@@ -95,3 +95,26 @@ def test_all_failure_evidence_bounds_and_redacts_dynamic_keys(monkeypatch, has_v
     for forbidden in ("SENSITIVE", "credential-", "private-user", "password=", "secret response value"):
         assert forbidden not in serialized
     assert health["structure_evidence"]["shape"]["omitted_count"] > 0
+
+
+def test_guest_metadata_is_healthy_empty(monkeypatch):
+    items, health = _collect_payload(monkeypatch, {"cn": [], "us": [], "weekend": [], "gated": True, "tier": "guest"})
+    assert items == [] and health["status"] == "reachable_no_new"
+
+
+def test_logged_in_unknown_cn_keeps_us_weekend(monkeypatch):
+    row = {"date": "2026-09-08 12:00", "filename": "us.html", "insights": []}
+    items, health = _collect_payload(monkeypatch, {
+        "cn": [{"date": row["date"], "unknown": [{"x": 1}, {"y": 2}]}],
+        "us": [row], "weekend": [{**row, "filename": "weekend.html", "extra": "unused"}],
+        "gated": None, "tier": "member"})
+    assert len(items) == 2
+    assert health["status"] == "parser_failed" and health["structure_evidence"]
+    assert health["missing_filename_count"] == 1
+
+
+def test_weekend_only_and_duplicate_reports(monkeypatch):
+    row = {"date": "2026-09-08 12:00", "filename": "same.html"}
+    for us in ([], [row]):
+        items, health = _collect_payload(monkeypatch, {"cn": [], "us": us, "weekend": [row]})
+        assert len(items) == 1 and health["status"] == "ok"

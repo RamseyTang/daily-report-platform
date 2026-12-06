@@ -9,6 +9,7 @@ AI股票推荐引擎
   - 支持推荐买入、追踪持仓、推荐卖出三种操作
 """
 
+from app.services.condition_grammar import supported_grammar_prompt_block
 import json
 import logging
 import math
@@ -20,6 +21,11 @@ from typing import Any, Dict, List, Optional
 from legacy.collectors.range_52w import sanitize_52w
 
 logger = logging.getLogger(__name__)
+
+
+
+def _inject_condition_grammar(prompt: str) -> str:
+    return prompt.replace("<<<CONDITION_GRAMMAR_HINT>>>", supported_grammar_prompt_block())
 
 
 def _safe_num(v: Any, default: float = 0.0) -> float:
@@ -138,9 +144,7 @@ SYSTEM_BUY = """你是一位专业的A股投资策略分析师，针对用户给
   confirm_condition 只能使用价格、量比、5/15分钟站稳、MACD/KDJ/RSI 等本地可判定条件；
   不得加入市场广度、大盘、板块/行业强弱、指数、商品价格或政策是否落地，否则候选会被安全阻塞。
   多条件 AND/OR 必须用 all_of/any_of 数组表达，不得让执行器按标点猜测。
-- invalidate_condition：仅填写系统可机器判定的价格/量比/技术失效条件（用于自动下架），
-  例：现价跌破 Y 元。政策反转、公告取消、订单/业绩证伪等文字条件只能写入
-  thesis_invalidation，不能混入 invalidate_condition。
+- invalidate_condition：<<<CONDITION_GRAMMAR_HINT>>>
 - catalyst_eta_days：催化剂预计 N 天内发生（整数 1-60；不确定写 14）
 - candidate_valid_days / max_active_days：候选超过 N 个交易日未触发就归档；它不是持仓期限（短线 7、中线 21、长线 60）
 - 计划最短/最长交易日、复核频率和总仓上限由服务端根据 horizon 固定生成，不要自行输出或修改
@@ -153,6 +157,7 @@ USER 中『最近收盘复盘的反思与关注事件』里：
 如果反思中提到某板块"假突破"/"业绩证伪"/"政策反转"，新推荐里**降低该板块权重或跳过**；
 如果关注事件提到某板块"催化剂未兑现"/"待数据落地"，新推荐**优先匹配**该板块。
 """
+SYSTEM_BUY = _inject_condition_grammar(SYSTEM_BUY)
 
 USER_BUY = """【历史交易复盘（AI 自我学习参考）】
 {historical_performance}

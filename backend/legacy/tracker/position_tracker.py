@@ -9,6 +9,7 @@ tracker/position_tracker.py
 """
 
 import json
+import re
 import hashlib
 import logging
 import math
@@ -117,8 +118,12 @@ def _locked_state(method):
                 state.save_requested = False
                 try:
                     self._data = self._load()
+                    previously_closed = {p.get("id") for p in self._data.get("closed", [])}
                     result = method(self, *args, **kwargs)
                     if state.save_requested:
+                        for position in self._data.get("closed", []):
+                            if position.get("id") not in previously_closed:
+                                self._cancel_closed_insurance(position["id"])
                         state.defer_save = False
                         self._save()
                     return result
@@ -266,6 +271,8 @@ class PositionTracker:
 
     def _save(self):
         state = self._thread_state
+        if not getattr(state, "mutation_depth", 0):
+            raise RuntimeError("拒绝锁外写回持仓状态：请使用锁内重新加载的写入方法")
         if getattr(state, "defer_save", False):
             state.save_requested = True
             return
@@ -280,6 +287,27 @@ class PositionTracker:
             # Report degraded recovery separately instead of inviting callers
             # to retry and duplicate an already-committed action.
             logger.error("[追踪] 主状态已保存，但 last-good 备份刷新失败: %s", exc)
+
+    def _cancel_closed_insurance(self, position_id: str) -> int:
+        """Only cancel insurance for an exact, newly closed position at commit."""
+        if not position_id or any(p.get("id") == position_id for p in self._data.get("open", [])):
+            raise ValueError("保险撤单要求唯一且已平仓的 position_id")
+        kept = []
+        count = 0
+        for item in self._data.get("pending_sells", []):
+            if (item.get("position_id") == position_id
+                    and (item.get("trigger_kind") == "auto_stop_loss"
+                         or _is_true(item.get("auto_stop_loss")))):
+                if item.get("status") != "pending":
+                    raise ValueError("保险待卖状态未知，拒绝撤单")
+                item.update(status="cancelled", cancelled_date=datetime.now().strftime("%Y-%m-%d"),
+                            archive_reason="原持仓已平仓，取消关联待卖")
+                self._data.setdefault("pending_sells_archive", []).append(item)
+                count += 1
+            else:
+                kept.append(item)
+        self._data["pending_sells"] = kept
+        return count
 
     def _record_execution_event(
         self,
@@ -297,6 +325,18 @@ class PositionTracker:
     ) -> str:
         event_id = f"{kind}:{item_id}"
         outbox = self._data.setdefault("execution_outbox", [])
+        # Historical close:<position>:<date> records remain untouched. A full
+        # close is unique to a position lifetime; reductions retain item IDs.
+        full_exit = kind == "pending_sell" and (result or {}).get("type") != "reduce" and position_id
+        if full_exit:
+            event_id = f"close:{position_id}"
+        for event in outbox:
+            existing_id = str(event.get("id") or "")
+            if existing_id == event_id or (full_exit and (
+                existing_id == f"pending_sell:{item_id}" or
+                (existing_id.startswith(event_id + ":") and
+                 re.fullmatch(r"\d{4}-\d{2}-\d{2}", existing_id[len(event_id) + 1:])))):
+                return existing_id
         if not any(event.get("id") == event_id for event in outbox):
             result_item = result.get("item") if isinstance(result, dict) else {}
             details = result_item if isinstance(result_item, dict) else {}
@@ -536,6 +576,16 @@ class PositionTracker:
             "strategy_version": strategy_version or "",
             **plan,
         }
+        # Persist executable invalidate fields from the source plan/watchlist
+        # item. normalize_holding_plan only keeps a human-readable
+        # thesis_invalidation and must not be the only place the sentence
+        # survives on a newly opened holding.
+        inv_cond = raw_plan.get("invalidate_condition")
+        if inv_cond not in (None, ""):
+            pos["invalidate_condition"] = inv_cond
+        inv_rules = raw_plan.get("invalidate_rules")
+        if isinstance(inv_rules, list) and inv_rules:
+            pos["invalidate_rules"] = list(inv_rules)
         ih = _nf(raw_plan.get("intraday_hard_stop_pct"))
         if ih > 0 and entry_price > 0:
             # 盘中保险止损按实际成交价计算（回撤单可能低于挂单价成交）
@@ -963,6 +1013,17 @@ class PositionTracker:
                 f"{sizing['position_adjustment_reason'] or '风险预算'}调整为 "
                 f"{sizing['approved_position_pct']:g}%"
             )
+        if not item.get("invalidate_condition"):
+            fallback_cond = (
+                plan_source.get("invalidate_condition")
+                or raw_plan.get("invalidate_condition")
+                or ""
+            )
+            if fallback_cond:
+                item["invalidate_condition"] = fallback_cond
+        inv_rules = raw_plan.get("invalidate_rules")
+        if isinstance(inv_rules, list) and inv_rules:
+            item["invalidate_rules"] = list(inv_rules)
         self._data["watchlist"].append(item)
         self._save()
         kind = "加仓" if is_add_position else "新建仓"
@@ -1828,6 +1889,8 @@ class PositionTracker:
             (p for p in self._data.get("open", []) if p.get("id") == position_id),
             {},
         )
+        if (kind == "auto_stop_loss" or _is_true(auto_stop_loss)) and not linked_position:
+            raise ValueError("保险待卖缺少有效 position_id，拒绝补单")
         exit_policy = early_exit_policy(
             linked_position,
             reason=exit_reason,
@@ -1878,6 +1941,27 @@ class PositionTracker:
                     "reduce_to": reduce_to or "",
                     "rejection_reason": reason,
                 }
+
+        # Concurrent recommendations for a position choose one maximum sell,
+        # never add fractions or execute successive percentage reductions.
+        current_pct = self._parse_position_pct(linked_position.get("position_size", ""))
+        incoming_target = reduce_target if is_reduce else 0.0
+        rivals = [x for x in self._data["pending_sells"]
+                  if x.get("position_id") == position_id and x.get("status") == "pending"]
+        for existing in rivals:
+            target = (self._resolve_reduce_target_pct(existing.get("reduce_to"), current_pct)
+                      if existing.get("is_reduce") else 0.0)
+            if target is not None and incoming_target is not None and target < incoming_target - 1e-9:
+                return existing
+        for existing in rivals:
+            target = (self._resolve_reduce_target_pct(existing.get("reduce_to"), current_pct)
+                      if existing.get("is_reduce") else 0.0)
+            if target is not None and incoming_target is not None and target > incoming_target + 1e-9:
+                archived = deepcopy(existing)
+                archived.update(status="superseded", archived_date=today,
+                                archive_reason="Superseded by maximum single sell fraction")
+                self._data.setdefault("pending_sells_archive", []).append(archived)
+                self._data["pending_sells"].remove(existing)
 
         # Ordinary rule changes create a new lifetime; automatic stop synchronization
         # keeps its existing dedicated lifecycle.
@@ -2077,6 +2161,13 @@ class PositionTracker:
         if not target:
             return None
 
+        if any(q.get('position_id') == target.get('position_id') and q.get('status') == 'pending'
+               and q.get('decision_date', '') < datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+               for q in self._data.get('post_close_exit_queue', [])):
+            target['last_eval'] = '已有收盘离场队列，等待官方开盘价补记；保险止损不重复卖出'
+            self._save()
+            return None
+
         if target.get("effective_at"):
             try:
                 effective = datetime.fromisoformat(target["effective_at"])
@@ -2170,13 +2261,11 @@ class PositionTracker:
                 )
                 return {"type": "reduce", "code": target.get("code"), "item": target, "result": result,
                         "_execution_event_id": event_id}
-            target["status"] = "cancelled"
-            target["cancelled_date"] = today
-            target["archive_reason"] = "减仓执行失败"
-            self._data.setdefault("pending_sells_archive", []).append(target)
-            self._data["pending_sells"] = kept
+            # A transient execution failure is not a cancellation. Keep the
+            # original intent pending so retry cannot silently lose the sell.
+            target["last_execution_error"] = "减仓执行失败，保留待重试"
             self._save()
-            return {"type": "cancelled", "item": target}
+            return None
 
         closed = self.close_position(
             position_id=pos_id,
@@ -2187,7 +2276,8 @@ class PositionTracker:
         if closed:
             final_kept: List[Dict] = []
             for other in kept:
-                if other.get("position_id") == pos_id and other.get("status") == "pending":
+                if (other.get("position_id") == pos_id and other.get("status") == "pending"
+                        and (other.get("trigger_kind") == "auto_stop_loss" or _is_true(other.get("auto_stop_loss")))):
                     other["status"] = "cancelled"
                     other["cancelled_date"] = today
                     other["archive_reason"] = "原持仓已平仓，取消关联待卖"
@@ -2233,6 +2323,69 @@ class PositionTracker:
         ])
 
     @_locked_state
+    @_locked_state
+    def queue_post_close_exits(self, orders):
+        """Separate queue: existing quote monitor must never execute these orders."""
+        queue = self._data.setdefault('post_close_exit_queue', [])
+        open_ids = {p['id']: p['code'] for p in self._data.get('open', [])}
+        for order in orders:
+            if order.get('kind') != 'post_close_next_official_open' or order.get('status') != 'pending':
+                raise ValueError('Unknown queued exit type/status')
+            if order['position_id'] not in open_ids or open_ids[order['position_id']] != order['code']:
+                raise ValueError('Queued exit requires open position_id')
+        added = []
+        for order in orders:
+            if any(q['position_id'] == order['position_id'] and q.get('status') == 'pending' for q in queue):
+                continue
+            item = dict(order, enqueued_at=datetime.now(ZoneInfo('Asia/Shanghai')).isoformat())
+            queue.append(item); added.append(dict(item))
+        self._save()
+        return added
+
+    @_locked_state
+    def record_post_close_review_failure(self, failure):
+        self._data.setdefault('post_close_review_failures', []).append(dict(failure))
+        self._save()
+
+    def get_post_close_exit_queue(self):
+        return [dict(q) for q in self._data.get('post_close_exit_queue', []) if q.get('status') == 'pending']
+
+    def supersede_insurance_exit(self, position_id, price, reason, **context):
+        # Called only inside execute_post_close_exits' tracker transaction.
+        old = next((p for p in self._data['closed'] if p['id'] == position_id), None)
+        target = context['effective_exit_date']
+        if not old or str(old.get('exit_date') or '') < target:
+            raise ValueError('supersede_not_later_insurance')
+        executed = datetime.fromisoformat(str(old.get('exit_executed_at') or ''))
+        effective = datetime.fromisoformat(target + 'T09:30:00+08:00')
+        if executed.tzinfo is None or executed < effective:
+            raise ValueError('supersede_exit_time_unverified')
+        proved = any(q.get('position_id') == position_id and q.get('status') == 'executed'
+            and (q.get('trigger_kind') == 'auto_stop_loss' or _is_true(q.get('auto_stop_loss')))
+            and str(q.get('executed_date') or '') >= target
+            for q in self._data.get('pending_sells_archive', []))
+        if not proved: raise ValueError('supersede_insurance_identity_unverified')
+        previous = dict(old)
+        self._data['closed'].remove(old)
+        restored = dict(old, status='open', superseded_exit=previous)
+        self._data['open'].append(restored)
+        return self.close_position(position_id, price, reason, **context)
+
+    @_locked_state
+    def execute_post_close_exits(self, *, official_open, enabled=False, coverage_complete=lambda day: False, allow_supersede_insurance=False):
+        if enabled is not True:
+            if enabled is not False: raise ValueError('Unknown feature flag')
+            return []
+        from app.services.daily_exit_policy import execute_orders
+        from app.utils.trading_dates import verified_trading_day
+        is_trading_day = lambda d: verified_trading_day(d)[0]
+        result = execute_orders(self, self._data.get('post_close_exit_queue', []),
+            now=datetime.now(ZoneInfo('Asia/Shanghai')), is_trading_day=is_trading_day, official_open=official_open,
+            coverage_complete=coverage_complete, holding_days=__import__('app.utils.trading_dates',fromlist=['trading_days_between_safe']).trading_days_between_safe,
+            allow_supersede_insurance=allow_supersede_insurance)
+        self._save()
+        return result
+
     def get_pending_sells_summary(self) -> str:
         """待卖区摘要文本，供AI分析和报告使用"""
         ps = self.get_pending_sells()
@@ -2318,9 +2471,17 @@ class PositionTracker:
         exit_price,                    # AI 可能返回 str/None，内部 coerce
         exit_reason: str,
         exit_reason_category: str = "",
+        *, effective_exit_date: str = "", execution_source: str = "", effective_days_held=None, effective_exit_time: str = "",
     ) -> Optional[Dict]:
         """平仓并计算收益率"""
         today = datetime.now().strftime("%Y-%m-%d")
+        executed_at = datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(timespec='microseconds')
+        if effective_exit_date:
+            from datetime import date
+            parsed = date.fromisoformat(effective_exit_date)
+            if parsed.isoformat() > executed_at[:10] or not execution_source:
+                raise ValueError('有效离场日或审计来源无效')
+            today = parsed.isoformat()
         # 防御式转 float：AI 输出偶尔是 "12.34" 甚至 "14元" 之类脏串
         try:
             exit_price = float(exit_price)
@@ -2340,12 +2501,20 @@ class PositionTracker:
                 weighted_pnl = performance["weighted_realized_pnl"]
                 pnl = round(weighted_pnl if weighted_pnl is not None else simple_pnl, 2)
                 exit_policy = early_exit_policy(pos, reason=exit_reason, exit_price=exit_price)
+                if effective_days_held is not None:
+                    if int(effective_days_held) < 0:
+                        raise ValueError('有效持有日数不能为负')
+                    exit_policy['actual_trading_days'] = int(effective_days_held)
+                    exit_policy['premature_exit'] = int(effective_days_held) < int(exit_policy.get('planned_min_trading_days') or 0)
                 if exit_reason_category:
                     exit_policy["exit_reason_category"] = exit_reason_category
                 pos.update({
                     "status":       "closed",
                     "exit_price":   exit_price,
                     "exit_date":    today,
+                    "exit_executed_at": executed_at,
+                    "exit_effective_date": today,
+                    "exit_execution_source": execution_source or 'tracker_close',
                     "exit_reason":  exit_reason,
                     "exit_reason_category": exit_policy["exit_reason_category"],
                     "realized_pnl": pnl,
@@ -2359,7 +2528,13 @@ class PositionTracker:
                     "actual_trading_days": exit_policy["actual_trading_days"],
                     "premature_exit": exit_policy["premature_exit"],
                 })
+                if effective_exit_time:
+                    from datetime import time as clock_time
+                    clock_time.fromisoformat(effective_exit_time)
+                    pos['exit_effective_at'] = today + 'T' + effective_exit_time + '+08:00'
                 self._data["closed"].append(pos)
+                if effective_days_held is not None:
+                    pos['days_held'] = pos['actual_trading_days'] = int(effective_days_held)
                 self._data["open"].pop(i)
                 self._update_stats()
                 self._save()

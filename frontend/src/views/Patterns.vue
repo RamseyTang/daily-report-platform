@@ -26,19 +26,19 @@
       </div>
     </section>
 
-    <section class="kline-status-card" :class="{ stale: klineStatus.stale || klineStatus.status === 'failed' || Number(klineStatus.missing || 0) > 0 }">
+    <section class="kline-status-card" :class="{ stale: klineView.danger }">
       <div>
         <p class="eyebrow">Daily K-line Health</p>
         <h3>日K自动同步</h3>
         <p class="status-copy">{{ klineStatusText }}</p>
       </div>
       <div class="meta-tags">
-        <el-tag :type="klineStatusTag">{{ klineStatus.enabled ? '自动同步已开启' : '自动同步未开启' }}</el-tag>
+        <el-tag :type="klineStatusTag">{{ klineStatus.status === 'status_unread' ? '同步状态未知' : klineStatus.enabled ? '自动同步已开启' : '自动同步未开启' }}</el-tag>
         <el-tag type="info">应有 {{ klineStatus.target_date || '-' }}</el-tag>
-        <el-tag :type="klineStatus.stale ? 'danger' : 'success'">实际 {{ klineStatus.latest_kline_date || '-' }}</el-tag>
+        <el-tag :type="klineView.actualTag">实际 {{ klineStatus.latest_kline_date || '-' }}</el-tag>
         <el-tag type="info">快照 {{ klineStatus.latest_snapshot_date || '-' }}</el-tag>
-        <el-tag :type="Number(klineStatus.missing || 0) ? 'warning' : 'success'">
-          覆盖 {{ klineStatus.covered || 0 }}/{{ klineStatus.total || 0 }}
+        <el-tag :type="klineView.coverageTag">
+          覆盖 {{ klineView.coverage }}
         </el-tag>
       </div>
     </section>
@@ -310,6 +310,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { klinePresentation, unreadKlineStatus } from '../utils/klineStatus.mjs'
 import { getDailyKlineSyncStatus, getMARetestPatternJob, listMARetestPatternJobs, startMARetestBacktestJob, startMARetestPatternJob } from '@/api'
 
 const loading = ref(false)
@@ -381,27 +382,16 @@ const scanButtonText = computed(() => {
 })
 
 const backtestSummary = computed(() => backtestMeta.value.summary || {})
-const klineStatusTag = computed(() => {
-  if (!klineStatus.value.enabled || klineStatus.value.stale || klineStatus.value.status === 'failed') return 'danger'
-  if (klineStatus.value.status === 'running' || Number(klineStatus.value.missing || 0)) return 'warning'
-  return 'success'
-})
-const klineStatusText = computed(() => {
-  const state = klineStatus.value
-  if (!state.enabled) return '自动同步未启用，形态扫描仍可按需补齐本地K线。'
-  if (state.status === 'running') return `正在同步 ${state.target_date || ''}，进度 ${Number(state.progress || 0).toFixed(1)}%。`
-  if (state.status === 'waiting_close') return `等待 ${state.run_after || '15:30'} 收盘后同步 ${state.target_date || ''}。`
-  if (Number(state.missing || 0) > 0) return `目标交易日仍缺 ${state.missing} 只，后台将按重试周期继续补齐。`
-  if (state.stale) return `本地日K落后于应有交易日；${state.last_error || '后台将按重试周期继续补齐。'}`
-  return `同步正常；最近检查 ${state.last_checked_at || '-'}。`
-})
+const klineView = computed(() => klinePresentation(klineStatus.value))
+const klineStatusTag = computed(() => klineView.value.tag)
+const klineStatusText = computed(() => klineView.value.text)
 
 const loadKlineStatus = async () => {
   try {
     const res: any = await getDailyKlineSyncStatus()
     klineStatus.value = res.data || {}
   } catch {
-    klineStatus.value = { enabled: true, status: 'failed', stale: true, last_error: '状态读取失败' }
+    klineStatus.value = unreadKlineStatus()
   }
 }
 

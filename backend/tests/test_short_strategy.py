@@ -78,3 +78,47 @@ def test_max_positions():
     assert max_positions_reached(open_, "9")
     assert not max_positions_reached(open_, "1")
     assert not max_positions_reached(open_[:4], "9")
+
+
+def test_explicit_close_invalidation_executes_without_treating_ma_as_price():
+    cfg = dict(STRATEGY_DEFAULTS, max_hold_days=30, trail_enabled=False)
+    for condition, features, days in [
+        ("收盘跌破MA20或MA20拐头", {"ma20": 11, "ma20_prev5": 10}, 1),
+        ("收盘跌破8元或持有满10个交易日", {}, 10),
+        ("收盘跌破10.5元", {}, 1),
+    ]:
+        tracker = FakeTracker([{"id": "x", "code": "600001", "entry_price": 10,
+                                "days_held": days, "invalidate_condition": condition}])
+        result = apply_exit_rules(tracker, {"600001": {"price": 10}}, cfg=dict(cfg, exit_on_ma20_break=True),
+                                  features={"600001": features})
+        assert len(result) == 1
+        assert result[0]["category"] in ("thesis_invalidated", "trend_break")
+
+
+def test_explicit_news_threshold_and_unknown_condition_do_not_spuriously_exit():
+    cfg = dict(STRATEGY_DEFAULTS, max_hold_days=30, trail_enabled=False)
+    tracker = FakeTracker([{"id": "x", "code": "600001", "name": "甲甲", "entry_price": 10,
+                            "days_held": 1, "invalidate_condition": "出现利空（≥8）即取消"}])
+    assert not apply_exit_rules(tracker, {"600001": {"price": 10}}, cfg=cfg)
+    result = apply_exit_rules(tracker, {"600001": {"price": 10}},
+                             [{"title": "甲甲", "sentiment": "利空", "score": 8}],
+                             dict(cfg, exit_on_negative_news=False))
+    # Live path honors a fully parseable stored news threshold even when the
+    # generator flag is off. Score 8 meets the stored clause.
+    assert len(result) == 1
+    assert result[0]["category"] == "thesis_invalidated"
+    assert result[0]["kind"] == "negative_news"
+
+
+def test_stored_ma_exit_text_is_honored_when_flag_is_off():
+    tracker = FakeTracker([{"id": "x", "code": "600001", "entry_price": 10,
+                            "days_held": 1, "entry_date": "2000-01-01",
+                            "invalidate_condition": "收盘跌破MA20或MA20拐头"}])
+    result = apply_exit_rules(
+        tracker, {"600001": {"price": 10}},
+        cfg=dict(STRATEGY_DEFAULTS, exit_on_ma20_break=False, max_hold_days=30,
+                 trail_enabled=False, stop_loss_pct=90, exit_on_negative_news=False),
+        features={"600001": {"ma20": 11, "ma20_prev5": 12}},
+    )
+    assert len(result) == 1
+    assert result[0]["category"] == "thesis_invalidated"

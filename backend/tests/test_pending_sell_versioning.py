@@ -82,7 +82,9 @@ def test_monitor_and_replay_keep_old_text_and_new_effective_time(tracker, monkey
     monkeypatch.setattr(monitor, "_age_days", lambda *a, **k: 0)
     monkeypatch.setattr(audit, "_age_days", lambda *a, **k: 0)
     old, new = result["previous"], result["item"]
-    assert monitor.evaluate_pending_sell_candidate(old, {"price": 69})["rule_status"] == "unparseable"
+    # F1 fix: “高于或达到” is a comparison synonym, so the legacy text is now machine-readable.
+    # Replacement still isolates live execution to the new rule via effective_at / archive.
+    assert monitor.evaluate_pending_sell_candidate(old, {"price": 69})["rule_status"] == "met"
     effective = datetime.fromisoformat(new["effective_at"])
     for offset, expected in [(-1, "pending"), (1, "trigger")]:
         ts = effective + timedelta(seconds=offset)
@@ -234,3 +236,55 @@ def test_guarded_version_outbox_uses_full_replay(app_module, db):
     assert report['counts']['triggered_and_executed'] == 1
     assert report['outbox_consistency']['consistent']
     assert report['status'] == 'ok'
+
+
+def test_maximum_single_sell_fraction_wins(tracker):
+    t, _ = tracker
+    smaller = t.add_to_pending_sells("pos", "301085", "测试", 68, "test", is_reduce=True, reduce_to="1.5%", trigger_condition="现价高于68元")
+    assert smaller["id"] == "old"
+    larger = t.add_to_pending_sells("pos", "301085", "测试", 68, "test", is_reduce=True, reduce_to="0.5%", trigger_condition="现价高于68元")
+    assert larger["reduce_to"] == "0.5%"
+    assert len(t.get_pending_sells()) == 1
+
+
+def test_exit_event_ids_accept_legacy_without_rewriting(tracker):
+    t, _ = tracker
+    old = {"id": "close:pos:2026-09-04", "status": "synced"}
+    t._data["execution_outbox"] = [deepcopy(old)]
+    args = dict(kind="pending_sell", item_id="new", code="301085", price=68,
+                position_id="pos", result={"type": "close"})
+    assert t._record_execution_event(**args) == old["id"]
+    assert t._data["execution_outbox"] == [old]
+    t._data["execution_outbox"] = []
+    assert t._record_execution_event(**args) == "close:pos"
+    assert t._record_execution_event(**args) == "close:pos"
+    assert len(t._data["execution_outbox"]) == 1
+
+
+def test_parse_failure_is_durable_and_preserves_clause(tmp_path, monkeypatch):
+    from app.services import trigger_monitor as tm
+    path = tmp_path / "failures.jsonl"
+    monkeypatch.setattr(tm, "PARSE_FAILURE_PATH", path)
+    item = {"code": "301085", "id": "rule-1"}
+    token = tm._parse_context.set(item)
+    try:
+        for _ in range(2):
+            assert tm.machine_condition_issue("突破68元或未知条件", mode="trigger")
+    finally:
+        tm._parse_context.reset(token)
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    # Process-level dedupe: identical (symbol, clause) is written once per run.
+    assert len(records) == 1
+    assert all(x["symbol"] == "301085" and x["rule_id"] == "rule-1" and x["clause"] == "未知条件" and x["reason"] and x["timestamp"] for x in records)
+
+
+def test_unknown_or_branch_keeps_whole_pending_rule_closed(monkeypatch, tmp_path):
+    from app.services import trigger_monitor as tm
+    monkeypatch.setattr(tm, "PARSE_FAILURE_PATH", tmp_path / "failures.jsonl")
+    item = {"id": "unknown-or", "code": "301085", "trigger_condition": "突破68元或未知条件"}
+    token = tm._parse_context.set(item)
+    try:
+        hit, reason, parsed = tm._pending_sell_condition_hit(item, {"price": 100})
+    finally:
+        tm._parse_context.reset(token)
+    assert not hit and not parsed and "未知条件" in reason

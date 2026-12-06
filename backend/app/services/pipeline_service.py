@@ -109,9 +109,16 @@ def _news_collection_window(db: Session, run: AnalysisRun, now: datetime = None)
     Cap lookback at 7 days; default 72h when nothing prior exists.
     """
     window_end = now or local_now()
+    target = getattr(run, 'market_snapshot_date', None) or run.run_date
+    if target and target < window_end.date():
+        # A historical close is evaluated with information available at 15:00 CST.
+        window_end = datetime.combine(target, datetime.min.time()).replace(hour=15)
     from app.services.news_collection_cursor import get_last_window_end, OVERLAP_MINUTES
     cursor_end = get_last_window_end(db)
-    if cursor_end is not None and cursor_end <= window_end:
+    if target and target < (now or local_now()).date():
+        # A later global cursor cannot establish historical window coverage.
+        window_start = window_end - timedelta(days=7)
+    elif cursor_end is not None and cursor_end <= window_end:
         window_start = cursor_end - timedelta(minutes=OVERLAP_MINUTES)
     else:
         previous_started_at = (
@@ -773,6 +780,7 @@ def run_full_pipeline(
     run_id: int,
     config_overrides: dict = None,
     pause_after_phase_a: bool = True,
+    require_cached_news: bool = False,
 ):
     """执行完整分析流程（带阶段级缓存续跑 + 两阶段暂停）
 
@@ -872,7 +880,11 @@ def run_full_pipeline(
             if legacy_manual_gates_enabled(db):
                 raise
             logger.warning(f"[gates] 旧人工冻结/收据校验未通过，已按 process.legacy_manual_gates=off 旁路: {_gate_exc}")
-        if _is_news_stage_cache_stale(stage_cache):
+        from app.services.postclose_audit import assert_historical_news_window
+        assert_historical_news_window(run, stage_cache, local_now())
+        if require_cached_news and not stage_cache.get("raw_news"):
+            raise ValueError("显式新闻复用缺少缓存，拒绝重新采集")
+        if not require_cached_news and _is_news_stage_cache_stale(stage_cache):
             collected_at = stage_cache.get("raw_news_collected_at")
             try:
                 age_seconds = int(time.time() - float(collected_at))
@@ -914,6 +926,12 @@ def run_full_pipeline(
             stage_cache.set("raw_news_collected_at", time.time())
             stage_cache.set("raw_news_window_start", news_window_start.isoformat(timespec="seconds"))
             stage_cache.set("raw_news_window_end", news_window_end.isoformat(timespec="seconds"))
+            stage_cache.set("news_execution_audit", {
+                "executed_at": local_now().isoformat(timespec="seconds"),
+                "effective_date": str(getattr(run, 'market_snapshot_date', None) or run.run_date),
+                "asof_cutoff": news_window_end.isoformat(timespec="seconds"),
+            })
+            assert_historical_news_window(run, stage_cache, local_now())
             try:
                 from app.services.news_collection_cursor import set_last_window
                 set_last_window(db, news_window_start, news_window_end, run_id=run.id, note="pipeline_collect")
@@ -1185,12 +1203,12 @@ def run_full_pipeline(
                 from app.services.quant_topn import is_quant_mode as _iqm
                 if _iqm(db):
                     from app.services.short_strategy import (apply_exit_rules, load_strategy, price_features,
-                                                             recent_negative_codes)
+                                                             recent_negative_codes, should_load_ma_features)
                     _scfg = load_strategy(db)
                     _feat, _xneg = {}, set()
                     _open = tracker.get_open_positions()
                     _asof = _market_data_date or run.run_date
-                    if _open and _scfg.get("exit_on_ma20_break"):
+                    if _open and should_load_ma_features(_scfg, _open, allow_parseable_thesis=True):
                         _feat = price_features(db, [p.get("code") for p in _open], _asof, snapshot)
                     if _open and int(_scfg.get("negative_news_veto_days") or 0) > 0:
                         _xneg = recent_negative_codes(db, [(p.get("code"), p.get("name")) for p in _open], _asof, 1,
@@ -1214,18 +1232,18 @@ def run_full_pipeline(
                                 logger.warning(f"  [影子离场] 利空窗口={_wd}日时将额外离场（仅记录，未执行）: {sorted(_shadow)}")
                     except Exception as e:
                         logger.warning(f"  [影子离场] 计算失败（忽略）: {e}")
-                    _exits = apply_exit_rules(tracker, snapshot, analyzed_news, _scfg, features=_feat,
-                                              extra_negative_codes=_xneg)
-                    for _x in _exits:
-                        logger.info(f"  [策略离场] {_x['name']}({_x['code']}) @{_x['price']}: {_x['reason']}")
-                    if _exits:
-                        try:
-                            from app.services.paper_exit_notify import notify_post_close_exits
-                            notify_post_close_exits(db, _exits)
-                        except Exception as e:
-                            logger.warning(f"  [模拟实盘] 收盘离场同步/推送失败（忽略）: {e}")
+                    from app.services.daily_exit_policy import apply_official_close_review
+                    _queued_exits = apply_official_close_review(
+                        tracker, snapshot, analyzed_news, cfg=_scfg, features=_feat,
+                        extra_negative_codes=_xneg, decision_date=_asof)
+                    for _failure in getattr(_queued_exits, 'failures', []):
+                        logger.error('[收盘逐票评估失败] %s', _failure)
+                    for _x in _queued_exits:
+                        logger.info(f"  [收盘离场待执行] {_x['code']} 决策日={_x['decision_date']}：{_x['reason']}；等待交易时段官方开盘价")
+
             except Exception as e:
-                logger.warning(f"  统一离场规则执行失败（忽略）: {e}")
+                logger.error(f"  每日离场评估失败，拒绝继续记为成功: {e}")
+                raise
 
             # 先计算是否交易日，买卖都要共享这个判断
             today_is_trading = is_trading_day()
@@ -1501,7 +1519,8 @@ def run_full_pipeline(
                     from app.services.shadow_portfolios import capture_live_pool
                     capture_live_pool(market_date=_market_data_date or run.run_date, run_id=run.id, details=_details,
                                       factor_map=factor_map, price_feats=_pf, negative_codes=_neg, regime=_regime,
-                                      analyzed_news=analyzed_news)
+                                      analyzed_news=analyzed_news, strategy_config=_st, top_n=_qcfg.get("top_n", 5),
+                                      recs=rec_result.get("buy_recommendations") if isinstance(rec_result, dict) else None)
                 except Exception as e:
                     logger.warning(f"  [影子组合] 候选池落盘跳过: {e}")
                 if _regime is not None and isinstance(rec_result, dict):

@@ -30,6 +30,7 @@ from app.services.operational_health import record_operational_health
 from app.services.pipeline.cache import StageCache, _stage_cache_path
 from app.services.data_health import classify_candidate_data_health
 from app.services.scoring_terminal import digest as scoring_digest
+from app.services.condition_grammar import supported_grammar_prompt_block
 from app.utils.time_utils import local_now, local_now_iso, local_today
 
 logger = logging.getLogger(__name__)
@@ -210,7 +211,7 @@ def get_manual_workflow_guardrails(task_type: str) -> dict:
                     },
                 },
                 "pullback_rule": "若 trigger_condition 包含回踩/低吸/均线附近，trigger_rule.trigger_type 必须为 pullback，且必须写 confirm_condition；否则分钟监控只会提示到位，不会自动买入。",
-                "invalidation_rule": "invalidate_condition 只能写可机器判定的价格/量比/技术失效条件；公告、政策、订单、板块等 thesis 证伪必须写入 thesis_invalidation，不能混在自动失效条件里。",
+                "invalidation_rule": supported_grammar_prompt_block(),
             },
             "existing_candidate_review_contract": {
                 "field": "rec_result.candidate_reviews",

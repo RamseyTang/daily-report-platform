@@ -1,7 +1,16 @@
 <template>
   <div>
+    <el-alert title="此页为独立模拟账户：持仓追踪的买卖不会自动镜像到此账户。" type="info" :closable="false" style="margin-bottom:12px" />
+    <div style="margin-bottom:12px;display:flex;gap:12px;align-items:center">
+      <el-button :loading="pageLoading" @click="reloadPage">刷新页面数据</el-button>
+      <span>{{ lastLoadedAt ? `最近完整加载：${lastLoadedAt}` : '尚未完整加载' }}</span>
+      <el-tag v-if="automation" :type="automation.paused === false ? 'warning' : 'info'">
+        {{ automation.paused === false ? '账户暂停开关已解除（仍受交易模式门禁约束）' : '账户自动执行已暂停' }}
+      </el-tag>
+    </div>
+    <el-alert v-for="(message, section) in loadErrors" :key="section" :title="message" type="error" :closable="false" style="margin-bottom:8px" />
     <!-- 未初始化：引导设本金 -->
-    <div v-if="!account" class="stat-card" style="text-align:center;padding:60px 20px">
+    <div v-if="accountLoaded && !account && !loadErrors.account" class="stat-card" style="text-align:center;padding:60px 20px">
       <h3 style="margin-bottom:16px">实盘运营 · 模拟账户</h3>
       <p style="color:#909399;margin-bottom:24px">
         设置本金后，由 AI 给出买卖建议，严格按本金和仓位计算（最多满仓 100%）。
@@ -9,7 +18,7 @@
       <el-button type="primary" @click="openInitDialog">设置本金，启动账户</el-button>
     </div>
 
-    <template v-else>
+    <template v-if="account">
       <!-- 账户概览 -->
       <div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap">
         <div v-for="c in statCards" :key="c.label" class="stat-card" style="flex:1;min-width:130px;text-align:center">
@@ -198,7 +207,7 @@
 
           <el-tab-pane :label="`待触发 (${triggerCandidates.length})`" name="triggers">
             <el-alert
-              title="tracker buy 候选不会立刻买入；盘中监控只轮询这些标的，满足触发条件后才自动进入持仓追踪和实盘模拟。"
+              title="tracker buy 候选不会立刻买入；满足盘中触发条件后进入持仓追踪，不会自动镜像到本页的独立模拟账户。"
               type="info"
               :closable="false"
               style="margin-bottom:10px"
@@ -425,10 +434,19 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   getLiveAccount, initLiveAccount, executeLiveTrade, getLiveTrades,
   refreshLivePrices, getLiveAdvice, getLiveAdvices, getLatestLiveAdvice,
-  getLiveTriggerCandidates,
+  getLiveTriggerCandidates, getLiveAutomation,
 } from '@/api'
 
 const account = ref<any>(null)
+const accountLoaded = ref(false)
+const pageLoading = ref(false)
+const lastLoadedAt = ref('')
+const automation = ref<any>(null)
+const loadErrors = reactive<Record<string, string>>({})
+const recordLoadError = (section: string, label: string, error: any) => {
+  const status = error?.response?.status
+  loadErrors[section] = `${label}加载失败${status ? `（HTTP ${status}）` : ''}；${status === 401 || status === 403 ? '请检查登录和管理员权限。' : '请重试。'}已有显示可能过期。`
+}
 const router = useRouter()
 const holdings = ref<any[]>([])
 const trades = ref<any[]>([])
@@ -563,35 +581,41 @@ const loadAccount = async () => {
       snapshotInfo.value = null
       tAccounting.value = null
     }
-  } catch {}
+    accountLoaded.value = true
+    delete loadErrors.account
+  } catch (error) { recordLoadError('account', '账户', error) }
 }
 
 const loadTrades = async () => {
   try {
     const res: any = await getLiveTrades(200)
     trades.value = res.data || []
-  } catch {}
+    delete loadErrors.trades
+  } catch (error) { recordLoadError('trades', '成交记录', error) }
 }
 
 const loadAdvices = async () => {
   try {
     const res: any = await getLiveAdvices(20)
     advices.value = res.data || []
-  } catch {}
+    delete loadErrors.advices
+  } catch (error) { recordLoadError('advices', '建议历史', error) }
 }
 
 const loadTriggerCandidates = async () => {
   try {
     const res: any = await getLiveTriggerCandidates('active', 100)
     triggerCandidates.value = res.data || []
-  } catch {}
+    delete loadErrors.candidates
+  } catch (error) { recordLoadError('candidates', '触发候选', error) }
 }
 
 const loadLatestAdvice = async () => {
   try {
     const res: any = await getLatestLiveAdvice()
     advice.value = res.data || null
-  } catch {}
+    delete loadErrors.advice
+  } catch (error) { recordLoadError('advice', '最新建议', error) }
 }
 
 const viewAdviceDetail = (rec: any) => {
@@ -729,15 +753,34 @@ const executeAdvice = (row: any, index: number) => {
   tradeDialogVisible.value = true
 }
 
-onMounted(async () => {
-  await loadAccount()
-  loadTrades()
-  if (account.value) {
-    loadAdvices()
-    loadLatestAdvice()
-    loadTriggerCandidates()
+const reloadPage = async () => {
+  if (pageLoading.value) return
+  pageLoading.value = true
+  try {
+    await loadAccount()
+    if (loadErrors.account) return
+    if (account.value) {
+      await Promise.all([loadTrades(), loadAdvices(), loadLatestAdvice(), loadTriggerCandidates(), (async () => {
+        try {
+          const res: any = await getLiveAutomation()
+          automation.value = res.data
+          delete loadErrors.automation
+        } catch (error) {
+          automation.value = null
+          recordLoadError('automation', '自动执行状态', error)
+        }
+      })()])
+    } else {
+      trades.value = []; advices.value = []; advice.value = null
+      triggerCandidates.value = []; automation.value = null
+      Object.keys(loadErrors).forEach(key => delete loadErrors[key])
+    }
+    if (!Object.keys(loadErrors).length) lastLoadedAt.value = new Date().toLocaleString()
+  } finally {
+    pageLoading.value = false
   }
-})
+}
+onMounted(reloadPage)
 </script>
 
 <style scoped>

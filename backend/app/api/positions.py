@@ -23,6 +23,29 @@ from app.utils.auth import require_admin
 router = APIRouter(prefix="/api/positions", tags=["Positions"])
 
 
+@router.get('/exit-queue')
+def exit_queue():
+    from app.services.daily_exit_policy import target_fill_day
+    from app.utils.trading_dates import verified_trading_day
+    data = position_repo.load_full()
+    positions = {p['id']:p for p in data.get('open',[]) + data.get('closed',[])}
+    rows = []
+    for item in data.get('post_close_exit_queue',[]):
+        row = dict(item)
+        row['enqueued_at'] = item.get('enqueued_at')
+        row['enqueued_at_status'] = 'known' if item.get('enqueued_at') else 'unknown_legacy'
+        try:
+            row['target_fill_day'] = item.get('target_fill_day') or target_fill_day(item['decision_date'],
+                positions[item['position_id']]['entry_date'],lambda d:verified_trading_day(d)[0]).isoformat()
+        except (KeyError,ValueError,TypeError) as error:
+            row['target_fill_day']=None
+            row['target_fill_day_error']=str(error)
+        row.setdefault('awaiting_reason',None)
+        row.setdefault('last_error',None)
+        rows.append(row)
+    return ApiResponse(data={'orders':rows,'post_close_review_failures':data.get('post_close_review_failures',[])[-100:]})
+
+
 class PendingSellReplacement(BaseModel):
     model_config = ConfigDict(extra="forbid")
     trigger_rule: dict
@@ -402,12 +425,16 @@ def get_watchlist(db: Session = Depends(get_db)):
     return ApiResponse(data=result)
 
 
+from app.services.trigger_monitor import readonly_rule_evaluation
+
+
 @router.get("/pending-sells")
+@readonly_rule_evaluation()
 def get_pending_sells(
     db: Session = Depends(get_db),
     expiry_warning_days: Annotated[int, Query(ge=0, le=60, description="Read-only warning when remaining trading days <= this value; default 1")] = 1,
 ):
-    """获取待卖区（卖出/减仓建议，等待盘中分钟监控触发执行）"""
+    """严格只读展示持久化报价；不应用 pending_update，写回由分钟监控负责。"""
     _require_tracker_state(db, "读取持仓追踪待卖区")
     items = position_repo.list_pending_sells(only_pending=True)
     snapshot_prices = _latest_snapshot_price_map(db, [s.get("code") for s in items])

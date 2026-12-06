@@ -175,6 +175,7 @@ def _upsert_nav_row(
     target_date: date,
     run_id: int | None,
     strategy_version: str,
+    pending_exit_ids=(),
 ) -> TrackerDailyNav:
     metric_version, cost_policy, benchmark_policy = _strategy_contract(strategy_version)
     include_costs = metric_version == "net-v1"
@@ -201,6 +202,11 @@ def _upsert_nav_row(
     evidence = []
 
     for position in positions:
+        if str(position.id) in {str(i) for i in pending_exit_ids}:
+            price_missing += 1
+            evidence.append({'position_id': position.id, 'status': 'queued_exit_pending_official_open',
+                             'price': None, 'contribution': None})
+            continue
         closed = bool(position.exit_date and position.exit_date <= target_date)
         state = position_as_of(position, target_date)
         terminal_weight = state["weight"] or 0.0
@@ -304,6 +310,8 @@ def _upsert_nav_row(
         quality = "partial"
     if positions and price_coverage == 0:
         quality = "missing"
+    if any(e.get("status") == "queued_exit_pending_official_open" for e in evidence):
+        quality = "partial"
 
     row = (
         db.query(TrackerDailyNav)
@@ -316,6 +324,13 @@ def _upsert_nav_row(
     if not row:
         row = TrackerDailyNav(trade_date=target_date, strategy_version=strategy_version)
         db.add(row)
+    else:
+        from app.services.postclose_audit import check_nav_repeat
+        check_nav_repeat(row, {
+            'gross_nav': round(gross_nav, 6), 'net_nav': round(net_nav, 6),
+            'evidence_json': json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+        })
+        return row
     row.run_id = run_id
     row.metric_version = metric_version
     row.cost_policy = cost_policy
@@ -346,6 +361,7 @@ def _upsert_nav_row(
     row.assumptions_json = json.dumps(
         {**(tracker_cost_assumptions() if include_costs else {"costs_included": False}),
          "measurement_version": "tracker-asof-v2",
+         "provenance": "tracker_reconstructed_estimate",
          "nav_basis": "known_contribution_subtotal" if price_missing else "covered_positions"},
         ensure_ascii=False,
         sort_keys=True,
@@ -360,6 +376,7 @@ def record_tracker_daily_nav(
     target_date: date,
     *,
     run_id: int | None = None,
+    pending_exit_ids=(),
 ) -> list[TrackerDailyNav]:
     """Record separate NAV rows for recognized active and forward strategy cohorts."""
     versions = {tracker_position_strategy_version()}
@@ -375,15 +392,31 @@ def record_tracker_daily_nav(
             "|gross-v1|" in version or "|net-v1|" in version
         ):
             versions.add(version)
-    return [
+    nav_rows = [
         _upsert_nav_row(
             db,
             target_date=target_date,
             run_id=run_id,
             strategy_version=version,
+            pending_exit_ids=pending_exit_ids,
         )
         for version in sorted(versions)
     ]
+    from pathlib import Path
+    from app.services.immutable_audit import queue_snapshot
+    from app.utils.time_utils import local_now_iso
+    root = Path(settings.LEGACY_DIR) / 'data' / 'tracker_equity_snapshots'
+    for row in nav_rows:
+        queue_snapshot(db, root, {
+            'trade_date': str(row.trade_date), 'run_id': row.run_id,
+            'strategy_version': row.strategy_version, 'recorded_at': local_now_iso(),
+            'source': 'tracker_daily_nav', 'reconstructed': True, 'estimated': True,
+            'unit': 'nav_index_base_100_not_account_cny',
+            'net_nav': row.net_nav, 'gross_nav': row.gross_nav,
+            'data_quality': row.data_quality, 'assumptions_json': row.assumptions_json,
+            'evidence_json': row.evidence_json,
+        })
+    return nav_rows
 
 
 def nav_accounting_coverage(row: TrackerDailyNav) -> dict:
@@ -403,6 +436,9 @@ def nav_accounting_coverage(row: TrackerDailyNav) -> dict:
 def nav_payload(row: TrackerDailyNav) -> dict:
     complete = row.data_quality == "ok" and not row.price_missing_count
     return {
+        "label": "tracker 重建估计净值（非账户权益）",
+        "reconstructed": True,
+        "estimated": True,
         "id": row.id,
         "trade_date": str(row.trade_date),
         "run_id": row.run_id,

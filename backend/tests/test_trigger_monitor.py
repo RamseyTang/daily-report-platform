@@ -4080,3 +4080,24 @@ def test_shared_tracker_instance_serializes_mutations_across_threads(
 
     assert not first.is_alive() and not second.is_alive()
     assert {item["code"] for item in tracker.get_watchlist()} == {"000111", "000112"}
+
+
+@pytest.mark.parametrize("condition", ["收盘跌破20日均线"])
+def test_moving_average_period_is_not_a_price(condition):
+    from app.services.trigger_monitor import _condition_hit
+    hit, _, parsed = _condition_hit(condition, {"price": 10}, volume_ratio=1, mode="invalidate")
+    assert not hit
+    assert not parsed
+
+
+@pytest.mark.parametrize("condition", ["收盘跌破MA20或MA20拐头、出现利空（≥6.5）即取消；收盘跌破8元止损", "收盘跌破8元或持有满10个交易日"])
+def test_close_exit_disjunction_is_accepted_and_deferred(condition):
+    from app.services.trigger_monitor import machine_condition_issue, _condition_hit
+    assert machine_condition_issue(condition) == ""
+    hit, _, parsed = _condition_hit(condition, {"price": 5}, volume_ratio=1, mode="invalidate")
+    assert parsed and not hit
+
+
+def test_close_exit_disjunction_rejects_unknown_clause():
+    from app.services.trigger_monitor import machine_condition_issue
+    assert machine_condition_issue("收盘跌破MA20或业绩恶化")

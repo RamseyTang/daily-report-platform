@@ -1,6 +1,17 @@
 """portfolio-shadow-v1：只记录的组合级影子对照。无网络、无钉钉、不碰 live 表。"""
 import pytest
 
+@pytest.fixture(autouse=True)
+def _isolate_shadow_parse_failure_paths(monkeypatch, tmp_path):
+    from app.services import trigger_monitor as tm
+    from app.services import short_strategy as ss
+    from app.services import shadow_conditions as sc
+    monkeypatch.setattr(tm, "PARSE_FAILURE_PATH", tmp_path / "trigger_parse_failures.jsonl")
+    monkeypatch.setattr(sc, "SHADOW_PARSE_FAILURE_PATH", tmp_path / "shadow_parse_failures.jsonl")
+    monkeypatch.setattr(tm, "_PARSE_FAILURE_SEEN", set())
+    monkeypatch.setattr(ss, "_EXIT_PARSE_FAILURE_SEEN", set())
+
+
 DAYS = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12"]
 LIVE_ST = {"regime_filter": "slots", "regime_slots_favorable": 5, "regime_slots_unfavorable": 2, "entry_mode": "pullback_ma",
            "require_trend": True, "require_macd_nonneg": True, "max_run5_pct": 12.0, "max_run10_pct": 20.0, "max_atr_pct": 6.0,
@@ -17,12 +28,41 @@ PF = {"close": 10.0, "run5": 1.0, "run10": 2.0, "atr_pct": 2.0, "ma10": 9.8, "ma
       "ma20_prev5": 9.4, "hh20": 11.0, "macd_hist": 0.1, "trend": True}
 
 
+
+def _parseable_rec(day, code="600001", name=None, price=10.0):
+    """Attach generator-built, currently parseable stored rec fields to test pools."""
+    from app.services.short_strategy import pullback_plan
+    plan = pullback_plan({**PF, "close": price}, _st(), day)
+    return {
+        "code": code,
+        "name": name or code,
+        "position_size": "10%",
+        "ref_price": price,
+        "trigger_condition": plan["trigger_condition"],
+        "invalidate_condition": plan["invalidate_condition"],
+        "invalidate_rules": plan["invalidate_rules"],
+        "trigger_rule": plan["trigger_rule"],
+        "stop_loss": plan["stop_loss"],
+        "buy_price": plan["buy_price"],
+        "target_price": plan["target_price"],
+        "entry_mode": plan["entry_mode"],
+        "valid_until": plan["valid_until"],
+        "hard_stop_loss": plan["hard_stop_loss"],
+        "intraday_hard_stop_pct": plan["intraday_hard_stop_pct"],
+        "exit_plan": plan["exit_plan"],
+    }
+
+
 def _pool(day, favorable=True, news=9.0):
-    return {"market_date": day, "source": "test", "regime": {"favorable": favorable},
+    pool = {"market_date": day, "source": "test", "regime": {"favorable": favorable},
             "details": [{"code": "600001", "score": 10, "event_bucket": "company_event", "sector": "测试",
                          "info": {"name": "测试股", "price": 10.0, "change_pct": 1.0}}],
             "factor_map": None, "price_features": {"600001": PF}, "negative_codes": [],
             "news_scores": {"600001": news}}
+    rec = _parseable_rec(day, code="600001", name=(pool["details"][0].get("info") or {}).get("name"), price=10.0)
+    pool["buy_recommendations"] = [rec]
+    pool["conditions"] = {"600001": rec}
+    return pool
 
 
 class FakeMarket:
@@ -173,3 +213,36 @@ def test_rename_legacy_s1_rows(app_module):
     finally:
         db.rollback()
         db.close()
+
+
+def test_forward_cohort_excludes_reconstruction_and_freezes_config(app_module, monkeypatch, tmp_path):
+    from app.database import SessionLocal
+    from app.models.shadow_portfolio import ShadowCandidatePool, ShadowPortfolioDaily, ShadowPortfolioEvent, ShadowSignalOutcome
+    from app.services import shadow_portfolios as sp, short_strategy
+    import json
+    with SessionLocal() as db:
+        for model in (ShadowCandidatePool, ShadowPortfolioDaily, ShadowPortfolioEvent, ShadowSignalOutcome):
+            db.query(model).delete()
+        db.commit()
+        config = _st()
+        monkeypatch.setattr(short_strategy, "load_strategy", lambda db: dict(config))
+        monkeypatch.setattr(sp, "POOL_DIR", tmp_path / "pools")
+        def reconstruct(db, day):
+            pool = _pool(day)
+            pool.update(source="live_hook" if day == DAYS[0] else "reconstructed",
+                        captured_at=day + "T16:00:00", strategy_config=dict(config), top_n=5)
+            return pool
+        sp.run_shadow(db, DAYS[3], market=FakeMarket(UP), reconstruct=reconstruct)
+        first = sp.report(db)
+        assert first["forward"]["variants"][0]["series"]
+        assert all(p["pool_source"] != "reconstructed" for p in first["forward"]["variants"][0]["series"])
+        original = first["variants"][0]["series"]
+        config["position_pct"] = 80
+        config["max_hold_days"] = 1
+        sp.run_shadow(db, DAYS[3], market=FakeMarket(UP), reconstruct=reconstruct)
+        second = sp.report(db)
+        assert second["variants"][0]["series"] == original
+        assert second["forward"]["variants"][0]["series"] == first["forward"]["variants"][0]["series"]
+        for model in (ShadowCandidatePool, ShadowPortfolioDaily, ShadowPortfolioEvent, ShadowSignalOutcome):
+            db.query(model).delete()
+        db.commit()

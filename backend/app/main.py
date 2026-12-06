@@ -82,6 +82,8 @@ async def lifespan(app: FastAPI):
                 r.error_msg = (r.error_msg or "") + "[进程异常退出，启动时自动标记为 failed]"
                 r.completed_at = r.completed_at or datetime.now()
             db.commit()
+        from app.services.daily_exit_policy import catch_up_official_open_exits
+        logger.info('official_open_catch_up: %s', catch_up_official_open_exits(db))
         start_trigger_execution_audit_reconciliation()
         if settings.RESEARCH_OBSERVER_ENABLED:
             from app.services.research_observer import start_research_observer

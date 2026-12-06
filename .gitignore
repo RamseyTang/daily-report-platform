@@ -79,3 +79,7 @@ docs/archive/**/manual-analysis/outputs/
 
 backend/reports/
 backend/legacy/data/shadow_pools/
+ 
+# Runtime artifacts kept off GitHub 
+backend/data/*.jsonl 
+backend/legacy/data/ 

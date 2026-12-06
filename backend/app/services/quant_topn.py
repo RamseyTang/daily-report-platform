@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from typing import Dict, Iterable, List
+from app.services.condition_grammar import build_close_price, generated_condition_issue
 
 DEFAULTS = {
     "top_n": 5,
@@ -148,7 +149,8 @@ def build_rec(item: Dict, cfg: Dict) -> Dict:
             "version": 1,
             "source": "quant_topn",
         },
-        "invalidate_condition": f"收盘跌破{stop}元",
+        "invalidate_condition": build_close_price(stop),
+        "invalidate_rules": [{"type": "close_price", "params": {"price": stop}}],
         "exit_plan": (f"【实验性】限价{buy:.2f}元买入（有效至{valid_until or str(valid_days) + '个交易日'}，不追高）；"
                       f"硬止损收盘-{cfg['stop_loss_pct']:g}%（{stop}元）；涨超8%后自高点回撤4%止盈；"
                       f"最长持有{int(cfg.get('max_hold_days', 5))}个交易日；利空新闻离场"),
@@ -195,6 +197,7 @@ def build_pullback_rec(item: Dict, cfg: Dict, pf: Dict) -> Dict:
         "trigger_condition": plan["trigger_condition"],
         "trigger_rule": {**plan["trigger_rule"], "source": "quant_topn"},
         "invalidate_condition": plan["invalidate_condition"],
+        "invalidate_rules": plan.get("invalidate_rules") or [],
         "exit_plan": plan["exit_plan"],
         "quant_score": round(_num(item.get("_adj_score", item.get("score"))), 3),
         "raw_score": round(_num(item.get("score")), 3),
@@ -243,7 +246,24 @@ def quant_topn(details: Iterable[Dict], *, existing_codes: Iterable[str] = (), c
         eligible.append(item)
     from app.services.short_strategy import apply_sector_cap
     chosen, capped = apply_sector_cap(eligible, int(cfg["top_n"]), int(cfg.get("sector_cap") or 0))
-    picks = [build_rec(item, cfg) for item in chosen]
+    picks = []
+    for item in chosen:
+        rec = build_rec(item, cfg)
+        issue = generated_condition_issue(rec.get("invalidate_condition"))
+        if issue:
+            import logging
+            logging.getLogger(__name__).warning(
+                "[quant_topn] skip candidate %s: generated invalidate_condition failed self-check: %s | %s",
+                rec.get("code"), issue, rec.get("invalidate_condition"),
+            )
+            excluded["invalidate_grammar"] = excluded.get("invalidate_grammar", 0) + 1
+            continue
+        if rec.get("invalidate_rules") is None and rec.get("entry_mode") != "pullback_ma":
+            rec["invalidate_rules"] = [{"type": "close_price", "params": {"price": rec.get("stop_loss")}}]
+        elif rec.get("entry_mode") == "pullback_ma":
+            # pullback_plan already attached invalidate_rules when the self-check passed
+            pass
+        picks.append(rec)
     if capped:
         excluded["sector_cap"] = len(capped)
     return {

@@ -26,6 +26,8 @@ NOTIONAL = 200000.0
 LOT = 100
 POOL_DIR = Path(__file__).resolve().parents[2] / "legacy" / "data" / "shadow_pools"
 HIGH_NEWS_SCORE = 8.0  # analysis_runs.high_value_threshold（高价值档）
+EXPIRY_ENGINE = 'portfolio-shadow-v1-s5'
+EXPIRY_VARIANTS = {'S5_expiry_review': {'label': 'S5 到期评估', 'expiry_review': True, 'max_hold_days_hard': 15}}
 
 VARIANTS: Dict[str, Dict] = {
     "baseline": {"label": "基线（复刻live规则）"},
@@ -73,7 +75,7 @@ def linked_news_scores(analyzed_news, items) -> Dict[str, float]:
 
 
 def build_pool_payload(*, market_date, run_id, details, factor_map, price_feats, negative_codes, regime,
-                       analyzed_news, source) -> Dict:
+                       analyzed_news, source, recs=None) -> Dict:
     keep_f = ("technical_score", "money_flow_score", "quality_score", "data_confidence")
     comp = []
     for d in details or []:
@@ -86,7 +88,16 @@ def build_pool_payload(*, market_date, run_id, details, factor_map, price_feats,
     codes = [c["code"] for c in comp]
     fm = None if factor_map is None else {c: {k: (factor_map.get(c) or {}).get(k) for k in keep_f}
                                           for c in codes if factor_map.get(c)}
-    return {
+    from app.services.shadow_conditions import slim_stored_rec
+    rec_map = {}
+    recs_out = []
+    for rec in recs or []:
+        if not isinstance(rec, dict) or not rec.get("code"):
+            continue
+        slim = slim_stored_rec(rec)
+        recs_out.append(slim)
+        rec_map[str(rec["code"])] = slim
+    payload = {
         "engine_version": ENGINE_VERSION, "market_date": str(market_date)[:10], "run_id": run_id, "source": source,
         "details": comp, "factor_map": fm,
         "price_features": {c: v for c, v in (price_feats or {}).items() if c in set(codes)},
@@ -94,17 +105,27 @@ def build_pool_payload(*, market_date, run_id, details, factor_map, price_feats,
         "regime": {k: (regime or {}).get(k) for k in ("as_of", "favorable", "index", "index_ma", "breadth", "reason")},
         "news_scores": linked_news_scores(analyzed_news, comp),
     }
+    if recs_out:
+        payload["buy_recommendations"] = recs_out
+        payload["conditions"] = rec_map
+    return payload
 
 
 def capture_live_pool(*, market_date, run_id, details, factor_map, price_feats, negative_codes, regime,
-                      analyzed_news) -> Optional[str]:
+                      analyzed_news, strategy_config=None, top_n=5, recs=None) -> Optional[str]:
     """live pipeline 钩子：把 quant_topn 的输入原样落 JSON（不碰 DB、不影响 live）。失败只记日志。"""
     try:
         payload = build_pool_payload(market_date=market_date, run_id=run_id, details=details, factor_map=factor_map,
                                      price_feats=price_feats, negative_codes=negative_codes, regime=regime,
-                                     analyzed_news=analyzed_news, source="live_hook")
+                                     analyzed_news=analyzed_news, source="live_hook", recs=recs)
+        from app.utils.time_utils import local_now
+        payload["captured_at"] = local_now().isoformat()
+        payload["strategy_config"] = strategy_config
+        payload["top_n"] = top_n
         POOL_DIR.mkdir(parents=True, exist_ok=True)
         path = POOL_DIR / f"pool_{payload['market_date']}_run{run_id}.json"
+        if path.exists():
+            return str(path)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         os.replace(tmp, path)
@@ -159,11 +180,12 @@ def reconstruct_pool(db, market_date: str) -> Optional[Dict]:
 
 def ensure_pool(db, market_date: str, *, reconstruct: Callable = reconstruct_pool) -> Optional[Dict]:
     from app.models.shadow_portfolio import ShadowCandidatePool
+    from app.services.shadow_conditions import merge_pool_conditions, pool_json_files
     row = db.query(ShadowCandidatePool).filter_by(market_date=market_date).first()
     if row:
-        return json.loads(row.payload_json)
+        return merge_pool_conditions(json.loads(row.payload_json), pool_dir=POOL_DIR)
     payload = None
-    files = sorted(POOL_DIR.glob(f"pool_{market_date}_run*.json"), key=lambda p: p.stat().st_mtime) if POOL_DIR.exists() else []
+    files = pool_json_files(market_date, POOL_DIR)
     if files:
         payload = json.loads(files[-1].read_text(encoding="utf-8"))
     if payload is None:
@@ -173,7 +195,7 @@ def ensure_pool(db, market_date: str, *, reconstruct: Callable = reconstruct_poo
     db.add(ShadowCandidatePool(market_date=market_date, run_id=payload.get("run_id"), source=payload.get("source", ""),
                                payload_json=json.dumps(payload, ensure_ascii=False, default=str)))
     db.flush()
-    return payload
+    return merge_pool_conditions(payload, pool_dir=POOL_DIR)
 
 
 # ───────────────────────── 行情 ─────────────────────────
@@ -241,7 +263,18 @@ def _signals(pool: Dict, variant: Dict, st: Dict, top_n_cfg: int, existing: set)
     cfg = {**st, "top_n": min(int(top_n_cfg), avail), "signal_date": pool.get("market_date")}
     res = quant_topn(details, existing_codes=existing, config=cfg, factor_map=pool.get("factor_map"),
                      price_features=pool.get("price_features") or {}, negative_codes=pool.get("negative_codes") or [])
-    return res.get("buy_recommendations") or [], slots, favorable
+    from app.services.shadow_conditions import admit_shadow_rec
+    admitted = []
+    for rec in res.get("buy_recommendations") or []:
+        kept = admit_shadow_rec(pool, rec)
+        if kept:
+            if variant.get('expiry_review'):
+                source = (pool.get('conditions') or {}).get(kept['code']) or next(
+                    (r for r in pool.get('buy_recommendations', []) if r.get('code') == kept['code']), {})
+                if 'planned_max_trading_days' in source:
+                    kept['planned_max_trading_days'] = source['planned_max_trading_days']
+            admitted.append(kept)
+    return admitted, slots, favorable
 
 
 def simulate_variant(key: str, variant: Dict, days: List[str], pools: Dict[str, Dict], market, st: Dict,
@@ -303,8 +336,12 @@ def simulate_variant(key: str, variant: Dict, days: List[str], pools: Dict[str, 
                 fee = fees(amt, "buy")
                 cash -= amt + fee
                 fee_total += fee
-                pos.append({"code": o["code"], "name": o["name"], "qty": qty, "entry_price": price, "entry_date": day,
-                            "cost": amt + fee, "held": 0, "peak": b[1]})
+                from app.services.shadow_conditions import attach_condition_state
+                opened = {"code": o["code"], "name": o["name"], "qty": qty, "entry_price": price, "entry_date": day,
+                          "cost": amt + fee, "held": 0, "peak": b[1]}
+                if variant.get('expiry_review') and 'planned_max_trading_days' in o:
+                    opened['planned_max_trading_days'] = o['planned_max_trading_days']
+                pos.append(attach_condition_state(opened, o))
                 ev(day, "fill", o["code"], o["name"], price=round(price, 3), quantity=qty, amount=round(amt, 2), fees=fee,
                    reason=f"限价{o['buy_price']}成交")
             else:
@@ -326,17 +363,35 @@ def simulate_variant(key: str, variant: Dict, days: List[str], pools: Dict[str, 
             c = b[3]
             f = market.features(p["code"], day) or {}
             reason = ""
-            if c <= p["entry_price"] * (1 - sl / 100):
-                reason = f"收盘-{sl:g}%止损"
-            elif st.get("exit_on_ma20_break") and f.get("ma20") and (
-                    c < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"])):
-                reason = "破MA20/MA20拐头"
-            elif st.get("exit_on_negative_news") and p["code"] in neg:
-                reason = "利空新闻"
-            elif trail and c <= p["peak"] * (1 - float(trail) / 100):
-                reason = f"自持仓高点回撤{trail:g}%"
-            elif not trail and p["held"] >= max_hold:
-                reason = f"持有{max_hold}日到期"
+            if variant.get("expiry_review"):
+                from app.services.expiry_review import expiry_review_decision
+                decision = expiry_review_decision(p, close=c, days_held=p["held"], features=f, cfg=st,
+                    negative_news=p["code"] in neg, max_hold_days_hard=variant.get("max_hold_days_hard", 15),
+                    negative_lookup=lambda thr: market.negative([(p["code"], p["name"])], day, thr))
+                if decision:
+                    reason = decision["category"] + ": " + decision["reason"]
+                elif p["held"] >= max_hold:
+                    ev(day, "review", p["code"], p["name"], price=c, reason="到期评估后继续持有")
+            else:
+                from app.services.short_strategy import evaluate_stored_invalidate_clauses
+                stored = evaluate_stored_invalidate_clauses(
+                    p, close=c, days_held=int(p.get("held") or 0), features=f, cfg=st,
+                    audit_source="shadow_exit", include_structured_rules=True, honor_stored_news=True,
+                    negative_lookup=lambda thr, _code=p["code"], _name=p["name"]: market.negative([(_code, _name)], day, thr),
+                )
+                if stored:
+                    reason = stored["reason"]
+                elif c <= p["entry_price"] * (1 - sl / 100):
+                    reason = f"收盘-{sl:g}%止损"
+                elif st.get("exit_on_ma20_break") and f.get("ma20") and (
+                        c < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"])):
+                    reason = "破MA20/MA20拐头"
+                elif st.get("exit_on_negative_news") and p["code"] in neg:
+                    reason = "利空新闻"
+                elif trail and c <= p["peak"] * (1 - float(trail) / 100):
+                    reason = f"自持仓高点回撤{trail:g}%"
+                elif not trail and p["held"] >= max_hold:
+                    reason = f"持有{max_hold}日到期"
             if reason:
                 sell(day, p, c, reason)
             else:
@@ -350,8 +405,18 @@ def simulate_variant(key: str, variant: Dict, days: List[str], pools: Dict[str, 
                 ev(day, "expire", o["code"], o["name"], price=o["buy_price"], reason=f"有效期至{o['valid_until']}未成交")
                 continue
             f = market.features(o["code"], day) or {}
-            if o["code"] in pneg or (f.get("ma20") and (f["close"] < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"]))):
-                ev(day, "cancel", o["code"], o["name"], price=o["buy_price"], reason="趋势破坏或利空，撤单")
+            from app.services.short_strategy import evaluate_stored_invalidate_clauses
+            close_px = f.get("close")
+            if close_px is None and market.bar(o["code"], day):
+                close_px = market.bar(o["code"], day)[3]
+            stored = evaluate_stored_invalidate_clauses(
+                o, close=close_px if close_px is not None else 0.0,
+                days_held=0, features=f, cfg=st,
+                audit_source="shadow_pending", include_structured_rules=True, honor_stored_news=True,
+                negative_lookup=lambda thr, _code=o["code"], _name=o["name"]: market.negative([(_code, _name)], day, thr),
+            ) if close_px is not None else None
+            if stored:
+                ev(day, "cancel", o["code"], o["name"], price=o["buy_price"], reason=stored["reason"])
                 continue
             if f.get("ma10"):
                 o["buy_price"] = pullback_buy_price(f, st)
@@ -363,9 +428,13 @@ def simulate_variant(key: str, variant: Dict, days: List[str], pools: Dict[str, 
         if pool:
             existing = {p["code"] for p in pos} | {o["code"] for o in pending}
             recs, slots, favorable = _signals(pool, variant, st, top_n_cfg, existing)
+            from app.services.shadow_conditions import attach_condition_state
             for r in recs:
-                pending.append({"code": r["code"], "name": r.get("name", ""), "buy_price": float(r["buy_price"]),
-                                "valid_until": r.get("valid_until") or day, "signal_date": day})
+                order = {"code": r["code"], "name": r.get("name", ""), "buy_price": float(r["buy_price"]),
+                         "valid_until": r.get("valid_until") or day, "signal_date": day}
+                if variant.get('expiry_review') and 'planned_max_trading_days' in r:
+                    order['planned_max_trading_days'] = r['planned_max_trading_days']
+                pending.append(attach_condition_state(order, r))
                 ev(day, "signal", r["code"], r.get("name", ""), price=float(r["buy_price"]),
                    reason=f"限价MA10×1.01 有效至{r.get('valid_until')}；分{r.get('quant_score')}")
         mv = sum((p.get("last") or p["entry_price"]) * p["qty"] for p in pos)
@@ -389,7 +458,7 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
     from app.services.config_service import get_config
     from app.utils.time_utils import local_today
     as_of = str(as_of or local_today())[:10]
-    rename_legacy_variants(db)
+    # Historical variant migration is never part of automatic advancement.
     market = market or DbMarket(db)
     days = market.trading_days(HOLDOUT_START, as_of)
     pools = {}
@@ -397,24 +466,47 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
         p = ensure_pool(db, d, reconstruct=reconstruct)
         if p:
             pools[d] = p
-    st = load_strategy(db)
+    # Freeze replay configuration in the first pool; never silently retune history.
+    anchor = next(iter(pools.values()), None)
+    frozen = (anchor or {}).get("replay_config")
+    st = (frozen or {}).get("strategy") or load_strategy(db)
     try:
         top_n = int(get_config(db, "admission.top_n") or 5)
     except (TypeError, ValueError):
         top_n = 5
+    if frozen:
+        top_n = frozen["top_n"]
+    elif anchor is not None:
+        from app.models.shadow_portfolio import ShadowCandidatePool
+        anchor["replay_config"] = {"strategy": st, "top_n": top_n, "origin": "first_replay"}
+        row = db.query(ShadowCandidatePool).filter_by(market_date=anchor["market_date"]).one()
+        row.payload_json = json.dumps(anchor, ensure_ascii=False, default=str)
     results = {k: simulate_variant(k, v, days, pools, market, st, top_n) for k, v in VARIANTS.items()}
     signals = signal_outcomes(days, pools, market, st)
-    db.query(ShadowPortfolioEvent).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
-    db.query(ShadowPortfolioDaily).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
+    # Strict cohort: only contemporaneously captured inputs with explicit config.
+    live_pools = {d: p for d, p in pools.items() if p.get("source") == "live_hook"
+                  and p.get("strategy_config") and str(p.get("captured_at", ""))[:10] == d}
+    forward = {}
+    if live_pools:
+        first = next(iter(live_pools.values()))
+        config = first["strategy_config"]
+        eligible = {d: p for d, p in live_pools.items() if p["strategy_config"] == config
+                    and p.get("top_n", 5) == first.get("top_n", 5)}
+        forward = {k: simulate_variant(k, v, [d for d in days if d >= first["market_date"]],
+                                      eligible, market, config, first.get("top_n", 5)) for k, v in VARIANTS.items()}
+    forward_engine = ENGINE_VERSION + "-forward"
+    from app.services.immutable_audit import append_shadow_rows
+    append_shadow_rows(db, ShadowPortfolioEvent, forward_engine, [e for r in forward.values() for e in r["events"]])
+    append_shadow_rows(db, ShadowPortfolioDaily, forward_engine, [d for r in forward.values() for d in r["daily"]])
+    append_shadow_rows(db, ShadowPortfolioEvent, ENGINE_VERSION, [e for r in results.values() for e in r["events"]])
+    append_shadow_rows(db, ShadowPortfolioDaily, ENGINE_VERSION, [d for r in results.values() for d in r["daily"]])
     from app.models.shadow_portfolio import ShadowSignalOutcome
-    db.query(ShadowSignalOutcome).filter_by(engine_version=ENGINE_VERSION).delete(synchronize_session=False)
+    # Signal outcomes mature over time; immutable historical rows are retained.
+    existing_signals = {(r.market_date, r.code) for r in db.query(ShadowSignalOutcome).filter_by(engine_version=ENGINE_VERSION).all()}
+    latest_signal = max((d for d, _ in existing_signals), default='')
     for row in signals:
-        db.add(ShadowSignalOutcome(engine_version=ENGINE_VERSION, **row))
-    for r in results.values():
-        for e in r["events"]:
-            db.add(ShadowPortfolioEvent(engine_version=ENGINE_VERSION, **e))
-        for d in r["daily"]:
-            db.add(ShadowPortfolioDaily(engine_version=ENGINE_VERSION, **d))
+        if row['market_date'] > latest_signal:
+            db.add(ShadowSignalOutcome(engine_version=ENGINE_VERSION, **row))
     db.commit()
     return {"as_of": as_of, "days": days, "pool_days": sorted(pools),
             "missing_pool_days": [d for d in days if d not in pools], "results": results, "signals": signals}
@@ -422,16 +514,39 @@ def run_shadow(db, as_of: Optional[str] = None, *, market=None, reconstruct: Cal
 
 # ───────────────────────── 报告 ─────────────────────────
 
-def report(db) -> Dict:
+def run_expiry_shadow(db, as_of, *, market=None):
+    """S5-only replay. Read existing frozen pools; never reconstruct or mutate them."""
+    from app.models.shadow_portfolio import ShadowCandidatePool, ShadowPortfolioDaily, ShadowPortfolioEvent
+    market = market or DbMarket(db)
+    days = market.trading_days(HOLDOUT_START, str(as_of))
+    rows = db.query(ShadowCandidatePool).all()
+    pools = {r.market_date: json.loads(r.payload_json) for r in rows if r.market_date in days}
+    anchor = next((pools[d] for d in days if d in pools), {})
+    frozen = anchor.get('replay_config')
+    if not frozen or not frozen.get('strategy'):
+        raise ValueError('S5 缺少冻结配置，拒绝使用当前 live 配置回填')
+    result = simulate_variant('S5_expiry_review', EXPIRY_VARIANTS['S5_expiry_review'],
+                              days, pools, market, frozen['strategy'], frozen['top_n'])
+    from app.services.immutable_audit import append_shadow_rows
+    append_shadow_rows(db, ShadowPortfolioDaily, EXPIRY_ENGINE, result['daily'])
+    append_shadow_rows(db, ShadowPortfolioEvent, EXPIRY_ENGINE, result['events'])
+    db.commit()
+    return result
+
+
+def report(db, *, engine_version=ENGINE_VERSION) -> Dict:
     from app.models.shadow_portfolio import ShadowPortfolioDaily, ShadowPortfolioEvent, ShadowCandidatePool
-    rows = db.query(ShadowPortfolioDaily).filter_by(engine_version=ENGINE_VERSION).order_by(
+    rows = db.query(ShadowPortfolioDaily).filter_by(engine_version=engine_version).order_by(
         ShadowPortfolioDaily.trade_date.asc()).all()
-    evs = db.query(ShadowPortfolioEvent).filter_by(engine_version=ENGINE_VERSION).order_by(
+    evs = db.query(ShadowPortfolioEvent).filter_by(engine_version=engine_version).order_by(
         ShadowPortfolioEvent.trade_date.asc(), ShadowPortfolioEvent.id.asc()).all()
+    if engine_version == ENGINE_VERSION:
+        rows += db.query(ShadowPortfolioDaily).filter_by(engine_version=EXPIRY_ENGINE, variant='S5_expiry_review').all()
+        evs += db.query(ShadowPortfolioEvent).filter_by(engine_version=EXPIRY_ENGINE, variant='S5_expiry_review').all()
     cols = ("trade_date", "cash", "market_value", "equity", "return_pct", "open_count", "pending_count",
             "closed_trades", "wins", "realized_pnl", "fees_total", "regime_favorable", "slots", "pool_source")
     variants = []
-    for k, v in VARIANTS.items():
+    for k, v in {**VARIANTS, **(EXPIRY_VARIANTS if engine_version == ENGINE_VERSION else {})}.items():
         series = [{c: getattr(r, c) for c in cols} for r in rows if r.variant == k]
         last = series[-1] if series else {}
         exits = [e for e in evs if e.variant == k and e.action == "exit"]
@@ -439,13 +554,15 @@ def report(db) -> Dict:
             "variant": k, "label": v["label"], "series": series, "latest": last,
             "trades": len(exits), "win_rate": round(sum(e.pnl > 0 for e in exits) / len(exits) * 100, 1) if exits else None,
             "avg_pnl_pct": round(sum(e.pnl_pct for e in exits) / len(exits), 3) if exits else None,
-            "readiness": "样本不足（<30笔，仅观察）" if len(exits) < 30 else "可比较",
+            "readiness": "含重建样本，仅探索" if any(x.get("pool_source") == "reconstructed" for x in series) else ("样本不足（<30笔，仅观察）" if len(exits) < 30 else "待核验基线一致性"),
         })
     pools = db.query(ShadowCandidatePool).order_by(ShadowCandidatePool.market_date.asc()).all()
     return {
-        "signal_level": signal_report(db),
+        "forward": report(db, engine_version=ENGINE_VERSION + "-forward") if engine_version == ENGINE_VERSION else None,
+        "signal_level": signal_report(db) if engine_version == ENGINE_VERSION else None,
         "engine_version": ENGINE_VERSION, "holdout_start": HOLDOUT_START, "notional": NOTIONAL,
         "mode": "record_only（不下单、不推送、不影响 live）", "variants": variants,
+        "sync_status": shadow_sync_receipt(),
         "not_implemented": NOT_IMPLEMENTED,
         "pools": [{"market_date": p.market_date, "run_id": p.run_id, "source": p.source} for p in pools],
         "events": [{c: getattr(e, c) for c in ("variant", "trade_date", "action", "code", "name", "price", "quantity",
@@ -477,6 +594,18 @@ def summary_line(db) -> str:
 STATE_FILE = Path(__file__).resolve().parents[2] / "legacy" / "data" / "shadow_portfolio_state.json"
 
 
+def shadow_sync_receipt():
+    try:
+        value = json.loads(STATE_FILE.read_text(encoding='utf-8'))
+        if not isinstance(value, dict):
+            raise ValueError('invalid shadow state')
+        return {**value, 'source': 'shadow_portfolio_state',
+                'known_tracker_divergence_since': '2026-11-04',
+                'comparable_to_tracker': False}
+    except (OSError, ValueError):
+        return {'status':'unknown', 'source':'shadow_portfolio_state', 'comparable_to_tracker':False}
+
+
 def maybe_run_after_kline_sync(target) -> Optional[Dict]:
     """日K同步完成后调用：同一 (目标日, 最新已完成收盘 run) 只跑一次。独立会话；失败只记日志。
     只写 shadow_* 表与本状态文件；不下单、不推送。"""
@@ -494,21 +623,34 @@ def maybe_run_after_kline_sync(target) -> Optional[Dict]:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         except Exception:
             state = {}
-        if state.get("key") == key:
-            return None
+        if state.get("key") == key and state.get("status", "completed") == "completed":
+            return {"status": "unchanged", "as_of": state.get("as_of"), "source": "persisted_shadow_state"}
         res = run_shadow(db, target)
+        try:
+            run_expiry_shadow(db, target)
+        except Exception:
+            db.rollback()
+            raise RuntimeError('S5 独立重放失败，保留已有结果')
         line = summary_line(db)
         from app.utils.time_utils import local_now
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps({"key": key, "as_of": target, "ran_at": local_now().isoformat(timespec="seconds"),
+        STATE_FILE.write_text(json.dumps({"status": "completed", "key": key, "as_of": target, "ran_at": local_now().isoformat(timespec="seconds"),
                                           "missing_pool_days": res["missing_pool_days"], "summary": line},
                                          ensure_ascii=False), encoding="utf-8")
         logger.info(f"[影子组合] {line}")
-        return {"summary": line, "missing_pool_days": res["missing_pool_days"]}
+        return {"status": "completed", "as_of": target, "summary": line, "missing_pool_days": res["missing_pool_days"]}
     except Exception as e:
         db.rollback()
         logger.warning(f"[影子组合] 自动重放失败（不影响主流程）: {e}")
-        return None
+        try:
+            previous = json.loads(STATE_FILE.read_text(encoding='utf-8')) if STATE_FILE.exists() else {}
+            previous.update(status='failed', target_date=target, error_type=type(e).__name__, reason=str(e))
+            temporary = STATE_FILE.with_suffix('.tmp')
+            temporary.write_text(json.dumps(previous, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(STATE_FILE)
+        except Exception:
+            logger.exception('影子失败状态无法持久化')
+        return {"status": "failed", "target_date": target, "error_type": type(e).__name__, "reason": str(e)}
     finally:
         db.close()
 
@@ -558,7 +700,11 @@ def signal_outcomes(days: List[str], pools: Dict[str, Dict], market, st: Dict) -
         ns = pool.get("news_scores") or {}
         fav = (pool.get("regime") or {}).get("favorable")
         i = cal.index(d)
-        for r in res.get("buy_recommendations") or []:
+        from app.services.shadow_conditions import admit_shadow_rec
+        for rec in res.get("buy_recommendations") or []:
+            r = admit_shadow_rec(pool, rec)
+            if not r:
+                continue
             code, buy, vu = r["code"], float(r["buy_price"]), r.get("valid_until") or d
             row = {"market_date": d, "code": code, "name": r.get("name", ""), "news_score": ns.get(code),
                    "regime_favorable": None if fav is None else int(bool(fav)), "quant_score": r.get("quant_score"),
@@ -607,10 +753,15 @@ def signal_report(db) -> Dict:
     from app.models.shadow_portfolio import ShadowSignalOutcome
     rows = db.query(ShadowSignalOutcome).filter_by(engine_version=ENGINE_VERSION).order_by(
         ShadowSignalOutcome.market_date.asc(), ShadowSignalOutcome.code.asc()).all()
+    from app.models.shadow_portfolio import ShadowCandidatePool
+    sources = {p.market_date: p.source for p in db.query(ShadowCandidatePool).all()}
+    by_source = {source: _bucket([r for r in rows if sources.get(r.market_date, "unknown") == source])
+                 for source in sorted({sources.get(r.market_date, "unknown") for r in rows})}
     reg = {"favorable": [r for r in rows if r.regime_favorable == 1],
            "unfavorable": [r for r in rows if r.regime_favorable != 1]}
     return {
         "note": "通过技术入场规则的全部候选（不看槽位/环境）；限价=MA10×1.01 有效期内触及即成交，另附次日开盘入场对照；净收益含 paper_mirror 费率，名义2万/条",
+        "by_source": by_source,
         "total": _bucket(rows),
         "by_news": {b: _bucket([r for r in rows if news_bucket(r.news_score) == b]) for b in NEWS_BUCKETS},
         "by_regime": {k: _bucket(v) for k, v in reg.items()},

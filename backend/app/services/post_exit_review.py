@@ -50,10 +50,10 @@ def _f(value, default: float = 0.0) -> float:
 
 
 def _date(value) -> Optional[date]:
-    if isinstance(value, date):
-        return value
     if isinstance(value, datetime):
         return value.date()
+    if isinstance(value, date):
+        return value
     if not value:
         return None
     try:
@@ -63,14 +63,14 @@ def _date(value) -> Optional[date]:
 
 
 def _trading_dates_after(db: Session, code: str, exit_date: date, max_count: int = 12) -> list[date]:
-    rows = (
-        db.query(StockSnapshot.date)
-        .filter(StockSnapshot.code == code, StockSnapshot.date > exit_date)
-        .order_by(asc(StockSnapshot.date))
-        .limit(max_count * 3)
-        .all()
-    )
-    return [r[0] for r in rows if is_trading_day_safe(r[0])][:max_count]
+    # Missing quotes must not shift +1/+3/+5 onto later available quote dates.
+    days = []
+    current = exit_date + timedelta(days=1)
+    while current <= local_today() and len(days) < max_count:
+        if is_trading_day_safe(current):
+            days.append(current)
+        current += timedelta(days=1)
+    return days
 
 
 def _price_on(db: Session, code: str, target_date: date) -> Optional[float]:
@@ -161,6 +161,15 @@ def _upsert_review(db: Session, payload: dict) -> bool:
     if row:
         changed = False
         basis_changed = any(getattr(row, key) != payload.get(key) for key in BASIS_FIELDS)
+        if basis_changed:
+            error = ValueError('卖后复查源记录与已有离场依据冲突，保留历史；需独立审计')
+            error.review_conflict = {
+                'source': payload['source'], 'source_ref': payload['source_ref'],
+                'existing_date': str(row.exit_date), 'proposed_date': str(payload.get('exit_date')),
+                'fields': sorted(key for key in BASIS_FIELDS if getattr(row, key) != payload.get(key)),
+                'reason': 'historical_basis_conflict',
+            }
+            raise error
         for key, value in payload.items():
             if getattr(row, key) != value:
                 setattr(row, key, value)
@@ -185,7 +194,41 @@ def _upsert_review(db: Session, payload: dict) -> bool:
     return True
 
 
-def sync_tracker_closed_positions(db: Session, *, max_age_days: int = 365) -> int:
+def _sync_review_row(db, payload, summary):
+    from app.services.immutable_audit import publish_review_conflict
+    summary['scanned'] += 1
+    # begin_nested flushes prior pending rows even when autoflush=False.
+    # Flush outside the handler: a prior row's SQL error is never a conflict.
+    db.flush()
+    try:
+        with db.begin_nested():
+            changed = _upsert_review(db, payload)
+            db.flush()
+    except ValueError as error:
+        if str(error) != '卖后复查源记录与已有离场依据冲突，保留历史；需独立审计' or not hasattr(error, 'review_conflict'):
+            raise
+        evidence = error.review_conflict
+        summary['partial'] = True
+        summary['conflicted'] += 1
+        summary['conflicts'].append(evidence)
+        try:
+            publish_review_conflict(evidence)
+        except Exception:
+            summary['deferred'] += 1
+            summary['audit_status'] = 'failed'
+            raise
+        return False
+    summary['updated'] += int(changed)
+    return changed
+
+
+def _sync_summary():
+    return dict(scanned=0, updated=0, conflicted=0, deferred=0, conflicts=[], partial=False)
+
+
+def sync_tracker_closed_positions(db: Session, *, max_age_days: int = 365, summary=None) -> int:
+    from app.repositories.position_repo import load_full
+    audit_by_id = {str(p.get('id')): p for p in load_full().get('closed', [])}
     cutoff = local_today() - timedelta(days=max_age_days)
     rows = (
         db.query(Position)
@@ -194,6 +237,7 @@ def sync_tracker_closed_positions(db: Session, *, max_age_days: int = 365) -> in
         .filter(Position.exit_price.isnot(None), Position.exit_price > 0)
         .all()
     )
+    summary = summary if summary is not None else _sync_summary()
     updated = 0
     for p in rows:
         exit_price = _f(p.exit_price)
@@ -220,12 +264,19 @@ def sync_tracker_closed_positions(db: Session, *, max_age_days: int = 365) -> in
             ),
             "exit_reason": reason,
         }
-        if _upsert_review(db, payload):
+        audit = audit_by_id.get(str(p.id), {})
+        if audit.get('exit_executed_at'):
+            payload['note'] = 'exit_audit:' + json.dumps({
+                'effective_exit_date': audit.get('exit_effective_date'),
+                'executed_at': audit['exit_executed_at'],
+                'source': audit.get('exit_execution_source'),
+            }, ensure_ascii=False)
+        if _sync_review_row(db, payload, summary):
             updated += 1
     return updated
 
 
-def sync_tracker_reduce_events(db: Session, *, max_age_days: int = 365) -> int:
+def sync_tracker_reduce_events(db: Session, *, max_age_days: int = 365, summary=None) -> int:
     """Convert only real partial reductions into independent exit events."""
     cutoff = local_today() - timedelta(days=max_age_days)
     rows = (
@@ -234,6 +285,7 @@ def sync_tracker_reduce_events(db: Session, *, max_age_days: int = 365) -> int:
         .filter(Position.add_position_notes != "")
         .all()
     )
+    summary = summary if summary is not None else _sync_summary()
     updated = 0
     valid_refs: set[str] = set()
     for p in rows:
@@ -280,7 +332,7 @@ def sync_tracker_reduce_events(db: Session, *, max_age_days: int = 365) -> int:
                 ),
                 "exit_reason": reason,
             }
-            if _upsert_review(db, payload):
+            if _sync_review_row(db, payload, summary):
                 updated += 1
 
     stale = db.query(PostExitOutcome).filter(PostExitOutcome.source == "tracker_reduce").all()
@@ -294,7 +346,7 @@ def sync_tracker_reduce_events(db: Session, *, max_age_days: int = 365) -> int:
     return updated
 
 
-def sync_live_sell_trades(db: Session, *, max_age_days: int = 365) -> int:
+def sync_live_sell_trades(db: Session, *, max_age_days: int = 365, summary=None) -> int:
     cutoff_dt = datetime.combine(local_today() - timedelta(days=max_age_days), datetime.min.time())
     rows = (
         db.query(LiveTrade)
@@ -303,6 +355,7 @@ def sync_live_sell_trades(db: Session, *, max_age_days: int = 365) -> int:
         .filter(LiveTrade.price.isnot(None), LiveTrade.price > 0)
         .all()
     )
+    summary = summary if summary is not None else _sync_summary()
     updated = 0
     for t in rows:
         exit_dt = _date(t.traded_at)
@@ -329,15 +382,16 @@ def sync_live_sell_trades(db: Session, *, max_age_days: int = 365) -> int:
             ),
             "exit_reason": reason,
         }
-        if _upsert_review(db, payload):
+        if _sync_review_row(db, payload, summary):
             updated += 1
     return updated
 
 
 def sync_sources(db: Session, *, max_age_days: int = 365) -> dict:
-    tracker = sync_tracker_closed_positions(db, max_age_days=max_age_days)
-    tracker_reduce = sync_tracker_reduce_events(db, max_age_days=max_age_days)
-    live = sync_live_sell_trades(db, max_age_days=max_age_days)
+    summary = _sync_summary()
+    tracker = sync_tracker_closed_positions(db, max_age_days=max_age_days, summary=summary)
+    tracker_reduce = sync_tracker_reduce_events(db, max_age_days=max_age_days, summary=summary)
+    live = sync_live_sell_trades(db, max_age_days=max_age_days, summary=summary)
     stale_verdicts = (
         db.query(PostExitOutcome)
         .filter(PostExitOutcome.exit_type.in_(["take_profit", "partial_reduce"]))
@@ -351,10 +405,17 @@ def sync_sources(db: Session, *, max_age_days: int = 365) -> dict:
         .all()
     )
     stale_verdicts = list({row.id: row for row in stale_verdicts}.values())
+    excluded = {(c['source'], c['source_ref']) for c in summary['conflicts']}
+    stale_verdicts = [r for r in stale_verdicts if (r.source, r.source_ref) not in excluded]
     for row in stale_verdicts:
         row.verdict = None
         row.verdict_reason = None
     return {
+        "sync_summary": summary,
+        "partial": summary["partial"],
+        "conflicted": summary["conflicted"],
+        "deferred": summary["deferred"],
+        "conflicts": summary["conflicts"],
         "tracker_synced": tracker,
         "tracker_reduce_synced": tracker_reduce,
         "live_synced": live,
@@ -503,7 +564,7 @@ def backfill_one(db: Session, row: PostExitOutcome) -> bool:
     if row.verdict_reason != reason:
         row.verdict_reason = reason
         updated = True
-    if row.note and visible_days:
+    if row.note and visible_days and not row.note.startswith('exit_audit:'):
         row.note = None
         updated = True
 
@@ -537,6 +598,8 @@ def run_for_today(db: Session = None, *, max_age_days: int = 365) -> dict:
             .order_by(desc(PostExitOutcome.exit_date), desc(PostExitOutcome.id))
             .all()
         )
+        excluded = {(c["source"], c["source_ref"]) for c in sync_stats["conflicts"]}
+        rows = [r for r in rows if (r.source, r.source_ref) not in excluded]
         scanned = len(rows)
         updated = 0
         for row in rows:
@@ -553,6 +616,8 @@ def run_for_today(db: Session = None, *, max_age_days: int = 365) -> dict:
             .all()
         )
         for row in verdict_rows:
+            if (row.source, row.source_ref) in excluded:
+                continue
             verdict, reason = _verdict(row, visible_days=_visible_days_from_metrics(row))
             if row.verdict != verdict or row.verdict_reason != reason:
                 row.verdict = verdict

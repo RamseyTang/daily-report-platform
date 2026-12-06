@@ -3,7 +3,7 @@ description = "Runs the manual daily investment workflow from health checks thro
 model = "gpt-5.6-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
-nickname_candidates = ["研究麦"]
+nickname_candidates = ["Research Mai"]
 
 developer_instructions = """
 Follow manual-analysis/README.md and the serenity-skill research method.

@@ -948,7 +948,7 @@ def test_daily_kline_sync_new_target_bypasses_previous_retry_throttle(app_module
         {**state, "target_date": "2026-07-31", "status": "stopping"},
         date(2026, 7, 31),
         retry_interval_sec=3600,
-    ) is True
+    ) is False
 
 
 def test_daily_kline_sync_concurrent_state_writes_are_atomic(app_module, monkeypatch, tmp_path):
@@ -3420,3 +3420,47 @@ def test_stock_analysis_history_context_is_compact(app_module, db):
     assert "价格10.00->11.00(+10.0%)" in text
     assert "建议:持有/中" in text
     assert "催化:订单落地、行业景气回升" in text
+
+
+@pytest.mark.parametrize("leftover", ["running", "starting", "stopping", "failed", "partial", "coverage_unknown"])
+def test_daily_kline_restart_first_loop_respects_cooldown(app_module, monkeypatch, tmp_path, leftover):
+    from app.services import daily_kline_sync as sync
+    from types import SimpleNamespace
+    import threading
+    now = datetime(2026, 11, 13, 15, 44)
+    monkeypatch.setattr(sync, "_KLINE_SYNC_STATE_FILE", str(tmp_path / "sync.json"))
+    monkeypatch.setattr(sync, "_state", dict(sync._STATE_DEFAULTS, status=leftover,
+        target_date="2026-11-13", last_attempt_at="2026-11-13T15:43:32", last_error="preserve"))
+    monkeypatch.setattr(sync, "_thread", None)
+    event = threading.Event()
+    monkeypatch.setattr(sync, "_stop_event", event)
+    monkeypatch.setattr(event, "wait", lambda seconds: event.set())
+    monkeypatch.setattr(sync, "local_now", lambda: now)
+    monkeypatch.setattr(sync, "_expected_target_date", lambda: now.date())
+    monkeypatch.setattr(sync.threading, "Thread", lambda **kw: SimpleNamespace(start=kw["target"]))
+    monkeypatch.setattr(sync, "run_daily_kline_sync_once", lambda **kw: pytest.fail("cooldown bypass"))
+    sync.start_daily_kline_sync()
+    assert sync.get_daily_kline_sync_status()["last_error"] == "preserve"
+
+
+@pytest.mark.parametrize("message", ["抱歉，频率超限", "daily限制50次/分钟"])
+def test_daily_kline_rate_limit_skips_backfill(app_module, monkeypatch, tmp_path, message):
+    from app.services import daily_kline_sync as sync
+    from types import SimpleNamespace
+    target = date(2026, 11, 13)
+    monkeypatch.setattr(sync, "_KLINE_SYNC_STATE_FILE", str(tmp_path / "sync.json"))
+    monkeypatch.setattr(sync, "_state", dict(sync._STATE_DEFAULTS))
+    monkeypatch.setattr(sync, "SessionLocal", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(sync, "_expected_target_date", lambda: target)
+    monkeypatch.setattr(sync, "_after_run_time", lambda *a: True)
+    monkeypatch.setattr(sync, "local_now_iso", lambda: "2026-11-13T15:43:32")
+    monkeypatch.setattr(sync, "_coverage", lambda *a: dict(target_date=target,
+        latest_kline_date=None, latest_snapshot_date=None, total=0, covered=0,
+        missing=None, coverage_known=False, stale=True))
+    monkeypatch.setattr(sync, "_fetch_tushare_daily", lambda *a: (_ for _ in ()).throw(RuntimeError(message)))
+    monkeypatch.setattr(sync, "ensure_local_klines_for_scan", lambda *a, **k: pytest.fail("rate-limit backfill"))
+    result = sync.run_daily_kline_sync_once()
+    assert result["status"] == "failed"
+    assert result["last_attempt_at"] == "2026-11-13T15:43:32"
+    import json
+    assert json.loads((tmp_path / "sync.json").read_text(encoding="utf-8"))["status"] == "failed"

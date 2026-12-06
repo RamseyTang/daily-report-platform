@@ -31,6 +31,22 @@
         <el-table-column label="均笔" width="90"><template #default="{ row }">{{ formatPnl(row.avg_pnl_pct) }}</template></el-table-column>
         <el-table-column prop="readiness" label="样本" min-width="150" />
       </el-table>
+      <h4>实时冻结样本独立收益（固定配置、独立20万本金）</h4>
+      <p class="timing-note">仅纳入当日捕获且保存策略配置的样本；旧样本不补标为实时。配置变更后的信号不混入此组，缺失日不新增信号。</p>
+      <el-table v-if="shadowPf?.forward" :data="shadowPf.forward.variants" size="small">
+        <el-table-column prop="label" label="变体" min-width="240" />
+        <el-table-column label="收益"><template #default="{ row }">{{ formatPnl(row.latest?.return_pct) }}</template></el-table-column>
+        <el-table-column prop="trades" label="平仓笔数" />
+        <el-table-column label="每日权益记录"><template #default="{ row }">
+          <details><summary>{{ row.series.length }} 个交易日</summary>
+            <div v-for="point in row.series" :key="point.trade_date">{{ point.trade_date }}：{{ number(point.equity) }}（{{ formatPnl(point.return_pct) }}）</div>
+          </details>
+        </template></el-table-column>
+      </el-table>
+      <p v-if="shadowPf?.signal_level?.by_source" class="timing-note">
+        信号样本来源：<span v-for="(bucket, source) in shadowPf.signal_level.by_source" :key="source">{{ source }}：{{ bucket.count }} 条；</span>
+        合计包含事后重建样本，仅用于探索，不作为严格前向验证。
+      </p>
       <h4 v-if="shadowPf?.signal_level" style="margin:8px 0 4px">信号级前向收益（{{ shadowPf.signal_level.note }}）</h4>
       <el-table v-if="shadowPf?.signal_level" :data="signalBuckets" size="small" stripe>
         <el-table-column prop="name" label="分组" width="130" />

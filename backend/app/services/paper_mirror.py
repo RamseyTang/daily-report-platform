@@ -1,12 +1,7 @@
-"""Paper-only auto mirror: tracker fills -> 模拟实盘 LiveAccount (20万 ledger).
+"""Retired tracker-to-account mirror API.
 
-Safety:
-- Runs ONLY when trading.mode=paper and paper.auto_mirror is not "off".
-- Never calls a broker; only writes live_accounts/live_holdings/live_trades rows.
-- Does NOT touch live_accounts.auto_execution_paused (that flag gates the live path).
-- Strategy decisions come from the tracker (same rules); this module only sizes
-  orders (lot 100, budget = min(cash, equity * position_pct)), applies A-share fees,
-  and enforces T+1 (same-day buys are deferred and sold on a later trading day).
+All execution entry points are inert regardless of legacy configuration.
+Historical requests and queues remain untouched; audit_mirror only reports.
 """
 from __future__ import annotations
 
@@ -58,11 +53,8 @@ def _set_cfg(db: Session, key: str, value: Any) -> None:
 
 
 def mirror_enabled(db: Session) -> bool:
-    from app.services.trading_mode import is_paper
-    if not is_paper(db):
-        return False
-    flag = str(_cfg(db, "paper.auto_mirror", "on") or "on").strip().lower()
-    return flag not in {"off", "0", "false", "no"}
+    """Tracker and LiveAccount are independent; legacy configuration cannot enable writes."""
+    return False
 
 
 def fees(amount: float, side: str) -> float:
@@ -125,122 +117,40 @@ def _bought_today_qty(db: Session, acc: LiveAccount, code: str) -> int:
 
 def mirror_buy(db: Session, *, code: str, name: str, price: float, position_size: Any = "",
                reason: str = "") -> Optional[dict]:
-    """Return a notify event dict (scope 模拟实盘) or None."""
-    if not mirror_enabled(db) or price <= 0:
-        return None
-    acc = _account(db)
-    if not acc:
-        return None
-    try:
-        from app.services.short_strategy import load_strategy
-        default_pct = float((load_strategy(db) or {}).get("position_pct") or 10.0)
-    except Exception:
-        default_pct = float(_cfg(db, "strategy.position_pct", 10.0) or 10.0)
-    pct = _pct(position_size, default_pct)
-    _, eq = _equity(db, acc)
-    budget = min(acc.cash_balance, eq * pct / 100.0)
-    qty = int(floor(budget / price / LOT_SIZE) * LOT_SIZE)
-    while qty >= LOT_SIZE and price * qty + fees(price * qty, "buy") > acc.cash_balance + 1e-6:
-        qty -= LOT_SIZE
-    if qty < LOT_SIZE:
-        logger.warning("[paper-mirror] %s 现金/预算不足 1 手：budget=%.2f price=%.2f", code, budget, price)
-        return None
-    amount = round(price * qty, 2)
-    fee = fees(amount, "buy")
-    h = db.query(LiveHolding).filter(LiveHolding.account_id == acc.id, LiveHolding.code == code).first()
-    if h:
-        nq = h.quantity + qty
-        h.avg_cost = (h.avg_cost * h.quantity + amount + fee) / nq
-        h.quantity = nq
-    else:
-        h = LiveHolding(account_id=acc.id, code=code, name=name, quantity=qty, avg_cost=(amount + fee) / qty)
-        db.add(h)
-    h.current_price, h.current_price_at, h.current_price_source = price, local_now(), SOURCE
-    acc.cash_balance = round(acc.cash_balance - amount - fee, 2)
-    from app.services.live_account_lock import allocate_live_trade_id
-    db.add(LiveTrade(id=allocate_live_trade_id(db), account_id=acc.id, code=code, name=name, action="buy",
-                     price=price, quantity=qty, amount=amount, fees=fee, reason=f"跟随持仓追踪成交；{reason}",
-                     source=SOURCE, strategy_bucket="unclassified", traded_at=local_now()))
-    db.flush()
-    ev = _event(db, acc, action="买入", code=code, name=name, price=price, qty=qty, amount=amount,
-                fee=fee, reason=reason)
-    _journal(db, acc, ev)
-    return ev
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return None
 
 
-def _sell_qty(db, acc, h, *, fraction: float) -> tuple[int, int]:
+def _sell_qty(db, acc, h, *, fraction: float, quantity: Optional[int] = None) -> tuple[int, int]:
     want = h.quantity if fraction >= 0.999 else int(floor(h.quantity * fraction / LOT_SIZE) * LOT_SIZE)
     if fraction < 0.999 and want <= 0:
         want = min(h.quantity, LOT_SIZE)
+    if quantity is not None:
+        want = min(h.quantity, max(0, int(quantity)))
     sellable = max(0, h.quantity - _bought_today_qty(db, acc, h.code))
     return min(want, sellable), want
 
 
 def mirror_sell(db: Session, *, code: str, name: str, price: float, reason: str,
-                fraction: float = 1.0, urgency: str = "medium", action: str = "卖出") -> Optional[dict]:
-    if not mirror_enabled(db) or price <= 0:
-        return None
-    acc = _account(db)
-    if not acc:
-        return None
-    h = db.query(LiveHolding).filter(LiveHolding.account_id == acc.id, LiveHolding.code == code,
-                                     LiveHolding.quantity > 0).first()
-    if not h:
-        return None
-    qty, want = _sell_qty(db, acc, h, fraction=fraction)
-    if qty < want:  # T+1: defer the rest
-        deferred = list(_cfg(db, DEFERRED_KEY, []) or [])
-        deferred.append({"code": code, "name": name, "qty": want - qty, "reason": reason,
-                         "since": str(local_today())})
-        _set_cfg(db, DEFERRED_KEY, deferred)
-    if qty <= 0:
-        return None
-    amount = round(price * qty, 2)
-    fee = fees(amount, "sell")
-    pnl = round(amount - fee - h.avg_cost * qty, 2)
-    h.quantity -= qty
-    h.current_price, h.current_price_at, h.current_price_source = price, local_now(), SOURCE
-    if h.quantity <= 0:
-        db.delete(h)
-    acc.cash_balance = round(acc.cash_balance + amount - fee, 2)
-    from app.services.live_account_lock import allocate_live_trade_id
-    db.add(LiveTrade(id=allocate_live_trade_id(db), account_id=acc.id, code=code, name=name, action="sell",
-                     price=price, quantity=qty, amount=amount, fees=fee, realized_pnl=pnl,
-                     reason=f"跟随持仓追踪离场；{reason}", source=SOURCE, strategy_bucket="unclassified",
-                     traded_at=local_now()))
-    db.flush()
-    ev = _event(db, acc, action=action, code=code, name=name, price=price, qty=qty, amount=amount,
-                fee=fee, reason=reason, pnl=pnl, urgency=urgency)
-    _journal(db, acc, ev)
-    return ev
+                fraction: float = 1.0, quantity: Optional[int] = None, urgency: str = "medium", action: str = "卖出") -> Optional[dict]:
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return None
 
 
 def process_deferred_sells(db: Session, quote_map: Dict[str, Dict[str, Any]]) -> list[dict]:
-    """Execute T+1-deferred sells on a later day once a quote is available."""
-    if not mirror_enabled(db):
-        return []
-    deferred = list(_cfg(db, DEFERRED_KEY, []) or [])
-    if not deferred:
-        return []
-    today, keep, events = str(local_today()), [], []
-    for d in deferred:
-        q = quote_map.get(str(d.get("code"))) or {}
-        price = float(q.get("price") or 0)
-        if str(d.get("since")) >= today or price <= 0:
-            keep.append(d)
-            continue
-        ev = mirror_sell(db, code=d["code"], name=d.get("name") or "", price=price,
-                         reason=f"T+1 延迟卖出：{d.get('reason') or ''}", urgency="high")
-        if ev:
-            events.append(ev)
-    _set_cfg(db, DEFERRED_KEY, keep)
-    return events
+    # A failed quote/trade must roll back both ledger and queue consumption.
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return []
+
+
+def _process_deferred_sells(db: Session, quote_map: Dict[str, Dict[str, Any]]) -> list[dict]:
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return []
 
 
 def deferred_codes(db: Session) -> set[str]:
-    if not mirror_enabled(db):
-        return set()
-    return {str(d.get("code")) for d in (_cfg(db, DEFERRED_KEY, []) or []) if d.get("code")}
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return set()
 
 
 def sim_lines(ev: dict) -> list[str]:
@@ -254,3 +164,81 @@ def sim_lines(ev: dict) -> list[str]:
         lines.append(f"> 本笔已实现盈亏：{float(ev['realized_pnl']):+,.2f} 元")
     lines.append("> 说明：模拟盘账本，非真实下单")
     return lines
+
+MIRROR_REQUEST_PREFIX = "paper.mirror_request."
+
+
+def submit_mirror(db: Session, *, event_id: str, side: str, **kwargs) -> Optional[dict]:
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return None
+
+
+def retry_mirrors(db: Session) -> list[dict]:
+    """Retired: tracker and LiveAccount must never synchronize."""
+    return []
+
+
+def audit_mirror(db: Session, *, positions_path=None) -> dict:
+    with db.no_autoflush:
+        return _audit_mirror(db, positions_path=positions_path)
+
+
+def _audit_mirror(db: Session, *, positions_path=None) -> dict:
+    """Read-only accounting audit; no assumptions about tracker percent sizing."""
+    from app.models.config import SystemConfig
+    acc = _account(db)
+    trades = db.query(LiveTrade).filter_by(account_id=acc.id).all() if acc else []
+    expected_cash = float(acc.initial_capital) if acc else 0.0
+    quantities = {}
+    for t in trades:
+        sign = 1 if t.action == "buy" else -1
+        expected_cash -= sign * t.amount + t.fees
+        quantities[t.code] = quantities.get(t.code, 0) + sign * t.quantity
+    actual = {h.code: h.quantity for h in db.query(LiveHolding).filter_by(account_id=acc.id)} if acc else {}
+    issues = [] if acc else ["missing account"]
+    if acc and abs(expected_cash - acc.cash_balance) > 0.02:
+        issues.append("cash differs from initial capital plus trades (check deposits/resets)")
+    for code in quantities.keys() | actual.keys():
+        if quantities.get(code, 0) != actual.get(code, 0):
+            issues.append(f"quantity mismatch: {code}")
+    pending = []
+    for row in db.query(SystemConfig).filter(SystemConfig.key.startswith(MIRROR_REQUEST_PREFIX)):
+        try:
+            request = json.loads(row.value)
+            if not isinstance(request, dict):
+                raise ValueError("expected object")
+            if request.get("status") != "done":
+                pending.append(row.key)
+        except (TypeError, ValueError):
+            issues.append(f"malformed request: {row.key}")
+    comparison = {"independent_books": True, "account_id": acc.id if acc else ACCOUNT_ID,
+                  "account_capital_cny": acc.initial_capital if acc else None,
+                  "units": "account shares; tracker percentage weights",
+                  "uncertainty": "No shared lifecycle identity or capital base; symbol differences are informational."}
+    if positions_path is None:
+        comparison["status"] = "not supplied"
+    else:
+        try:
+            tracker = json.loads(Path(positions_path).read_text(encoding="utf-8-sig"))
+            if not isinstance(tracker, dict) or not isinstance(tracker.get("open"), list):
+                raise ValueError("expected open list")
+            def symbol(value):
+                import re
+                text = str(value or "").strip().upper()
+                match = re.fullmatch(r"(?:(?:SH|SZ|BJ)[.:]?)?(\d{6})(?:\.(?:SH|SZ|BJ))?", text)
+                return match.group(1) if match else text
+            tracker_symbols = set()
+            for holding in tracker["open"]:
+                if not isinstance(holding, dict) or not holding.get("code"):
+                    raise ValueError("invalid tracker holding")
+                tracker_symbols.add(symbol(holding["code"]))
+            account_symbols = {symbol(code) for code, qty in actual.items() if qty > 0}
+            comparison.update(status="compared", tracker_only=sorted(tracker_symbols-account_symbols),
+                              account_only=sorted(account_symbols-tracker_symbols),
+                              shared_symbols=sorted(tracker_symbols & account_symbols))
+        except (OSError, ValueError, TypeError) as exc:
+            comparison.update(status="unavailable", error=type(exc).__name__)
+            issues.append("tracker input missing or malformed")
+    return {"ok": not issues and not pending, "issues": issues, "pending_requests": pending,
+            "expected_cash": round(expected_cash, 2), "actual_cash": acc.cash_balance if acc else None,
+            "tracker_comparison": comparison}

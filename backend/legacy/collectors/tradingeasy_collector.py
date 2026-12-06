@@ -31,7 +31,7 @@ _STAR_ONLY_RE = re.compile(r"^[★☆⭐🔥🔴🟡🟢\s]+$")
 _EVIDENCE_KEY_LIMIT = 20
 _EVIDENCE_PUBLIC_KEYS = frozenset({
     "cn", "us", "weekend", "items", "reports", "date", "filename",
-    "insights", "stars", "summary", "title", "content",
+    "insights", "stars", "summary", "title", "content", "gated", "tier",
 })
 
 
@@ -215,7 +215,8 @@ class TradingEasyCollector:
             preview.raise_for_status()
             payload = preview.json()
             if not isinstance(payload, dict):
-                self._set_health("parser_failed", "preview_payload_not_object")
+                self._set_health("parser_failed", "preview_payload_not_object",
+                                 structure_evidence=_structure_evidence(payload))
                 return []
             preview_stats = self._preview_payload_stats(payload)
             reports = self._recent_reports(payload, window_start, window_end)
@@ -228,7 +229,16 @@ class TradingEasyCollector:
                 return []
 
             items: List[Dict] = []
+            seen = set()
             for report in reports[: self.max_reports]:
+                filename = self._resolve_filename(report)
+                if not filename:
+                    preview_stats["structure_failed"] = True
+                    preview_stats["missing_filename_count"] = preview_stats.get("missing_filename_count", 0) + 1
+                    continue
+                if filename in seen:
+                    continue
+                seen.add(filename)
                 items.extend(self._collect_report(session, report))
         except Exception as exc:
             status, reason = self._failure_status(exc)
@@ -251,6 +261,7 @@ class TradingEasyCollector:
             self._set_health(
                 "parser_failed", "reports_present_but_no_sections_parsed",
                 report_count=len(reports), item_count=0,
+                structure_evidence=_structure_evidence(payload),
             )
         else:
             self._set_health("ok", "collected", report_count=len(reports), item_count=len(items))
@@ -260,7 +271,7 @@ class TradingEasyCollector:
         self, payload: dict, window_start: datetime, window_end: datetime
     ) -> List[Dict]:
         reports: List[Dict] = []
-        for market in ("cn", "us"):
+        for market in ("cn", "us", "weekend"):
             rows = payload.get(market)
             for raw in rows if isinstance(rows, list) else []:
                 if not isinstance(raw, dict):
@@ -273,13 +284,13 @@ class TradingEasyCollector:
 
     @classmethod
     def _preview_payload_stats(cls, payload: dict) -> Dict[str, object]:
-        expected_keys_present = all(key in payload for key in ("cn", "us"))
+        expected_keys_present = any(key in payload for key in ("cn", "us", "weekend"))
         invalid_container_keys = [
-            key for key in ("cn", "us")
+            key for key in ("cn", "us", "weekend")
             if key in payload and not isinstance(payload.get(key), list)
         ]
         raw_rows = []
-        for key in ("cn", "us"):
+        for key in ("cn", "us", "weekend"):
             value = payload.get(key)
             if isinstance(value, list):
                 raw_rows.extend(row for row in value if isinstance(row, dict))
@@ -288,13 +299,15 @@ class TradingEasyCollector:
         )
         unknown_nonempty_keys = [
             str(key) for key, value in payload.items()
-            if key not in {"cn", "us"} and value not in (None, "", [], {})
+            if key not in {"cn", "us", "weekend"} and not (key == "gated" and (value is None or isinstance(value, bool)))
+            and not (key == "tier" and isinstance(value, str))
+            and value not in (None, "", [], {})
         ]
         structure_failed = bool(
             not expected_keys_present
             or invalid_container_keys
             or unknown_nonempty_keys
-            or any(not isinstance(row, dict) for key in ("cn", "us")
+            or any(not isinstance(row, dict) for key in ("cn", "us", "weekend")
                    for row in (payload.get(key) if isinstance(payload.get(key), list) else []))
             or len(raw_rows) > parseable_dates
         )
@@ -307,8 +320,33 @@ class TradingEasyCollector:
             "unknown_nonempty_keys": _evidence_keys(iter(unknown_nonempty_keys)),
         }
 
+    @staticmethod
+    def _resolve_filename(report: Dict) -> str:
+        from urllib.parse import urlsplit, unquote
+        def candidate(value):
+            if not isinstance(value, str):
+                return ""
+            try:
+                name = os.path.basename(unquote(urlsplit(value).path))
+            except ValueError:
+                return ""
+            return name if name.lower().endswith(".html") else ""
+        name = candidate(report.get("filename"))
+        if name:
+            return name
+        # cn field name remains unknown; use a shallow scan until a key-only fixture exists.
+        for value in report.values():
+            if isinstance(value, list):
+                for row in value:
+                    if isinstance(row, dict):
+                        for key in ("filename", "file", "url", "path", "href"):
+                            name = candidate(row.get(key))
+                            if name:
+                                return name
+        return ""
+
     def _collect_report(self, session, report: Dict) -> List[Dict]:
-        filename = os.path.basename(str(report.get("filename") or ""))
+        filename = self._resolve_filename(report)
         if not filename.lower().endswith(".html"):
             return []
 

@@ -46,6 +46,7 @@ _STATE_DEFAULTS: dict[str, Any] = {
     "last_checked_at": "",
     "last_attempt_at": "",
     "last_success_at": "",
+    "last_success_target_date": "",
     "last_error": "",
     "result": {},
     "factor_warmup": {},
@@ -108,6 +109,8 @@ def get_daily_kline_sync_status() -> dict[str, Any]:
         result = dict(_state)
     # The warmup marker survives a service restart, unlike the sync thread state.
     result["factor_warmup"] = result.get("factor_warmup") or _load_factor_warmup_state()
+    from app.services.postclose_audit import coverage_audit
+    result['coverage_audit_status'] = coverage_audit(result, result.get('target_date'))
     return result
 
 
@@ -132,7 +135,7 @@ def get_daily_kline_sync_status_for_date(db, target_date: date) -> dict[str, Any
             round(covered / max(int(total), 1) * 100, 1)
             if coverage_known and total is not None else 0.0
         )
-        return {
+        result = {
             "running": False,
             "status": "historical_derived",
             "target_date": target_text,
@@ -147,7 +150,13 @@ def get_daily_kline_sync_status_for_date(db, target_date: date) -> dict[str, Any
             "last_error": "",
             "derived": True,
             "source": "db_coverage",
+            "coverage_diagnostics": coverage.get("coverage_diagnostics"),
+            "last_success_target_date": current.get("last_success_target_date"),
         }
+        from app.services.postclose_audit import coverage_audit
+        result['coverage_audit_status'] = coverage_audit(
+            {**result, 'status': 'completed'}, target_text)
+        return result
     except Exception as exc:
         logger.warning("[daily-kline-sync] 历史日K覆盖查询失败: %s", exc)
         return {
@@ -162,6 +171,8 @@ def get_daily_kline_sync_status_for_date(db, target_date: date) -> dict[str, Any
             "missing": None,
             "coverage_known": False,
             "progress": 0.0,
+            "coverage_diagnostics": None,
+            "coverage_audit_status": "failed",
             "last_error": f"历史日K覆盖查询失败: {type(exc).__name__}: {exc}",
             "derived": True,
             "source": "db_coverage",
@@ -392,6 +403,11 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
         }
 
     universe_codes: list[str] = []
+    snapshot_codes = {
+        str(row[0]) for row in db.query(StockSnapshot.code).filter(
+            StockSnapshot.date == target, StockSnapshot.is_final.is_(True)
+        ).distinct().all()
+    }
     # Coverage is only meaningful when the denominator describes the same
     # trading day. A prior snapshot cannot certify a later K-line sync.
     if db.query(StockSnapshot.id).filter(
@@ -422,7 +438,8 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
             .scalar()
             or 0
         )
-        coverage_known = True
+        # Do not certify the filtered subset as the entire target universe.
+        coverage_known = not (snapshot_codes - set(universe_codes))
     else:
         covered = (
             db.query(func.count(func.distinct(StockKline.code)))
@@ -441,6 +458,16 @@ def _coverage(db, target_date: date | None = None) -> dict[str, Any]:
         "covered": int(covered),
         "missing": max(0, int(total) - int(covered)) if total is not None else None,
         "coverage_known": coverage_known,
+        "coverage_diagnostics": {
+            "target": str(target), "observed": str(latest_kline_date or ""),
+            "ran_at": local_now_iso(), "snapshot_count": len(snapshot_codes),
+            "eligible_count": len(universe_codes),
+            "excluded_count": len(snapshot_codes - set(universe_codes)),
+            "reason": ("no_target_final_snapshot" if not snapshot_codes else
+                       "filtered_snapshot_universe" if snapshot_codes - set(universe_codes) else
+                       "target_snapshot_universe"),
+            "classification": "unsupported_suspended_short_history_not_determined",
+        },
         "stale": latest_kline_date is None or latest_kline_date < target,
     }
 
@@ -538,7 +565,7 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
             )
             db.add(item)
         item.name = snapshot.name if snapshot else ""
-        item.open = float(record.get("open") or close)
+        item.open = float(record["open"]) if record.get("open") is not None else None
         item.high = float(record.get("high") or close)
         item.low = float(record.get("low") or close)
         item.close = close
@@ -554,10 +581,33 @@ def _sync_tushare_daily(db, target) -> dict[str, int]:
 def _shadow_after_sync(target) -> None:
     """影子组合对照（只记录，不下单/不推送）；任何异常都吞掉，不影响K线同步。"""
     try:
+        from app.services.postclose_audit import coverage_audit
+        readiness = coverage_audit(get_daily_kline_sync_status(), str(target))
+        if readiness != 'completed':
+            _set_state(shadow_readiness={'status': 'not_ready', 'target_date': str(target), 'reason': readiness})
+            return
         from app.services.shadow_portfolios import maybe_run_after_kline_sync
-        maybe_run_after_kline_sync(target)
+        result = maybe_run_after_kline_sync(target)
+        shadow_status = (result or {}).get('status', 'unconfirmed')
+        _set_state(shadow_readiness={'status': shadow_status,
+                   'target_date': str(target), 'source': 'existing_shadow_hook',
+                   'as_of': (result or {}).get('as_of'),
+                   'reason': (result or {}).get('reason', '') if result else '钩子未返回可核验状态'})
     except Exception as exc:  # pragma: no cover - 防御
+        _set_state(shadow_readiness={'status': 'failed', 'target_date': str(target), 'error_type': type(exc).__name__})
         logger.warning("[影子组合] 跳过: %s", exc)
+
+
+def _confirmed_success_time(state: dict, target: date, checked_at: str) -> str:
+    previous = state.get("last_success_at") or ""
+    success_target = state.get("last_success_target_date") or ""
+    if not success_target and previous:
+        # Legacy state: waiting_close may already have advanced target_date.
+        if state.get("status") == "completed":
+            success_target = state.get("target_date") or ""
+        else:
+            success_target = previous[:10]
+    return previous if previous and str(success_target) == str(target) else checked_at
 
 
 def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, force: bool = False) -> dict:
@@ -575,6 +625,7 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             "covered": before["covered"],
             "missing": before["missing"],
             "coverage_known": before_known,
+            "coverage_diagnostics": before.get("coverage_diagnostics"),
             "stale": before["stale"],
             "last_checked_at": checked_at,
         }
@@ -587,17 +638,20 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             and before["covered"] > 0
             and before["missing"] == 0
         ):
-            previous_success = get_daily_kline_sync_status().get("last_success_at", "")
+            success_at = _confirmed_success_time(get_daily_kline_sync_status(), target, checked_at)
             factor_warmup = _warm_factors_after_kline_sync(db, target)
             _set_state(
                 status="completed",
                 running=False,
                 progress=100.0,
                 last_error="",
-                last_success_at=previous_success or checked_at,
+                last_success_at=success_at,
+                last_success_target_date=str(target),
                 factor_warmup=factor_warmup,
                 **base,
             )
+            from app.services.daily_exit_policy import catch_up_official_open_exits
+            _set_state(official_open_catch_up=catch_up_official_open_exits(db))
             _shadow_after_sync(target)
             return get_daily_kline_sync_status()
 
@@ -618,6 +672,13 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
         except Exception as exc:
             bulk_result = {"received": 0, "stored": 0}
             logger.warning("[daily-kline-sync] Tushare 全市场日线失败: %s", exc)
+            if "频率超限" in str(exc) or "50次/分钟" in str(exc):
+                _set_state(
+                    status="failed", running=False,
+                    last_error=f"Tushare daily rate limited: {exc}",
+                    result={"tushare_daily": bulk_result, "retryable": True},
+                )
+                return get_daily_kline_sync_status()
 
         def progress(done: int, total: int, stock: dict, stage: str) -> None:
             if done % 25 == 0 or done >= total:
@@ -674,17 +735,22 @@ def run_daily_kline_sync_once(*, run_after: str = "15:30", workers: int = 8, for
             covered=after["covered"],
             missing=after["missing"],
             coverage_known=after_known,
+            coverage_diagnostics=after.get("coverage_diagnostics"),
             stale=after["stale"],
             progress=(
                 round(after["covered"] / max(after["total"], 1) * 100, 1)
                 if after_known else 0.0
             ),
             last_success_at=finished if status == "completed" else previous_success,
+            last_success_target_date=(str(target) if status == "completed" else
+                                      get_daily_kline_sync_status().get("last_success_target_date", "")),
             last_error=error,
             result=result,
             factor_warmup=factor_warmup,
         )
         if status == "completed":
+            from app.services.daily_exit_policy import catch_up_official_open_exits
+            _set_state(official_open_catch_up=catch_up_official_open_exits(db))
             _shadow_after_sync(target)
         return get_daily_kline_sync_status()
     finally:
@@ -723,8 +789,6 @@ def _retry_ready_for_target(state: dict[str, Any], target: date, retry_interval_
             if warmup.get('source_stage_cache') == os.path.basename(path) and warmup.get('candidate_pool_hash') == _candidate_pool_hash(codes):
                 return False
             return True
-    elif status not in {"failed", "partial", "coverage_unknown"}:
-        return True
     last_attempt = state.get("last_attempt_at") or ""
     if not last_attempt:
         return True
@@ -748,7 +812,7 @@ def start_daily_kline_sync(
         if _thread and _thread.is_alive():
             return dict(_state)
         _stop_event.clear()
-        _state.update({"status": "starting", "last_error": ""})
+        # Preserve the persisted attempt and failure across process restarts.
 
     def loop() -> None:
         while not _stop_event.is_set():
@@ -756,7 +820,8 @@ def start_daily_kline_sync(
             if _retry_ready_for_target(state, _expected_target_date(), retry_interval_sec):
                 _run_daily_kline_sync_guarded(run_after=run_after, workers=workers)
             _stop_event.wait(check_interval_sec)
-        _set_state(running=False, status="stopped")
+        if get_daily_kline_sync_status().get("status") not in {"failed", "completed"}:
+            _set_state(running=False, status="stopped")
 
     _thread = threading.Thread(target=loop, name="daily-kline-sync", daemon=True)
     _thread.start()
@@ -769,5 +834,9 @@ def start_daily_kline_sync(
 
 def stop_daily_kline_sync() -> dict[str, Any]:
     _stop_event.set()
-    _set_state(running=False, status="stopping")
+    state = get_daily_kline_sync_status()
+    if state.get("running") or state.get("status") in {"running", "starting", "stopping"}:
+        _set_state(running=False, status="failed", last_error="日K同步中断，将按重试周期继续")
+    elif state.get("status") not in {"failed", "completed"}:
+        _set_state(running=False, status="stopped")
     return get_daily_kline_sync_status()

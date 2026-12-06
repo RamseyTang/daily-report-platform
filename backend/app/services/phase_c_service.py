@@ -844,7 +844,7 @@ def _review_source_health(
     kline = get_daily_kline_sync_status_for_date(db, review_date)
     kline_target_date = str(kline.get("target_date") or "")[:10]
     kline_matches_review_date = kline_target_date == str(review_date)
-    kline_coverage_known = kline.get("coverage_known") is not False
+    kline_coverage_known = kline.get("coverage_known") is True
     kline_ok = bool(
         kline.get("status") in {"completed", "historical_derived"}
         and kline_matches_review_date
@@ -852,6 +852,9 @@ def _review_source_health(
         and not kline.get("last_error")
         and not kline.get("stale")
         and not kline.get("missing")
+        and int(kline.get('covered') or 0) > 0
+        and kline.get('covered') == kline.get('total')
+        and kline.get('coverage_audit_status') == 'completed'
     )
     if kline.get("status") not in {"completed", "historical_derived"}:
         warnings.append("日K同步未完成，未将其解释为可用覆盖")
@@ -861,6 +864,12 @@ def _review_source_health(
         )
     if not kline_coverage_known:
         warnings.append("日K同步覆盖范围未知，未将其解释为完整覆盖")
+    if kline.get('coverage_audit_status') != 'completed':
+        warnings.append('日K覆盖或成功标记未核验：' + str(kline.get('coverage_audit_status') or 'missing'))
+    diagnostics = kline.get('coverage_diagnostics')
+    if not kline_ok and isinstance(diagnostics, dict):
+        warnings.append('日K覆盖诊断：' + str(diagnostics.get('reason') or 'unknown')
+                        + '；排除数=' + str(diagnostics.get('excluded_count')))
     if kline.get("last_error"):
         warnings.append("日K同步存在错误，未将缺失 K 线视为中性")
     elif kline.get("stale") or kline.get("missing"):
@@ -903,6 +912,11 @@ def _review_source_health(
             } if finance is not None else None,
         },
         "daily_kline_sync": {
+            "coverage_diagnostics": kline.get("coverage_diagnostics"),
+            "coverage_audit_status": kline.get("coverage_audit_status"),
+            "covered": kline.get("covered"), "total": kline.get("total"),
+            "latest_kline_date": kline.get("latest_kline_date"),
+            "last_success_target_date": kline.get("last_success_target_date"),
             "status": kline.get("status"),
             "target_date": kline_target_date or None,
             "target_matches_review_date": kline_matches_review_date,
@@ -1941,7 +1955,14 @@ def run_for_date(
             },
         }
         from app.services.tracker_nav import nav_payload, record_tracker_daily_nav
-        nav_rows = record_tracker_daily_nav(db, review_date, run_id=run_id)
+        from app.services.daily_exit_policy import catch_up_official_open_exits
+        opening_result = catch_up_official_open_exits(db, sync_positions=True)
+        logger.info('official_open_catch_up: %s', opening_result)
+        if opening_result['status'] == 'failed':
+            raise ValueError('开盘补记无法核验，拒绝发布完整 NAV')
+        nav_rows = record_tracker_daily_nav(db, review_date, run_id=run_id,
+            pending_exit_ids=[q['position_id'] for q in opening_result.get('pending_orders', [])
+                if q.get('target_fill_day', str(review_date)) <= str(review_date)])
         metrics["tracker_nav"] = [nav_payload(row) for row in nav_rows]
         if existing:
             existing.run_id         = run_id

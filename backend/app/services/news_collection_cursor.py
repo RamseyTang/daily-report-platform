@@ -66,7 +66,8 @@ def set_last_window(db, window_start: datetime, window_end: datetime, run_id: in
             "values (1, :s, :e, :r, datetime('now','localtime'), :n) "
             "on conflict(id) do update set last_window_start=excluded.last_window_start, "
             "last_window_end=excluded.last_window_end, last_run_id=excluded.last_run_id, "
-            "updated_at=excluded.updated_at, note=excluded.note"
+            "updated_at=excluded.updated_at, note=excluded.note "
+            "where excluded.last_window_end >= news_collection_cursor.last_window_end"
         ),
         {
             "s": window_start.isoformat(timespec="seconds"),

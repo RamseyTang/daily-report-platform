@@ -61,6 +61,12 @@ def normalize_holding_plan(value: Any = None, overrides: dict | None = None) -> 
         except (TypeError, ValueError):
             return default
 
+    # A holding deadline is distinct from the candidate expiry window.
+    holding_deadline = re.search(r"持有满\s*([1-9]\d*)\s*个?交易日", str(source.get("invalidate_condition") or ""))
+    if holding_deadline and not source.get("planned_max_trading_days"):
+        source = dict(source)
+        source["planned_max_trading_days"] = int(holding_deadline.group(1))
+        source.setdefault("planned_min_trading_days", min(spec["min_days"], int(holding_deadline.group(1))))
     min_days = positive_int("planned_min_trading_days", spec["min_days"])
     max_days = max(min_days, positive_int("planned_max_trading_days", spec["max_days"]))
     candidate_days = positive_int(

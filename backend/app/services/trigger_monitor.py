@@ -14,8 +14,12 @@ import os
 import re
 import threading
 import time
+import copy
 import json
 import uuid
+from pathlib import Path
+from functools import wraps
+from contextvars import ContextVar
 from datetime import date, datetime, time as dt_time, timedelta
 from math import floor, isfinite
 from typing import Any, Dict, Iterable, Optional
@@ -41,6 +45,18 @@ from app.repositories import position_repo
 from app.services.live_account_lock import allocate_live_trade_id, live_account_write_lock
 from app.services.live_trade_rules import infer_trade_bucket, strategy_buy_limit_error
 from app.utils.legacy_bridge import init_legacy_path
+from app.services.condition_grammar import (
+    EXTERNAL_MARKET_HINTS as _GRAMMAR_EXTERNAL_MARKET_HINTS,
+    NON_MACHINE_EVENT_HINTS as _GRAMMAR_NON_MACHINE_EVENT_HINTS,
+    close_exit_clause as _grammar_close_exit_clause,
+    has_explicit_price_context,
+    invalidation_clauses as _grammar_invalidation_clauses,
+    looks_like_non_price_number,
+    normalize_condition_text as _grammar_normalize_condition_text,
+    parse_intraday_price_clause,
+    supported_grammar_hint,
+    trigger_clauses as _grammar_trigger_clauses,
+)
 from app.utils.file_lock import lock_file, unlock_file
 from app.utils.time_utils import local_now, local_now_iso, local_today
 from app.utils.trading_dates import (
@@ -135,6 +151,10 @@ _EXTERNAL_MARKET_HINTS = (
     "期货", "商品", "化工品", "铜价", "铝价", "金价", "银价",
     "黄金价格", "白银价格", "煤价", "碳酸锂", "铁矿", "螺纹钢",
 )
+# Keep the public names, but bind them to the shared grammar so they cannot drift.
+_NON_MACHINE_EVENT_HINTS = _GRAMMAR_NON_MACHINE_EVENT_HINTS
+_EXTERNAL_MARKET_HINTS = _GRAMMAR_EXTERNAL_MARKET_HINTS
+
 _STOCK_PRICE_HINTS = (
     "股价", "现价", "当前价", "该股", "个股", "股票价格",
     "收盘价", "开盘价", "参考价", "买入价", "目标价", "止损",
@@ -928,15 +948,11 @@ def _json_dumps_compact(value: Any) -> str:
 
 
 def _normalize_condition_text(text: Any) -> str:
-    normalized = str(text or "").strip()
-    for phrase, replacement in _EQUIVALENT_COMPARISON_PHRASES:
-        normalized = normalized.replace(phrase, replacement)
-    return normalized
+    return _grammar_normalize_condition_text(text)
 
 
 def _condition_clauses(text: str) -> list[str]:
-    normalized = _normalize_condition_text(text)
-    return [p.strip() for p in _CLAUSE_SPLIT_RE.split(normalized) if p.strip()]
+    return _grammar_trigger_clauses(text)
 
 
 def _extract_confirm_condition(text: str) -> str:
@@ -1155,6 +1171,108 @@ def _condition_semantic_issue(text: Any, *, allow_minute: bool = False) -> str:
     return ""
 
 
+_parse_context = ContextVar("trigger_parse_context", default=None)
+_readonly_rule_evaluation = ContextVar("readonly_rule_evaluation", default=False)
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def readonly_rule_evaluation():
+    """Suppress audit persistence only for the current read-only request."""
+    token = _readonly_rule_evaluation.set(True)
+    try:
+        yield
+    finally:
+        _readonly_rule_evaluation.reset(token)
+
+
+_parse_audit_lock = threading.Lock()
+PARSE_FAILURE_PATH = Path(__file__).resolve().parents[2] / "data" / "trigger_parse_failures.jsonl"
+
+
+_PARSE_FAILURE_SEEN: set[tuple[str, str, str]] = set()
+
+
+def _audit_parse_failure(item, clause, reason, side="", source="", path=None):
+    if _readonly_rule_evaluation.get():
+        return
+    rule = item.get("trigger_rule") or {}
+    rule_id = rule.get("id") if isinstance(rule, dict) else None
+    originals = [item.get("trigger_condition"), item.get("invalidate_condition"), item.get("thesis_invalidation")]
+    if isinstance(rule, dict):
+        originals += [rule.get("confirm_condition"), *(rule.get("all_of") or []), *(rule.get("any_of") or [])]
+    for original in originals:
+        for raw in invalidation_clauses(original) or [str(original or "")]:
+            if _normalize_condition_text(raw) == _normalize_condition_text(clause):
+                clause = raw
+                break
+    symbol = str(item.get("code") or item.get("symbol") or "")
+    dedupe_key = (symbol, str(clause), str(side or ""))
+    if dedupe_key in _PARSE_FAILURE_SEEN:
+        return
+    _PARSE_FAILURE_SEEN.add(dedupe_key)
+    payload = {"symbol": symbol,
+               "rule_id": str(rule_id or item.get("id") or hashlib.sha256(
+                   json.dumps(rule, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()),
+               "clause": str(clause), "reason": str(reason), "timestamp": local_now_iso()}
+    if side:
+        payload["side"] = str(side)
+    if source:
+        payload["source"] = str(source)
+    path = Path(path) if path is not None else PARSE_FAILURE_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _parse_audit_lock, path.with_suffix(".lock").open("a+", encoding="utf-8") as guard:
+        lock_file(guard)
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            unlock_file(guard)
+
+
+def _with_parse_context(fn):
+    @wraps(fn)
+    def wrapped(item, *args, **kwargs):
+        token = _parse_context.set(item)
+        try:
+            result = fn(item, *args, **kwargs)
+            if isinstance(result, str) and result:
+                rule = item.get("trigger_rule") or {}
+                conditions = [item.get("trigger_condition"), item.get("invalidate_condition")]
+                if isinstance(rule, dict):
+                    conditions.append(rule.get("confirm_condition"))
+                    conditions.extend(rule.get("all_of") or [])
+                    conditions.extend(rule.get("any_of") or [])
+                for condition in conditions:
+                    for clause in invalidation_clauses(condition):
+                        issue = _condition_semantic_issue(clause, allow_minute=True)
+                        if issue and not close_exit_clause(clause):
+                            _audit_parse_failure(item, clause, issue)
+            return result
+        finally:
+            _parse_context.reset(token)
+    return wrapped
+
+
+def _audit_condition_parser(fn):
+    @wraps(fn)
+    def wrapped(text, *args, **kwargs):
+        result = fn(text, *args, **kwargs)
+        item = _parse_context.get()
+        if not result[2] and item is not None:
+            # Log leaf failures only, preserving the original unsupported text.
+            clauses = invalidation_clauses(text) if kwargs.get("mode") == "invalidate" else _condition_clauses(text)
+            if len(clauses) <= 1:
+                _audit_parse_failure(item, text, result[1])
+        return result
+    return wrapped
+
+
+@_audit_condition_parser
 def _condition_hit(
     text: str,
     quote: Dict[str, Any],
@@ -1167,6 +1285,15 @@ def _condition_hit(
     cond = _normalize_condition_text(text)
     if not cond:
         return False, "缺少明确条件", False
+    if mode == "invalidate":
+        parts = invalidation_clauses(cond)
+        if len(parts) > 1:
+            results = [_condition_hit(part, quote, volume_ratio=volume_ratio, factor=factor, mode=mode) for part in parts]
+            if not all(parsed for _, _, parsed in results):
+                return False, "失效条件含无法执行的子句", False
+            return any(hit for hit, _, _ in results), "；".join(reason for _, reason, _ in results), True
+        if close_exit_clause(cond):
+            return False, "等待收盘离场规则判定", True
     semantic_issue = _condition_semantic_issue(cond, allow_minute=True)
     if semantic_issue:
         return False, semantic_issue, False
@@ -1211,7 +1338,7 @@ def _condition_hit(
     if _is_external_market_condition(cond):
         return False, f"{'失效' if mode == 'invalidate' else '触发'}条件涉及宏观/商品/外部市场，暂不按个股行情自动判定", False
 
-    if any(k in cond_upper for k in ("MACD", "KDJ", "RSI")) or "金叉" in cond:
+    if any(k in cond_upper for k in ("MACD", "KDJ", "RSI")) or "金叉" in cond or "死叉" in cond:
         if not factor:
             return False, "本地技术因子缺失，暂不自动判定", True
         if "MACD" in cond_upper:
@@ -1222,6 +1349,9 @@ def _condition_hit(
             if any(value is None for value in required):
                 return False, "MACD 因子字段缺失或无效，暂不自动判定", True
             macd, signal, hist = required
+            if "死叉" in cond:
+                hit = macd < signal and hist < 0
+                return hit, f"MACD hist {hist:+.2f}，DIF {'<' if macd < signal else '>='} DEA", True
             if "金叉" in cond or "转强" in cond or "翻红" in cond:
                 hit = macd > signal and hist > 0
                 return hit, f"MACD hist {hist:+.2f}，DIF {'>' if macd > signal else '<='} DEA", True
@@ -1240,6 +1370,9 @@ def _condition_hit(
             if any(value is None for value in required):
                 return False, "KDJ 因子字段缺失或无效，暂不自动判定", True
             k, d, j = required
+            if "死叉" in cond:
+                hit = k < d and j <= k
+                return hit, f"KDJ K={k:.1f} D={d:.1f} J={j:.1f}", True
             if "金叉" in cond or "转强" in cond:
                 hit = k > d and j >= k
                 return hit, f"KDJ K={k:.1f} D={d:.1f} J={j:.1f}", True
@@ -1274,6 +1407,10 @@ def _condition_hit(
                 return hit, f"RSI {rsi:.1f} {'处于' if hit else '不在'}健康强势区间45-70", True
             return False, "RSI 条件缺少数值或受支持的超买/超卖/健康区间语义", False
 
+    # Moving-average periods are indicator identifiers, never currency amounts.
+    if re.search(r"(?i)MA\s*\d+|\d+\s*日均线", cond):
+        return False, "均线条件需由收盘策略执行器判定", False
+
     if "涨幅" in cond and (has_pct or has_number):
         if not change_pct_valid:
             return False, "涨跌幅数据缺失，暂不自动判定", True
@@ -1298,6 +1435,10 @@ def _condition_hit(
         hit = change_pct >= -threshold if limited else change_pct <= -threshold
         return hit, f"跌幅 {change_pct:.2f}% {'>=' if limited and hit else '<' if limited else '<=' if hit else '>'} -{threshold:.2f}%", True
 
+    if any(k in cond for k in ("放量下跌", "放量跌破", "成交额放大")):
+        label = "失效" if mode == "invalidate" else "触发"
+        return False, f"{label}条件属于尚未开放执行的量价混合类别，保持人工审核：{cond[:60]}", False
+
     if any(k in cond for k in ("放量", "量能", "成交量", "量比")):
         threshold = max(0.0, number) or DEFAULT_VOLUME_RATIO
         if volume_ratio <= 0:
@@ -1314,6 +1455,22 @@ def _condition_hit(
             f"{threshold:.2f}x",
             True,
         )
+
+    # Listed intraday operator / price forms (text widening only).
+    intra = parse_intraday_price_clause(cond)
+    if intra is not None:
+        direction, threshold = intra
+        if direction == "lte":
+            return price <= threshold, f"现价 {price:.2f} {'<=' if price <= threshold else '>'} {threshold:.2f}", True
+        return price >= threshold, f"现价 {price:.2f} {'>=' if price >= threshold else '<'} {threshold:.2f}", True
+
+    # Fail-closed: do not treat an arbitrary digit as a stock price.
+    if looks_like_non_price_number(cond):
+        label = "失效" if mode == "invalidate" else "触发"
+        return False, f"{label}条件含非价格数字语义，不能当作现价比较：{cond[:60]}", False
+    if has_number and not has_explicit_price_context(cond):
+        label = "失效" if mode == "invalidate" else "触发"
+        return False, f"{label}条件缺少明确价格上下文，不能当作现价比较：{cond[:60]}", False
 
     if "不低于" in cond and number > 0:
         return price >= number, f"现价 {price:.2f} {'>=' if price >= number else '<'} {number:.2f}", True
@@ -1696,15 +1853,18 @@ def _confirmation_alternatives(rule: Dict[str, Any]) -> list[list[str]]:
     return [[str(rule.get("confirm_condition") or "")]]
 
 
+close_exit_clause = _grammar_close_exit_clause
+invalidation_clauses = _grammar_invalidation_clauses
+
+
 def machine_condition_issue(text: Any, *, mode: str = "invalidate") -> str:
     """Return the first condition clause that this monitor cannot evaluate."""
     condition = str(text or "").strip()
     if not condition:
         return "缺少可机器判定的失效条件"
-    semantic_issue = _condition_semantic_issue(condition)
-    if semantic_issue:
-        return semantic_issue
-    for clause in _condition_clauses(condition):
+    for clause in invalidation_clauses(condition) if mode == "invalidate" else _condition_clauses(condition):
+        if mode == "invalidate" and close_exit_clause(clause):
+            continue
         _, reason, parsed = _condition_hit(
             clause,
             {"price": 1.0, "change_pct": 0.0},
@@ -1716,7 +1876,8 @@ def machine_condition_issue(text: Any, *, mode: str = "invalidate") -> str:
             mode=mode,
         )
         if not parsed:
-            return reason or f"条件无法机器判定：{clause[:60]}"
+            detail = reason or f"条件无法机器判定：{clause[:60]}"
+            return f"{detail}。受支持语法：{supported_grammar_hint()}"
     return ""
 
 
@@ -1793,6 +1954,7 @@ def trigger_rule_satisfiability_issue(
     return f"规则冲突：{'；'.join(conflicts[:2])}"
 
 
+@_with_parse_context
 def candidate_automation_issue(
     item: Dict[str, Any],
     rule: Dict[str, Any] | None = None,
@@ -2330,6 +2492,7 @@ def _pending_sell_condition_hit(item, quote, *, volume_ratio=0.0, factor=None):
         try:
             rule = validate_price_rule(item["trigger_rule"])
         except (ValueError, TypeError) as exc:
+            _audit_parse_failure(item, json.dumps(item["trigger_rule"], ensure_ascii=False, default=str), str(exc))
             return False, f"待卖条件不可安全自动判定：{exc}", False
         price = _f(quote.get("price"))
         if not isfinite(price) or price <= 0:
@@ -2349,6 +2512,7 @@ def _pending_sell_condition_hit(item, quote, *, volume_ratio=0.0, factor=None):
     return _condition_hit(condition, quote, volume_ratio=volume_ratio, factor=factor, mode="trigger")
 
 
+@_with_parse_context
 def evaluate_pending_sell_candidate(
     item: Dict[str, Any],
     quote: Dict[str, Any],
@@ -3479,6 +3643,145 @@ def _deliver_trigger_notification_outbox(db: Session, row_ids: list[int] | None 
     return {"attempted": len(rows), "sent": sent, "failed": failed}
 
 
+
+_BLOCK_RECHECK_EXCLUDED_MARKERS = (
+    "需人工确认",
+    "规则冲突",
+    "证据等级未知",
+    "执行约束或证据等级未知",
+)
+_UNPARSEABLE_BLOCK_MARKERS = (
+    "不可完整机器判定",
+    "无法机器判定",
+    "缺少可机器判定的失效条件",
+    "无法规范化的分钟确认",
+)
+
+
+def _blocked_reason_text(item: Dict[str, Any]) -> str:
+    last_eval = item.get("last_eval") if isinstance(item.get("last_eval"), dict) else {}
+    return str(
+        item.get("lifecycle_reason")
+        or last_eval.get("reason")
+        or item.get("trigger_eval_note")
+        or ""
+    )
+
+
+def _is_excluded_block_reason(reason: str) -> bool:
+    text = str(reason or "")
+    return any(marker in text for marker in _BLOCK_RECHECK_EXCLUDED_MARKERS)
+
+
+def _is_unparseable_block_reason(reason: str) -> bool:
+    text = str(reason or "")
+    if not text or _is_excluded_block_reason(text):
+        return False
+    return any(marker in text for marker in _UNPARSEABLE_BLOCK_MARKERS)
+
+
+def blocked_recheck_eligible(item: Dict[str, Any]) -> bool:
+    """Opt-in recheck for retryable blocks, or unparseable text now accepted by grammar."""
+    if not isinstance(item, dict):
+        return False
+    status = str(item.get("status") or "")
+    lifecycle = str(item.get("lifecycle_status") or "")
+    if status != "blocked" and lifecycle != "blocked":
+        return False
+    reason = _blocked_reason_text(item)
+    if _is_excluded_block_reason(reason):
+        return False
+    last_eval = item.get("last_eval") if isinstance(item.get("last_eval"), dict) else {}
+    if last_eval.get("retryable") is True or item.get("retryable") is True:
+        return True
+    if not _is_unparseable_block_reason(reason):
+        return False
+    try:
+        if candidate_automation_issue(item):
+            return False
+        if machine_condition_issue(item.get("invalidate_condition")):
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def recheck_blocked_tracker_item(
+    tracker,
+    item: Dict[str, Any],
+    quote: Dict[str, Any],
+    *,
+    db: Session | None = None,
+    volume_ratio: float = 0.0,
+    factor: Optional[dict] = None,
+) -> Dict[str, Any]:
+    """Evaluate a blocked watchlist item on a deep copy.
+
+    If the blocking reason is gone, restore watching and keep prices/conditions
+    unchanged. If it remains, leave the item blocked and refresh last_eval only.
+    Never triggers, archives, or sends a notification.
+    """
+    previous_reason = _blocked_reason_text(item)
+    projected = copy.deepcopy(item)
+    decision = evaluate_trigger_candidate(
+        projected,
+        quote,
+        db=db,
+        volume_ratio=volume_ratio,
+        factor=factor,
+    )
+    recovered = decision.get("lifecycle_status") != "blocked"
+    checked_kwargs = dict(
+        price=decision.get("price") or 0.0,
+        change_pct=decision.get("change_pct") or 0.0,
+        volume_ratio=decision.get("volume_ratio") or 0.0,
+    )
+    if recovered:
+        audit = f"auto-recovered: {previous_reason} cleared under current grammar/data"
+        tracker.mark_watchlist_checked(
+            item.get("id", ""),
+            **checked_kwargs,
+            note=audit,
+            lifecycle_status="watching",
+            lifecycle_reason=audit,
+            eval_result={
+                "action": decision.get("action"),
+                "reason": audit,
+                "price": decision.get("price"),
+                "change_pct": decision.get("change_pct"),
+                "volume_ratio": decision.get("volume_ratio"),
+                "wait_reason": decision.get("wait_reason", ""),
+                "retryable": False,
+                "auto_recovered": True,
+                "previous_reason": previous_reason,
+            },
+        )
+        return {"recovered": True, "decision": decision, "lifecycle_reason": audit}
+
+    tracker.mark_watchlist_checked(
+        item.get("id", ""),
+        **checked_kwargs,
+        note=decision.get("reason") or previous_reason,
+        lifecycle_status="blocked",
+        lifecycle_reason=decision.get("lifecycle_reason") or decision.get("reason") or previous_reason,
+        eval_result={
+            "action": decision.get("action"),
+            "reason": decision.get("reason"),
+            "price": decision.get("price"),
+            "change_pct": decision.get("change_pct"),
+            "volume_ratio": decision.get("volume_ratio"),
+            "wait_reason": decision.get("wait_reason", ""),
+            "retryable": bool(decision.get("retryable", False)),
+            "auto_recovered": False,
+        },
+    )
+    return {
+        "recovered": False,
+        "decision": decision,
+        "lifecycle_reason": decision.get("lifecycle_reason") or previous_reason,
+    }
+
+
 def run_trigger_monitor_once(
     db: Session,
     *,
@@ -3620,10 +3923,21 @@ def _run_trigger_monitor_once_unlocked(
             "reconciled_execution_events": reconciled_events,
         }
 
+    # This executor independently verifies calendar/hours even in injected test mode.
+    from app.services.daily_exit_policy import catch_up_official_open_exits
+    try:
+        official_open_status = catch_up_official_open_exits(db)
+    except Exception as error:
+        official_open_status = dict(status='failed', errors=[str(error)])
+    if official_open_status['status'] == 'failed':
+        logger.error('official_open_queue_error: %s', official_open_status['errors'])
+
+    all_watch = position_repo.list_watchlist(only_active=False)
     tracker_items = [
-        w for w in position_repo.list_watchlist(only_active=True)
+        w for w in all_watch
         if w.get("status") in ACTIVE_TRACKER_STATUSES
     ]
+    blocked_recheck_items = [w for w in all_watch if blocked_recheck_eligible(w)]
     pending_sells = position_repo.list_pending_sells(only_pending=True)
     live_candidates = (
         db.query(LiveTriggerCandidate)
@@ -3663,16 +3977,13 @@ def _run_trigger_monitor_once_unlocked(
     codes = {w.get("code") for w in tracker_items}
     codes.update(s.get("code") for s in pending_sells)
     codes.update(c.code for c in live_candidates)
-    try:
-        from app.services.paper_mirror import deferred_codes
-        codes.update(deferred_codes(db))
-    except Exception as _e:
-        logger.debug("[paper-mirror] 读取延迟卖出失败: %s", _e)
+    codes.update(w.get("code") for w in blocked_recheck_items)
     codes = {str(c or "").strip() for c in codes if str(c or "").strip()}
     if not codes:
         db.commit()
         return {
             "skipped": False,
+            "official_open_catch_up": official_open_status,
             "checked": 0,
             "pending_sell_checked": 0,
             "pending_sell_triggered": 0,
@@ -3717,7 +4028,7 @@ def _run_trigger_monitor_once_unlocked(
             ),
         )
     quote_names: dict[str, str] = {}
-    for item in tracker_items + pending_sells:
+    for item in tracker_items + pending_sells + blocked_recheck_items:
         code = str(item.get("code") or "").strip()
         if code and code not in quote_names:
             quote_names[code] = str(item.get("name") or "")
@@ -3743,6 +4054,7 @@ def _run_trigger_monitor_once_unlocked(
 
     checked = pending_sell_checked = pending_sell_triggered = archived = tracker_triggered = live_triggered = 0
     tracker_blocked = 0
+    tracker_rechecked = tracker_recovered = 0
     notify_events: list[Dict[str, Any]] = []
     warning_events: list[Dict[str, Any]] = []
     execution_event_ids: list[str] = []
@@ -3842,20 +4154,36 @@ def _run_trigger_monitor_once_unlocked(
                     "reason": decision["reason"],
                     "_execution_event_id": result.get("_execution_event_id"),
                 })
-                try:
-                    from app.services.paper_mirror import mirror_buy
-                    _sim = mirror_buy(
-                        db, code=code, name=str(item.get("name") or code), price=_f(decision["price"]),
-                        position_size=item.get("position_size") or "", reason=decision["reason"],
-                    )
-                    if _sim:
-                        _sim["target_price"] = item.get("target_price")
-                        notify_events.append(_sim)
-                        live_triggered += 1
-                except Exception as _e:
-                    logger.warning("[paper-mirror] 模拟实盘买入失败（tracker 已成交，不回滚）: %s", _e)
 
+    # Opt-in blocked recheck: evaluate on a deep copy, restore watching if the
+    # reason is gone, otherwise leave blocked. Never trigger/archive/notify here.
+    for item in blocked_recheck_items:
+        code = str(item.get("code") or "").strip()
+        quote = quote_map.get(code)
+        if not quote:
+            continue
+        tracker_rechecked += 1
+        vr = _volume_ratio(db, code, _f(quote.get("volume")))
+        factor = _latest_factor(db, code)
+        outcome = recheck_blocked_tracker_item(
+            tracker, item, quote, db=db, volume_ratio=vr, factor=factor,
+        )
+        if outcome.get("recovered"):
+            tracker_recovered += 1
+
+    # Existing pending rows also obey maximum-single-sell selection, including
+    # auto stops; selecting from the initial snapshot prevents sequential sums.
+    selected_sells = {}
+    for pending in pending_sells:
+        pid = pending.get("position_id")
+        current = tracker._parse_position_pct((tracker_open_by_id.get(pid) or {}).get("position_size", ""))
+        target = tracker._resolve_reduce_target_pct(pending.get("reduce_to"), current) if pending.get("is_reduce") else 0.0
+        rank = target if target is not None else float("inf")
+        if pid not in selected_sells or rank < selected_sells[pid][0]:
+            selected_sells[pid] = (rank, pending.get("id"))
     for item in pending_sells:
+        if selected_sells.get(item.get("position_id"), (None, None))[1] != item.get("id"):
+            continue
         code = str(item.get("code") or "").strip()
         quote = quote_map.get(code)
         if not quote:
@@ -3927,28 +4255,6 @@ def _run_trigger_monitor_once_unlocked(
             "reason": decision["reason"],
             "_execution_event_id": result.get("_execution_event_id"),
         })
-        try:
-            from app.services.paper_mirror import mirror_sell
-            _frac = 1.0
-            if item.get("is_reduce"):
-                _cur = _parse_position_pct(str(linked_position.get("position_size") or ""))
-                _to = _parse_position_pct(str(item.get("reduce_to") or ""))
-                _frac = (1 - _to / _cur) if _cur > 0 and 0 <= _to < _cur else 0.5
-            _sim = mirror_sell(
-                db, code=code, name=str(item.get("name") or code), price=_f(decision["price"]),
-                reason=decision["reason"], fraction=_frac, action=action_label,
-                urgency=item.get("urgency") or ("high" if _is_auto_stop_loss_item(item) else "medium"),
-            )
-            if _sim:
-                notify_events.append(_sim)
-        except Exception as _e:
-            logger.warning("[paper-mirror] 模拟实盘卖出失败（tracker 已成交，不回滚）: %s", _e)
-
-    try:
-        from app.services.paper_mirror import process_deferred_sells
-        notify_events.extend(process_deferred_sells(db, quote_map))
-    except Exception as _e:
-        logger.warning("[paper-mirror] T+1 延迟卖出处理失败: %s", _e)
 
     tracker_item_by_id = {str(w.get("id") or ""): w for w in tracker_items}
     for candidate in live_candidates:
@@ -4110,6 +4416,7 @@ def _run_trigger_monitor_once_unlocked(
 
     return {
         "skipped": False,
+            "official_open_catch_up": official_open_status,
         "checked": checked,
         "pending_sell_checked": pending_sell_checked,
         "pending_sell_triggered": pending_sell_triggered,
@@ -4119,6 +4426,8 @@ def _run_trigger_monitor_once_unlocked(
         "blocked": tracker_blocked + live_blocked,
         "tracker_blocked": tracker_blocked,
         "live_blocked": live_blocked,
+        "tracker_rechecked": tracker_rechecked,
+        "tracker_recovered": tracker_recovered,
         "quote_count": len(quote_map),
         "missing_quote_codes": missing_quote_codes,
         "stale_quote_reasons": stale_quote_reasons,

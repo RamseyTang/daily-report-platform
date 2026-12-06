@@ -308,3 +308,12 @@ def test_scoring_prompt_keeps_source_trust_and_cross_confirmation():
     assert "类型:third_party_research" in text
     assert "信任:secondary" in text
     assert "多源确认:2(TradingEasy研报、公司公告)" in text
+
+
+def test_preview_shallow_filename_resolution():
+    from legacy.collectors.tradingeasy_collector import TradingEasyCollector as C
+    assert C._resolve_filename({"filename": "original.html", "unknown": [{"file": "other.html"}]}) == "original.html"
+    for key in ("filename", "file", "url", "path", "href"):
+        assert C._resolve_filename({"unknown": [{key: "https://example.test/reports/report.html?x=1"}]}) == "report.html"
+    assert C._resolve_filename({"unknown": [{"nested": {"filename": "deep.html"}}]}) == ""
+    assert C._resolve_filename({"unknown": [{"file": "not-html.txt"}]}) == ""

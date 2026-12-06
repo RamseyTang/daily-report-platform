@@ -162,3 +162,10 @@ def test_blocked_watchlist_can_expire_and_be_archived_explicitly(app_module, tmp
     assert expired[0]["status"] == "archived"
     assert manual["status"] == "archived"
     assert manual["archive_reason"] == "人工复核后归档"
+
+
+def test_text_holding_deadline_is_not_candidate_expiry():
+    from legacy.tracker.holding_horizon import normalize_holding_plan
+    plan = normalize_holding_plan("short", {"invalidate_condition": "收盘跌破9元或持有满10个交易日", "candidate_valid_days": 7})
+    assert plan["planned_max_trading_days"] == 10
+    assert plan["candidate_valid_days"] == plan["max_active_days"] == 7

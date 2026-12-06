@@ -50,6 +50,8 @@ def test_expired_and_unparseable_are_independent(rule):
     assert result["parse_status"] == "unparseable"
     del rule["trigger_rule"]
     rule["trigger_condition"] = "现价高于或达到68.00元"
+    assert pending_sell_lifecycle(rule, {"price": 69})["parse_status"] == "parseable"
+    rule["trigger_condition"] = "政策反转或订单取消"
     assert pending_sell_lifecycle(rule, {"price": 69})["parse_status"] == "unparseable"
 
 

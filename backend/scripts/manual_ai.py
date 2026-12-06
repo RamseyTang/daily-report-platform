@@ -8,6 +8,7 @@
                                                             严格校验 + 提交 + 应用（推送钉钉；--no-push 关闭）。
                                                             校验不通过或同日重复提交同一结果时拒绝，--force 必须写原因（记入 manual_io/force_log.jsonl）
   python scripts/manual_ai.py new-run [--from-run N]        用已有新闻缓存新建 run（优先用预筛前全集 raw_news_full），生成打分任务
+  python scripts/manual_ai.py new-run --from-collect-only   显式复用手动采集缓存，缺失时拒绝重采
   python scripts/manual_ai.py continue RUN_ID [--force "原因"]
   python scripts/manual_ai.py phase-c [YYYY-MM-DD]   # idempotent create phase_c manual task (also auto after Phase B)
                                                             打分应用后继续 Phase B。若同日已用同一打分结果跑过 Phase B、或打分后配置变更，
@@ -264,16 +265,22 @@ def _config_overrides(db):
             "scoring": get_scoring_config_dict(db), "notification": get_notification_config_dict(db)}
 
 
-def cmd_new_run(db, from_run=None):
+def cmd_new_run(db, from_run=None, *, from_collect_only=False):
     from sqlalchemy import func
     from app.config import settings
     from app.services.config_service import get_scoring_config_dict
     from app.services.pipeline.cache import StageCache, _stage_cache_path
     from app.services.pipeline_service import run_full_pipeline
     from app.utils.time_utils import local_today
-    if from_run is None:
-        from_run = db.query(func.max(AnalysisRun.id)).scalar()
-    src = StageCache(_stage_cache_path(int(from_run)))
+    if from_collect_only:
+        if from_run is not None:
+            raise ValueError('--from-run 与 --from-collect-only 不能同时使用')
+        from app.services.pipeline.cache import read_collect_only_cache
+        src = read_collect_only_cache()
+    else:
+        if from_run is None:
+            from_run = db.query(func.max(AnalysisRun.id)).scalar()
+        src = StageCache(_stage_cache_path(int(from_run)))
     raw = src.get("raw_news_full") or src.get("raw_news")     # p6：优先预筛前全集，避免二次预筛丢新闻
     if not raw:
         sys.exit(f"run {from_run} 的阶段缓存没有 raw_news，无法离线新建")
@@ -284,6 +291,8 @@ def cmd_new_run(db, from_run=None):
                       status="pending", trigger="manual_cli", strategy_version=settings.STRATEGY_VERSION,
                       high_value_threshold=scoring.get("high_value_threshold"),
                       mid_value_threshold=scoring.get("mid_value_threshold"))
+    if from_collect_only and os.path.exists(_stage_cache_path(run.id)):
+        raise ValueError('新 run 缓存路径已存在，拒绝覆盖')
     db.add(run)
     db.commit()
     dst = StageCache(_stage_cache_path(run.id))
@@ -291,8 +300,10 @@ def cmd_new_run(db, from_run=None):
     for key in ("raw_news_collected_at", "raw_news_window_start", "raw_news_window_end", "news_source_health"):
         if src.get(key) is not None:
             dst.set(key, src.get(key))
-    print(f"新建 run {run.id}（新闻取自 run {from_run} 缓存 {len(raw)} 条），执行 Phase A ...")
-    res = run_full_pipeline(db, run.id, _config_overrides(db), pause_after_phase_a=True)
+    source_label = 'collect-only' if from_collect_only else f'run {from_run}'
+    print(f"新建 run {run.id}（新闻取自 {source_label} 缓存 {len(raw)} 条），执行 Phase A ...")
+    options = {'require_cached_news': True} if from_collect_only else {}
+    res = run_full_pipeline(db, run.id, _config_overrides(db), pause_after_phase_a=True, **options)
     print("结果：", json.dumps(res, ensure_ascii=False, default=str)[:400])
 
 
@@ -377,10 +388,21 @@ def cmd_phase_c(db, date_str=None):
         )
 
 
+def parse_new_run_args(args):
+    if not args:
+        return {}
+    if args == ['--from-collect-only']:
+        return {'from_collect_only': True}
+    if len(args) == 2 and args[0] == '--from-run' and args[1].isdigit() and int(args[1]) > 0:
+        return {'from_run': int(args[1])}
+    raise ValueError('new-run 参数无效：仅支持 --from-run N 或 --from-collect-only')
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return
+    new_run_args = parse_new_run_args(argv[1:]) if argv[0] == 'new-run' else {}
     db = SessionLocal()
     try:
         cmd, args = argv[0], argv[1:]
@@ -395,7 +417,7 @@ def main(argv):
         elif cmd == "submit":
             cmd_submit(db, *args)
         elif cmd == "new-run":
-            cmd_new_run(db, int(args[1]) if len(args) > 1 and args[0] == "--from-run" else None)
+            cmd_new_run(db, **new_run_args)
         elif cmd == "continue":
             cmd_continue(db, *args)
         elif cmd == "phase-c":

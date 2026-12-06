@@ -7,7 +7,7 @@
    - 只用手动分析：生成精简 pipeline_scoring 任务，人工/助手打分后提交
    - 不使用任何付费 LLM API（项目永久决定，2026-10-30）
 2. Phase B：行情快照 -> 因子 -> `admission.mode=quant_topn` 每日 Top5（规则生成，不调 LLM）
-3. 待触发池按回踩规则模拟成交；统一短线规则（strategy.*）：单票10%、最多5只、同行业≤2、收盘-6%止损、+8%后回撤4%止盈、最长5个交易日（实验性）、利空离场；每条推荐带 buy_price/valid_until，到价才成交、过期作废
+3. 待触发池按顺势回撤规则模拟成交（strategy.entry_mode=pullback_ma）：MA10×1.01 限价、有效5个交易日；单票10%、最多5只、同行业≤2；环境不利最多2槽（持仓+待买）。离场：每日收盘评估收盘止损、MA20与利空等非时间条件；纯 holding_days 条款不触发退出，无新增强制时间上限，S5 的 15 日上限不适用于正式持仓。收盘只排队，按下一交易日官方开盘价补记；盘中保险与队列互斥。移动止盈关闭。实际参数以 system_config 的 strategy.* 为准。
 4. 回测：`backend/scripts/backtest_walkforward.py`、`backtest_limit_entry.py`，输出 backend/reports/backtest/（不进 git）
 
 ## 手动通道

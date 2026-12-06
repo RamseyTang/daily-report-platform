@@ -21,8 +21,28 @@ import logging
 from typing import Dict, Iterable, List, Optional
 
 from app.services.sentiment import is_veto
+from app.services.condition_grammar import (
+    build_close_price,
+    build_invalidate_condition,
+    build_ma_break,
+    build_ma_turn,
+    build_negative_news,
+    close_exit_clause,
+    generated_condition_issue,
+    invalidation_clauses,
+)
 
 logger = logging.getLogger(__name__)
+
+_EXIT_PARSE_FAILURE_SEEN: set[tuple[str, str, str]] = set()
+_MA_FLAG_OFF_LOG_SEEN: set[tuple[str, str]] = set()
+CLOSE_MA_KINDS = frozenset({"ma20_break", "ma20_turn", "ma10_break", "ma60_break"})
+_MA_KIND_FEATURES = {
+    "ma20_break": ("ma20",),
+    "ma20_turn": ("ma20", "ma20_prev5"),
+    "ma10_break": ("ma10",),
+    "ma60_break": ("ma60",),
+}
 
 STRATEGY_DEFAULTS = {
     "position_pct": 10.0,
@@ -149,7 +169,9 @@ def apply_sector_cap(items: Iterable[Dict], top_n: int, cap: int, key=sector_of)
 
 def exit_decision(entry: float, close: float, peak: float, days_held: int, *,
                   negative_news: bool = False, cfg: Optional[Dict] = None,
-                  features: Optional[Dict] = None) -> Optional[Dict]:
+                  features: Optional[Dict] = None,
+                  skip_stop_loss: bool = False,
+                  skip_max_hold: bool = False) -> Optional[Dict]:
     """按收盘价判断是否离场；优先级 止损 > 移动止盈(若启用) > 利空 > 趋势破坏(若启用) > 到期。"""
     c = cfg or STRATEGY_DEFAULTS
     entry, close = _num(entry), _num(close)
@@ -157,7 +179,7 @@ def exit_decision(entry: float, close: float, peak: float, days_held: int, *,
     if entry <= 0 or close <= 0:
         return None
     ret = (close / entry - 1) * 100
-    if ret <= -abs(c["stop_loss_pct"]) + 1e-9:
+    if (not skip_stop_loss) and ret <= -abs(c["stop_loss_pct"]) + 1e-9:
         return {"category": "stop_loss", "reason": f"硬止损：收盘较成本 {ret:.2f}%（阈值 -{c['stop_loss_pct']:g}%）"}
     if c.get("trail_enabled", True) and (peak / entry - 1) * 100 >= c["trail_activate_pct"] - 1e-9:
         dd = (close / peak - 1) * 100
@@ -172,7 +194,7 @@ def exit_decision(entry: float, close: float, peak: float, days_held: int, *,
             return {"category": "trend_break",
                     "reason": f"趋势破坏：收盘 {close:.2f} / MA20 {f['ma20']:.2f}"
                               + ("（MA20 拐头向下）" if f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"] else "")}
-    if int(days_held or 0) >= int(c["max_hold_days"]):
+    if (not skip_max_hold) and int(days_held or 0) >= int(c["max_hold_days"]):
         return {"category": "max_hold", "reason": f"持有 {int(days_held)} 个交易日到期（上限 {int(c['max_hold_days'])}）"}
     return None
 
@@ -193,10 +215,284 @@ def negative_codes_from_news(analyzed_news: Iterable[Dict], positions: Iterable[
                 out.add(code)
     return out
 
+def _log_exit_parse_failure(code, clause, reason, item, source="apply_exit_rules"):
+    key = (str(code or ""), str(clause or ""), str(source or ""))
+    if key in _EXIT_PARSE_FAILURE_SEEN:
+        return
+    _EXIT_PARSE_FAILURE_SEEN.add(key)
+    try:
+        from app.services.trigger_monitor import _audit_parse_failure
+        _audit_parse_failure(item, clause, reason, side="exit", source=source)
+    except Exception:
+        logger.warning("[离场判定] %s 无法记录解析失败：%s (%s)", code, clause, reason)
+
+
+def _log_flag_off_stored_ma(code, kind):
+    key = (str(code or ""), str(kind or ""))
+    if key in _MA_FLAG_OFF_LOG_SEEN:
+        return
+    _MA_FLAG_OFF_LOG_SEEN.add(key)
+    logger.info(
+        "[离场判定] %s 存档条款含 %s，虽 strategy.exit_on_ma20_break=off 仍按条款执行",
+        code, kind,
+    )
+
+
+def invalidate_clauses_fully_parseable(text) -> bool:
+    """True only when every leaf is a close-executor kind (fail-closed otherwise)."""
+    clauses = invalidation_clauses(text)
+    if not clauses:
+        return False
+    return all(close_exit_clause(clause) is not None for clause in clauses)
+
+
+def executable_invalidate_text(item, *, allow_parseable_thesis: bool = False) -> str:
+    """Text the close evaluator should treat as invalidate_condition.
+
+    A non-empty invalidate_condition always wins. thesis_invalidation is used
+    only when allow_parseable_thesis is True and EVERY clause parses via
+    close_exit_clause. Default False preserves today's rule that
+    thesis_invalidation is never an executable invalidate condition.
+    This helper does not record parse failures.
+    """
+    if not isinstance(item, dict):
+        return ""
+    condition = str(item.get("invalidate_condition") or "").strip()
+    if condition:
+        return condition
+    if not allow_parseable_thesis:
+        return ""
+    thesis = str(item.get("thesis_invalidation") or "").strip()
+    if thesis and invalidate_clauses_fully_parseable(thesis):
+        return thesis
+    return ""
+
+
+def stored_close_exit_kinds(item, *, allow_parseable_thesis: bool = False) -> set:
+    kinds: set = set()
+    for clause in invalidation_clauses(
+        executable_invalidate_text(item, allow_parseable_thesis=allow_parseable_thesis)
+    ):
+        parsed = close_exit_clause(clause)
+        if parsed:
+            kinds.add(parsed[0])
+    return kinds
+
+
+def item_close_ma_kinds(item, *, allow_parseable_thesis: bool = False) -> set:
+    """Executable close-MA kinds found in a stored exit/invalidate clause or rules."""
+    kinds: set = set()
+    if not isinstance(item, dict):
+        return kinds
+    for clause in invalidation_clauses(
+        executable_invalidate_text(item, allow_parseable_thesis=allow_parseable_thesis)
+    ):
+        parsed = close_exit_clause(clause)
+        if parsed and parsed[0] in CLOSE_MA_KINDS:
+            kinds.add(parsed[0])
+    rules = item.get("invalidate_rules")
+    if isinstance(rules, list):
+        for rule in rules:
+            typ = rule.get("type") if isinstance(rule, dict) else None
+            if typ in CLOSE_MA_KINDS:
+                kinds.add(typ)
+    return kinds
+
+
+def should_load_ma_features(cfg, items, *, allow_parseable_thesis: bool = False) -> bool:
+    """Load MA features if the generator flag is on or stored text needs those kinds."""
+    if (cfg or {}).get("exit_on_ma20_break"):
+        return True
+    return any(
+        item_close_ma_kinds(item, allow_parseable_thesis=allow_parseable_thesis)
+        for item in (items or [])
+    )
+
+
+def evaluate_ma_kind(kind, close, features):
+    """Return (hit, missing_reason). missing_reason is set when the clause cannot be evaluated."""
+    keys = _MA_KIND_FEATURES.get(kind) or ()
+    feat = features or {}
+    missing = [key for key in keys if not feat.get(key)]
+    if missing:
+        return False, "feature missing: " + ",".join(missing)
+    close = _num(close)
+    if kind == "ma20_break":
+        return close < feat["ma20"], ""
+    if kind == "ma20_turn":
+        return feat["ma20"] < feat["ma20_prev5"], ""
+    if kind == "ma10_break":
+        return close < feat["ma10"], ""
+    if kind == "ma60_break":
+        return close < feat["ma60"], ""
+    return False, "feature missing: unsupported kind"
+
+
+def iter_stored_ma_clauses(item, *, allow_parseable_thesis: bool = False):
+    """Yield (exact_clause, kind) from stored invalidate text, then structured rules."""
+    seen = set()
+    if not isinstance(item, dict):
+        return
+    for clause in invalidation_clauses(
+        executable_invalidate_text(item, allow_parseable_thesis=allow_parseable_thesis)
+    ):
+        parsed = close_exit_clause(clause)
+        if parsed and parsed[0] in CLOSE_MA_KINDS:
+            seen.add(parsed[0])
+            yield clause, parsed[0]
+    rules = item.get("invalidate_rules")
+    if isinstance(rules, list):
+        for rule in rules:
+            typ = rule.get("type") if isinstance(rule, dict) else None
+            if typ in CLOSE_MA_KINDS and typ not in seen:
+                seen.add(typ)
+                yield typ, typ
+
+
+def ma20_kinds_to_evaluate(item, cfg, *, allow_parseable_thesis: bool = False) -> set:
+    kinds = item_close_ma_kinds(item, allow_parseable_thesis=allow_parseable_thesis) & {"ma20_break", "ma20_turn"}
+    if (cfg or {}).get("exit_on_ma20_break"):
+        kinds.update({"ma20_break", "ma20_turn"})
+    return kinds
+
+def evaluate_stored_invalidate_clauses(
+    item,
+    *,
+    close: float,
+    days_held: int = 0,
+    features: Optional[Dict] = None,
+    cfg: Optional[Dict] = None,
+    analyzed_news=None,
+    audit_source: str = "apply_exit_rules",
+    include_structured_rules: bool = False,
+    honor_stored_news: Optional[bool] = None,
+    negative_codes=None,
+    negative_lookup=None,
+    allow_parseable_thesis: bool = False,
+) -> Optional[Dict]:
+    """Pure stored-clause evaluator shared by live apply_exit_rules and the shadow book.
+
+    Returns {"category", "reason", "clause", "kind"} when a clause fires, else None.
+    Unparseable or unevaluable clauses are recorded and skipped (fail-closed).
+    thesis_invalidation is never treated as an executable invalidate condition
+    unless allow_parseable_thesis is True and every clause is recognized by
+    close_exit_clause. If any thesis clause is unrecognized, the whole sentence
+    fails closed and no clause from it is executed. Default False preserves
+    shadow / existing caller behavior.
+    Stored MA kinds honor the text even if strategy.exit_on_ma20_break is off.
+    By default, negative_news stays gated by strategy.exit_on_negative_news (live).
+    Structured invalidate_rules are evaluated only when include_structured_rules
+    is True, so live text-only behavior is unchanged.
+    """
+    if not isinstance(item, dict):
+        return None
+    c = cfg or STRATEGY_DEFAULTS
+    code = str(item.get("code") or "")
+    condition = str(item.get("invalidate_condition") or "").strip()
+    if not condition:
+        thesis = str(item.get("thesis_invalidation") or "").strip()
+        if not thesis:
+            return None
+        if not allow_parseable_thesis:
+            _log_exit_parse_failure(
+                code, thesis, "thesis_invalidation 不是可机器执行的失效条件，已跳过",
+                {"code": code, "id": item.get("id"), "thesis_invalidation": thesis},
+                source=audit_source,
+            )
+            return None
+        if not invalidate_clauses_fully_parseable(thesis):
+            _log_exit_parse_failure(
+                code, thesis,
+                "thesis_invalidation is not fully parseable; failed closed without executing any clause",
+                {"code": code, "id": item.get("id"), "thesis_invalidation": thesis},
+                source=audit_source,
+            )
+            return None
+        condition = thesis
+
+    def _news_hit(threshold) -> bool:
+        if honor_stored_news:
+            allow = True
+        else:
+            allow = bool(c.get("exit_on_negative_news", True))
+        if not allow:
+            return False
+        if negative_lookup is not None:
+            return code in set(negative_lookup(threshold) or [])
+        if negative_codes is not None:
+            return code in set(negative_codes)
+        return code in negative_codes_from_news(analyzed_news or [], [item], threshold)
+
+    def _eval_parsed(clause, kind, threshold):
+        hit = False
+        if kind == "close_price":
+            hit = close < threshold
+        elif kind == "holding_days":
+            hit = int(days_held or 0) >= threshold
+        elif kind in CLOSE_MA_KINDS:
+            if not c.get("exit_on_ma20_break"):
+                _log_flag_off_stored_ma(code, kind)
+            hit, missing = evaluate_ma_kind(kind, close, features or {})
+            if missing:
+                _log_exit_parse_failure(
+                    code, clause, missing,
+                    {"code": code, "id": item.get("id"), "invalidate_condition": condition},
+                    source=audit_source,
+                )
+                return None
+        elif kind == "negative_news":
+            hit = _news_hit(threshold)
+        else:
+            return None
+        if hit:
+            return {"category": "thesis_invalidated", "reason": f"收盘失效条件满足：{clause}",
+                    "clause": clause, "kind": kind}
+        return None
+
+    seen_kinds = set()
+    for clause in invalidation_clauses(condition):
+        parsed = close_exit_clause(clause)
+        if not parsed:
+            _log_exit_parse_failure(
+                code, clause, "收盘离场规则不认识该子句，已跳过",
+                {"code": code, "id": item.get("id"), "invalidate_condition": condition},
+                source=audit_source,
+            )
+            continue
+        kind, threshold = parsed
+        seen_kinds.add(kind)
+        fired = _eval_parsed(clause, kind, threshold)
+        if fired:
+            return fired
+
+    if include_structured_rules:
+        from app.services.condition_grammar import render_invalidate_rules
+        rules = item.get("invalidate_rules")
+        if isinstance(rules, list):
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                typ = str(rule.get("type") or rule.get("kind") or "").strip()
+                if not typ or typ in seen_kinds:
+                    continue
+                try:
+                    clause = render_invalidate_rules([rule])
+                except ValueError:
+                    continue
+                parsed = close_exit_clause(clause)
+                if not parsed:
+                    continue
+                kind, threshold = parsed
+                seen_kinds.add(kind)
+                fired = _eval_parsed(clause, kind, threshold)
+                if fired:
+                    return fired
+    return None
+
 
 def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[Dict] = None,
                      sell_signal_codes: Iterable[str] = (), features: Optional[Dict[str, Dict]] = None,
-                     extra_negative_codes: Iterable[str] = ()) -> List[Dict]:
+                     extra_negative_codes: Iterable[str] = (), effective_date=None, execution_source: str = "") -> List[Dict]:
     """模拟盘：按收盘价对所有持仓执行统一离场规则，直接平仓并记录原因。"""
     c = cfg or STRATEGY_DEFAULTS
     positions = tracker.get_open_positions()
@@ -204,8 +500,16 @@ def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[
            | set(sell_signal_codes or []) | set(extra_negative_codes or []))
     closed = []
     from app.utils.time_utils import local_today
-    _today = str(local_today())[:10]
+    _today = str(effective_date or local_today())[:10]
+    if effective_date is not None:
+        from app.utils.trading_dates import is_trading_day_safe
+        from datetime import date
+        if not is_trading_day_safe(date.fromisoformat(_today)):
+            raise ValueError('收盘有效日期必须是交易日')
     for p in positions:
+        if effective_date is not None:
+            from legacy.tracker.holding_horizon import trading_days_between
+            p = dict(p, days_held=trading_days_between(p.get('entry_date'), _today))
         code = str(p.get("code") or "")
         if str(p.get("entry_date") or "")[:10] == _today:
             continue        # p6 T+1：买入当日收盘不判离场（回测同样次日才可卖）
@@ -215,13 +519,45 @@ def apply_exit_rules(tracker, snapshot: Dict, analyzed_news=None, cfg: Optional[
             close = _num(p.get("current_price"))
             logger.warning(f"[离场判定] {p.get('name', '')}({code}) 收盘快照缺价，回退使用持仓存储价 {close}"
                            f"（更新于 {p.get('last_updated') or p.get('current_price_at') or '未知'}），结果可能过时")
-        d = exit_decision(p.get("entry_price"), close, p.get("highest_price"), p.get("days_held") or 0,
-                          negative_news=code in neg, cfg=c, features=(features or {}).get(code))
+        stored_kinds = stored_close_exit_kinds(p, allow_parseable_thesis=True)
+        skip_percent_stop = "close_price" in stored_kinds
+        skip_max_hold = "holding_days" in stored_kinds
+        stored_eval_kwargs = dict(
+            close=close,
+            days_held=int(p.get("days_held") or 0),
+            features=(features or {}).get(code),
+            cfg=c,
+            analyzed_news=analyzed_news,
+            audit_source="apply_exit_rules",
+            allow_parseable_thesis=True,
+            honor_stored_news=True,
+        )
+        d = None
+        if skip_percent_stop:
+            # Stored exact close stop must be consulted before the generic
+            # percent stop, otherwise a nearby default threshold can fire first.
+            d = evaluate_stored_invalidate_clauses(p, **stored_eval_kwargs)
+            if not d:
+                d = exit_decision(
+                    p.get("entry_price"), close, p.get("highest_price"), p.get("days_held") or 0,
+                    negative_news=code in neg, cfg=c, features=(features or {}).get(code),
+                    skip_stop_loss=True, skip_max_hold=skip_max_hold,
+                )
+        else:
+            d = exit_decision(
+                p.get("entry_price"), close, p.get("highest_price"), p.get("days_held") or 0,
+                negative_news=code in neg, cfg=c, features=(features or {}).get(code),
+                skip_max_hold=skip_max_hold,
+            )
+            if not d:
+                d = evaluate_stored_invalidate_clauses(p, **stored_eval_kwargs)
         if not d:
             continue
-        res = tracker.close_position(p["id"], close, d["reason"], exit_reason_category=d["category"])
+        context = ({'effective_exit_date': _today, 'execution_source': execution_source,
+                    'effective_days_held': p.get('days_held')} if effective_date is not None else {})
+        res = tracker.close_position(p["id"], close, d["reason"], exit_reason_category=d["category"], **context)
         if res:
-            closed.append({"code": code, "name": p.get("name", ""), "price": close, **d})
+            closed.append({"position_id": p["id"], "code": code, "name": p.get("name", ""), "price": close, **d})
     return closed
 
 
@@ -351,8 +687,25 @@ def pullback_plan(f: Dict, cfg: Optional[Dict], signal_date, *, target_pct: floa
         pass
     n = int(c.get("pullback_ma") or 10)
     exit_rule = (f"收盘较买入价-{_num(c['stop_loss_pct']):g}%（{stop}元）止损；"
-                 + (f"盘中跌破买入价-{ih:g}%保险止损；" if ih > 0 else "") + "收盘跌破MA20或MA20拐头离场；"
-                 f"出现评分≥{_num(c['negative_news_min_score']):g}利空离场；最长持有{int(c['max_hold_days'])}个交易日；不设移动止盈")
+                 + (f"盘中跌破买入价-{ih:g}%保险止损；" if ih > 0 else "")
+                 + ("收盘跌破MA20或MA20拐头离场；" if c.get("exit_on_ma20_break") else "")
+                 + f"出现评分≥{_num(c['negative_news_min_score']):g}利空离场；最长持有{int(c['max_hold_days'])}个交易日；不设移动止盈")
+    clauses = (
+        ([build_ma_break(20), build_ma_turn(20)] if c.get("exit_on_ma20_break") else [])
+        + ([build_negative_news(_num(c["negative_news_min_score"]))] if c.get("exit_on_negative_news", True) else [])
+        + [build_close_price(stop, stop=True)]
+    )
+    invalidate_text = build_invalidate_condition(clauses)
+    invalidate_rules = (
+        ([{"type": "ma20_break"}, {"type": "ma20_turn"}] if c.get("exit_on_ma20_break") else [])
+        + ([{"type": "negative_news", "params": {"score": _num(c["negative_news_min_score"])}}] if c.get("exit_on_negative_news", True) else [])
+        + [{"type": "close_price", "params": {"price": stop, "stop": True}}]
+    )
+    _issue = generated_condition_issue(invalidate_text)
+    if _issue:
+        logger.warning("[pullback_plan] generated invalidate_condition failed grammar self-check: %s | %s", _issue, invalidate_text)
+        invalidate_text = ""
+        invalidate_rules = []
     return {
         "buy_price": buy, "valid_until": valid_until, "stop_loss": stop, "hard_stop_loss": hard, "intraday_hard_stop_pct": ih,
         "target_price": round(buy * (1 + target_pct / 100), 2),
@@ -365,7 +718,8 @@ def pullback_plan(f: Dict, cfg: Optional[Dict], signal_date, *, target_pct: floa
             "confirm_condition": f"连续15分钟不破{guard:.2f}元", "max_chase_pct": 3.0, "version": 2,
             "source": "quant_topn_pullback_ma", "buy_price": buy, "valid_until": valid_until,
         },
-        "invalidate_condition": f"收盘跌破MA20或MA20拐头、出现利空（≥{_num(c['negative_news_min_score']):g}）即取消；收盘跌破{stop}元止损",
+        "invalidate_condition": invalidate_text,
+        "invalidate_rules": invalidate_rules,
         "exit_plan": (f"回撤限价{buy:.2f}元买入（MA{n}×1.01，有效至{valid_until}，不追高）；{exit_rule}；"
                       f"参考目标{round(buy * (1 + target_pct / 100), 2)}元（仅参考，不作止盈）"),
     }
@@ -418,8 +772,32 @@ def refresh_pullback_watchlist(tracker, db, as_of, snapshot: Optional[Dict] = No
         reason = ""
         if code in neg:
             reason = f"回撤买单取消：近期出现评分≥{_num(c['negative_news_min_score']):g}的利空新闻"
-        elif f and f.get("ma20") and (f["close"] < f["ma20"] or (f.get("ma20_prev5") and f["ma20"] < f["ma20_prev5"])):
-            reason = f"回撤买单取消：趋势破坏（收盘{f['close']:.2f}，MA20 {f['ma20']:.2f}）"
+        elif (eval_kinds := ma20_kinds_to_evaluate(w, c)):
+            if not c.get("exit_on_ma20_break"):
+                for kind in eval_kinds:
+                    _log_flag_off_stored_ma(code, kind)
+            close_px = (f or {}).get("close")
+            stored = {kind: clause for clause, kind in iter_stored_ma_clauses(w) if kind in eval_kinds}
+            missing_any = False
+            hit_kind = None
+            for kind in ("ma20_break", "ma20_turn"):
+                if kind not in eval_kinds:
+                    continue
+                clause = stored.get(kind, kind)
+                hit, missing = evaluate_ma_kind(kind, close_px, f)
+                if missing:
+                    _log_exit_parse_failure(
+                        code, clause, missing, w, source="refresh_pullback_watchlist",
+                    )
+                    missing_any = True
+                    continue
+                if hit:
+                    hit_kind = kind
+                    break
+            if hit_kind:
+                reason = f"回撤买单取消：趋势破坏（收盘{f['close']:.2f}，MA20 {f['ma20']:.2f}）"
+            elif missing_any:
+                continue
         elif f and c.get("require_trend") and not f.get("trend"):
             reason = "回撤买单取消：不满足 收盘>MA20>MA60 且 MA20 上行"
         if reason:
